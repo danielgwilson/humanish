@@ -120,22 +120,22 @@
     "@e2b/desktop": "^2.4.0",
     "@types/node": "catalog:",
     "@types/pngjs": "^6.0.5",
-    "axe-core": "4.14.0",
+    "axe-core": "4.14.1",
     "fast-check": "catalog:",
-    "knip": "6.44.1",
-    "modal": "^0.11.1",
+    "knip": "6.53.0",
+    "modal": "^0.12.0",
     "oxc-parser": "catalog:",
-    "oxfmt": "0.75.0",
-    "oxlint": "1.90.0",
-    "oxlint-tsgolint": "7.0.2005",
-    "skills": "1.7.4",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "skills": "1.10.1",
     "tsx": "^4.23.15",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
   "peerDependencies": {
     "@e2b/desktop": "^2.3.2",
-    "modal": "^0.11.1"
+    "modal": "^0.12.0"
   },
   "peerDependenciesMeta": {
     "@e2b/desktop": {
