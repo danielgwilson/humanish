@@ -57,6 +57,14 @@ describe("process observer tables", () => {
     );
     expect(peers.get("701")).toEqual({ path: "*", peer: "700" });
     expect(peers.get("700")?.path).toBe("/run/daemon.sock");
+    // ss prints an inode above 2^31 as a negative number; /proc names the same inode unsigned.
+    const wrapped = parseUnixPeers(
+      "Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port\n" +
+        "u_str ESTAB 0 0 /run/daemon.sock -2033349344 * -2033349345\n" +
+        "u_str ESTAB 0 0 * -2033349345 * -2033349344\n",
+    );
+    expect(wrapped.get("2261617951")).toEqual({ path: "*", peer: "2261617952" });
+    expect(wrapped.get("2261617952")).toEqual({ path: "/run/daemon.sock", peer: "2261617951" });
     const table =
       "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
       "   0: 0100007F:9C40 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 4321 1\n" +
