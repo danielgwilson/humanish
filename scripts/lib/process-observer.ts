@@ -212,13 +212,24 @@ export function parseUnixTable(text: string): Map<string, string> {
   }
   return table;
 }
+/**
+ * A socket inode as /proc names it. ss prints the inode as a signed 32-bit number, so one above
+ * 2^31 comes out negative, while /proc/net/unix and a /proc fd link print the same inode
+ * unsigned. A host that has created that many sockets since boot would otherwise match none.
+ */
+function unsignedInode(field: string): string {
+  return String(Number(field) >>> 0);
+}
 /** Unix socket inode to its own path (or `*`) and its peer's inode, from `ss -xan`. */
 export function parseUnixPeers(text: string): Map<string, { path: string; peer: string }> {
   const table = new Map<string, { path: string; peer: string }>();
   for (const fields of rows(text, /^Netid\b/, "ss -xan")) {
-    if (fields.length < 8 || !/^\d+$/.test(fields[5]!) || !/^(\d+|\*)$/.test(fields[7]!))
+    if (fields.length < 8 || !/^-?\d+$/.test(fields[5]!) || !/^(-?\d+|\*)$/.test(fields[7]!))
       malformed("ss -xan");
-    table.set(fields[5]!, { path: fields[4]!, peer: fields[7]! });
+    table.set(unsignedInode(fields[5]!), {
+      path: fields[4]!,
+      peer: fields[7] === "*" ? "*" : unsignedInode(fields[7]!),
+    });
   }
   return table;
 }
