@@ -8,7 +8,7 @@ The Unreleased section holds the full notes for the next version until it is tag
 
 ## Unreleased
 
-## 0.162.0: Every command reads a run's state the same way, and a remote run reports like a local one (2026-11-23)
+## 0.162.0: Every command reads a run's state the same way, and a remote run reports like a local one (2026-12-13)
 
 humanish 0.162.0 makes each command give the same answer about a run. `runs`, `review`, `stats`,
 `verify`, the TUI, the Observer and `analyze` read whether a run is alive through one function, and
