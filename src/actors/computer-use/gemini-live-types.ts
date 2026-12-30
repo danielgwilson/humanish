@@ -85,9 +85,9 @@ export interface GeminiLiveProviderOptions {
   readonly initialSettleMs?: number;
   /** Wait bound in ms for closing spoken audio after `finish(report)`. Default 4000 ms. */
   readonly closingAudioWaitMs?: number;
-  /** Wait bound in ms after `toolCall` for `usageMetadata` + trailing speech. Default 8000 ms (0 when `closingAudioWaitMs` is 0). */
+  /** Wait bound in ms after `toolCall` for `usageMetadata` + trailing speech. Default 4500 ms (0 when `closingAudioWaitMs` is 0). */
   readonly usageSettleWaitMs?: number;
-  /** Silence bailout in ms inside `usageSettleWaitMs` when no audio or transcript activity arrives after `toolCall`. Default 1200 ms. */
+  /** Silence bailout in ms inside `usageSettleWaitMs` when no audio, transcript or turnComplete activity arrives after `toolCall`. Default 600 ms. */
   readonly usageSettleSilenceMs?: number;
   /** RunSecrets instance that scrubs known secrets from transcripts, reports and errors. */
   readonly secrets?: RunSecrets;

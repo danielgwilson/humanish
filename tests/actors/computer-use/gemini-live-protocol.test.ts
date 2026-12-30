@@ -308,8 +308,8 @@ describe("Gemini Live post-toolCall usageMetadata settle wait", () => {
     expect(t2.usage).toMatchObject({ input: 1500, output: 200 });
     expect(handle.provider.interactionUsageIncomplete).toBe(false);
 
-    // Turn 3..6 without any usageMetadata -> exceeds ceiling (3 pending turns) and fails closed.
-    for (let i = 3; i <= 6; i += 1) {
+    // Turn 3..15 without any usageMetadata -> exceeds ceiling (12 pending turns) and fails closed.
+    for (let i = 3; i <= 15; i += 1) {
       const pi = handle.provider.nextTurn(obs(`s${i}`), ctrl.signal);
       await new Promise((r) => setTimeout(r, 10));
       sock.serverJson({
@@ -318,7 +318,7 @@ describe("Gemini Live post-toolCall usageMetadata settle wait", () => {
         },
       });
       const ti = await pi;
-      if (i <= 5) {
+      if (i <= 14) {
         expect(ti.providerRequestPending).toBe(true);
       } else {
         expect(ti.providerRequestPending).toBeUndefined();

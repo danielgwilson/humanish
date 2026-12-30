@@ -1927,6 +1927,13 @@ usage is known or bounded:
   with the crossed threshold, and the reason counts the booked worst case.
 - Without `maxOutputTokens` a lost request has no bound, so it is not sent
   again: the session stops with `stopCause: usage_unreported`.
+- A streaming provider (`gemini-live-1`) may send up to 12 consecutive
+  tool-response requests marked `providerRequestPending` inside one open
+  server turn before combined `usageMetadata` arrives. Spend thresholds are
+  evaluated as soon as that combined usage lands; if a 13th reply arrives
+  without usage, its own actions run and the session stops before dispatching
+  a 13th tool response with `stopCause: usage_unreported`, and closing
+  mid-chain marks `interactionUsageIncomplete: true`.
 
 The trace records `interactionUsageIncomplete: true` whenever a request's usage
 is unknown, booked or not. The booked worst case counts toward the thresholds

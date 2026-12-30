@@ -68,9 +68,11 @@ const GEMINI_LIVE_WS_BASE =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 const WS_OPEN = 1;
-const MAX_CONSECUTIVE_PENDING_USAGE_TURNS = 3;
-const DEFAULT_USAGE_SETTLE_WAIT_MS = 8_000;
-const DEFAULT_USAGE_SETTLE_SILENCE_MS = 1_200;
+// Streaming tool-call chains inside one open BidiGenerateContent server turn emit combined
+// usageMetadata when the turn settles; allow up to 12 pending batches before failing closed.
+const MAX_CONSECUTIVE_PENDING_USAGE_TURNS = 12;
+const DEFAULT_USAGE_SETTLE_WAIT_MS = 4_500;
+const DEFAULT_USAGE_SETTLE_SILENCE_MS = 600;
 
 class GeminiLiveSession implements LiveServerMessageState {
   readonly model: string;
