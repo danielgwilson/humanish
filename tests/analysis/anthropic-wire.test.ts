@@ -21,7 +21,8 @@ import { runDryRun } from "../../src/run/dry-run.js";
 import { resolveRunPath } from "../../src/run/locate.js";
 import { syntheticResult } from "./fixtures.js";
 
-// Captured Messages API fixtures under tests/fixtures/anthropic-messages/.
+// Messages API wire fixtures under tests/fixtures/anthropic-messages/ (recorded from computer-use
+// turns and adapted here for the documented Messages API analysis wire shape).
 const capturedStrict = JSON.parse(
   readFileSync(
     new URL("../fixtures/anthropic-messages/closing-strict.json", import.meta.url),
@@ -148,8 +149,10 @@ describe("the Anthropic analysis wire", () => {
       },
     ]);
   });
+});
 
-  it("maps refusal and max_tokens stop reasons while retaining usage", async () => {
+describe("Anthropic analysis wire failure and stop-reason handling", () => {
+  it("maps refusal, max_tokens, and non-retryable model_context_window_exceeded while retaining usage", async () => {
     const refused = await anthropic(vi.fn<AnalysisFetch>(async () => response(capturedRefusal)))(
       request,
     );
@@ -170,6 +173,20 @@ describe("the Anthropic analysis wire", () => {
       usage: { input: 6368, output: 64, cacheWriteInput: 6364 },
       dispatched: true,
       errorCode: "output_incomplete",
+    });
+
+    const contextLimit = wire((v) => {
+      v.stop_reason = "model_context_window_exceeded";
+    });
+    const overContext = await anthropic(vi.fn<AnalysisFetch>(async () => response(contextLimit)))(
+      request,
+    );
+    expect(overContext).toEqual({
+      status: "failed",
+      output: null,
+      usage: { input: 8857, output: 540, cacheWriteInput: 8853 },
+      dispatched: true,
+      errorCode: "context_limit",
     });
   });
 

@@ -1,6 +1,7 @@
 import {
   analysisRequestsText,
   autoSelectAnalysisProvider,
+  autoSelectAnalysisProviderFromNames,
   resolveAutomaticAnalysis,
   DEFAULT_ANALYSIS_EFFORT,
   DEFAULT_ANALYSIS_MODEL,
@@ -8,8 +9,11 @@ import {
   DEFAULT_ANTHROPIC_ANALYSIS_MODEL,
   DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL,
   DEFAULT_GEMINI_ANALYSIS_MODEL,
+  type AutoSelectedAnalysisProvider,
 } from "../../analysis/automatic-config.js";
 import { Command, Option } from "commander";
+import { isReasoningEffort } from "../../actors/reasoning-effort.js";
+import { listAvailableModelKeyNames, MODEL_API_KEYS } from "../../keys/key-resolution.js";
 import { forTerminal } from "../../routes/terminal/encoding.js";
 import {
   analyzeRun,
@@ -152,6 +156,88 @@ export function registerAnalyzeCommand(parent: Command, io: CliIo): void {
     .action((options, command) => handleAnalyzeCorrect(io, options, command));
 }
 
+/**
+ * Provider-independent pre-validation so invalid flags (such as `--max-cost nonsense`) fail
+ * immediately without reading key files or invoking key discovery.
+ */
+function hasValidProviderIndependentOptions(options: {
+  provider?: string;
+  maxCost?: string;
+  question?: string;
+  timeoutMs: string;
+  maxOutputTokens?: string;
+  reasoningEffort?: string;
+}): boolean {
+  const timeout = Number(options.timeoutMs);
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 600_000) return false;
+  if (options.question !== undefined && options.question.length > 4000) return false;
+  if (options.provider === "codex") return true;
+  const maxCost = Number(options.maxCost);
+  if (!Number.isFinite(maxCost) || maxCost <= 0) return false;
+  if (options.maxOutputTokens !== undefined) {
+    const tokens = Number(options.maxOutputTokens);
+    if (!Number.isSafeInteger(tokens) || tokens < 256 || tokens > 32_768) return false;
+  }
+  if (options.reasoningEffort !== undefined && !isReasoningEffort(options.reasoningEffort)) {
+    return false;
+  }
+  return true;
+}
+
+async function selectAnalyzeProvider(
+  io: CliIo,
+  options: {
+    cwd: string;
+    provider?: string;
+    model?: string;
+    maxCost?: string;
+    question?: string;
+    timeoutMs: string;
+    maxOutputTokens?: string;
+    reasoningEffort?: string;
+    dryRun?: boolean;
+  },
+): Promise<{
+  readonly chosenProvider: string | undefined;
+  readonly chosenModel: string | undefined;
+  readonly keysDiscovered: boolean;
+  readonly autoSelected: AutoSelectedAnalysisProvider | undefined;
+  readonly autoSelectionEligible: boolean;
+}> {
+  let chosenProvider = options.provider;
+  let chosenModel = options.model;
+  let keysDiscovered = false;
+  let autoSelected: AutoSelectedAnalysisProvider | undefined;
+  const autoSelectionEligible = options.provider === undefined && options.model === undefined;
+
+  if (autoSelectionEligible && hasValidProviderIndependentOptions(options)) {
+    if (options.dryRun === true) {
+      // Check key availability by name only (no values loaded, no keyDiscovery call, no `gh` spawn)
+      // so dry-run estimates match the vendor live analysis will select.
+      const availableNames = await listAvailableModelKeyNames(options.cwd, process.env);
+      autoSelected = autoSelectAnalysisProviderFromNames(availableNames);
+    } else {
+      // Discover stored model keys first so a saved OPENAI_API_KEY takes precedence over an ambient
+      // GOOGLE_API_KEY or ANTHROPIC_API_KEY set for another tool, while single-key Gemini or
+      // Anthropic setups still auto-select cleanly.
+      await discoverCliKeys({ io, cwd: options.cwd, only: MODEL_API_KEYS });
+      keysDiscovered = true;
+      autoSelected = autoSelectAnalysisProvider(process.env);
+    }
+    if (autoSelected !== undefined && autoSelected.provider !== "openai") {
+      chosenProvider = autoSelected.provider;
+      chosenModel = autoSelected.model;
+    }
+  } else if (options.provider === undefined && options.model !== undefined) {
+    const inferred = analysisProviderForModel(options.model);
+    if (inferred !== undefined && inferred !== "openai") {
+      chosenProvider = inferred;
+    }
+  }
+
+  return { chosenProvider, chosenModel, keysDiscovered, autoSelected, autoSelectionEligible };
+}
+
 async function handleAnalyze(
   io: CliIo,
   options: {
@@ -169,30 +255,8 @@ async function handleAnalyze(
   },
   command: Command,
 ): Promise<void> {
-  let chosenProvider = options.provider;
-  let chosenModel = options.model;
-  let keysDiscovered = false;
-  const autoSelectionEligible = options.provider === undefined && options.model === undefined;
-
-  if (autoSelectionEligible) {
-    // Prefer an explicit key in process env before consulting stored key chains so exporting
-    // GEMINI_API_KEY or ANTHROPIC_API_KEY works even when another vendor key sits in keys.env.
-    let auto = autoSelectAnalysisProvider(process.env);
-    if (auto === undefined && options.dryRun !== true && options.maxCost !== undefined) {
-      await discoverCliKeys({ io, cwd: options.cwd });
-      keysDiscovered = true;
-      auto = autoSelectAnalysisProvider(process.env);
-    }
-    if (auto !== undefined && auto.provider !== "openai") {
-      chosenProvider = auto.provider;
-      chosenModel = auto.model;
-    }
-  } else if (options.provider === undefined && options.model !== undefined) {
-    const inferred = analysisProviderForModel(options.model);
-    if (inferred !== undefined && inferred !== "openai") {
-      chosenProvider = inferred;
-    }
-  }
+  const { chosenProvider, chosenModel, keysDiscovered, autoSelected, autoSelectionEligible } =
+    await selectAnalyzeProvider(io, options);
 
   const selected = resolveAutomaticAnalysis({
     ...(chosenProvider === undefined ? {} : { provider: chosenProvider }),
@@ -236,8 +300,14 @@ async function handleAnalyze(
   }
   // Only a live API analysis sends a provider key. A dry run and the Codex account analyst
   // read no provider key, so they skip discovery and its `gh auth token` spawn.
-  if (!keysDiscovered && options.dryRun !== true && selected.config.provider !== "codex")
-    await discoverCliKeys({ io, cwd: options.cwd });
+  if (!keysDiscovered && options.dryRun !== true && selected.config.provider !== "codex") {
+    await discoverCliKeys({ io, cwd: options.cwd, only: MODEL_API_KEYS });
+  }
+  if (autoSelectionEligible && autoSelected !== undefined && !wantsJson(command)) {
+    io.writeErr(
+      `Analyst: ${autoSelected.provider} ${selected.config.model} (from ${autoSelected.keyName})\n`,
+    );
+  }
   const controller = new AbortController();
   const cancel = (): void => controller.abort();
   process.once("SIGINT", cancel);

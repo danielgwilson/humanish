@@ -391,6 +391,18 @@ describe("a run skipped for a missing Gemini key", () => {
       "humanish analyze --run synthetic-study --provider gemini --max-cost 10",
     );
   });
+
+  it("preserves declared reasoning effort for Anthropic and Gemini retries", () => {
+    const missingAnt = none(job("skipped", "AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING"));
+    expect(
+      analysisFindings({
+        ...source(missingAnt),
+        analyst: { provider: "anthropic", model: "claude-sonnet-5-6", reasoningEffort: "low" },
+      }).next,
+    ).toBe(
+      "humanish analyze --run synthetic-study --provider anthropic --model claude-sonnet-5-6 --reasoning-effort low --max-cost 10",
+    );
+  });
 });
 
 describe("a run without findings", () => {

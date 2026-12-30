@@ -1,7 +1,9 @@
-// Formatting, closing-summary extraction, and result types for zero-config quick-runs.
+// Formatting, closing-summary extraction, provider turn wrapping, and post-run analysis for
+// zero-config quick-runs.
 
 import path from "node:path";
 import type { ActorTokenUsage, ActorTrace } from "../actors/contract.js";
+import { ComputerUseAdmissionLimitError } from "../actors/computer-use/admission-limit.js";
 import type {
   CuaProvider,
   CuaSpendGate,
@@ -22,9 +24,22 @@ import { analyzeRun } from "../analysis/service.js";
 import type { AnalysisConfig } from "../analysis/types.js";
 import { resolveRunPath } from "../run/locate.js";
 import type { VerifyResult } from "../verify/verify.js";
+import { cwdFlag } from "./findings.js";
 import type { SelectedQuickBrain } from "./quick-brain.js";
 
 export const QUICK_RUN_SCHEMA = "humanish.quick-run-result.v1" as const;
+
+export interface QuickRunAnalysisSummary {
+  readonly ok: boolean;
+  readonly provider: string;
+  readonly model: string;
+  readonly findingsCount: number;
+  readonly estimatedCostUsd: number | null;
+  readonly dispatched: boolean;
+  readonly artifactPath?: string;
+  readonly headlines?: string[];
+  readonly error?: string;
+}
 
 export interface QuickRunResult {
   readonly schema: typeof QUICK_RUN_SCHEMA;
@@ -43,11 +58,12 @@ export interface QuickRunResult {
   readonly inputMode: "paced" | "instant";
   readonly wallTimeSec: number;
   readonly estimatedCostUsd: number | null;
+  readonly participantCostUsd?: number | null;
   readonly steps: number;
   readonly outcome?: string;
   readonly summary?: string;
   readonly findings: string[];
-  readonly detours: string[];
+  readonly warnings?: string[];
   readonly cacheDir?: string;
   readonly bundleDir?: string;
   readonly observerPath?: string;
@@ -56,23 +72,20 @@ export interface QuickRunResult {
     readonly shareSafety: VerifyResult["shareSafety"]["status"];
     readonly reasons?: string[];
   };
-  readonly analysis?: {
-    readonly ok: boolean;
-    readonly provider: string;
-    readonly model: string;
-    readonly findingsCount: number;
-    readonly artifactPath?: string;
-    readonly headlines?: string[];
-    readonly error?: string;
-  };
+  readonly analysis?: QuickRunAnalysisSummary;
   readonly error?: {
     readonly code: string;
     readonly message: string;
   };
 }
 
-/** Extract a plain-English summary and bullet findings from the finished participant trace. */
-export function extractClosingSummary(trace: ActorTrace | undefined): {
+/**
+ * Extract structured findings (debrief friction reports and non-liked impressions) plus a
+ * plain-English closing summary from the participant trace without guessing findings from prose.
+ */
+export function extractClosingSummary(
+  trace: Pick<ActorTrace, "debrief" | "impressions" | "items" | "reason"> | undefined,
+): {
   summary: string;
   findings: string[];
 } {
@@ -102,35 +115,7 @@ export function extractClosingSummary(trace: ActorTrace | undefined): {
     summaryParts.push(trace.reason.trim());
   }
   const summary = summaryParts.join(" ").trim();
-  if (findings.length === 0 && summary) {
-    for (const sentence of summary.split(/(?<=[.!?])\s+/)) {
-      if (
-        /\b(broken|did nothing|does nothing|nothing happened|nothing changed|no effect|didn't|did not|unresponsive|workaround|bug|issue|error|fail|stuck|truncat|swapped|reversed|instead|enter)\b/i.test(
-          sentence,
-        )
-      ) {
-        findings.push(sentence.trim());
-      }
-    }
-  }
   return { summary, findings: [...new Set(findings)].slice(0, 8) };
-}
-
-/** Detect common UI control bypasses reported across participant actions and summary prose. */
-export function detectDetours(trace: ActorTrace | undefined, summary: string): string[] {
-  const actions = (trace?.items ?? [])
-    .filter((item) => item.kind === "ui_action" && typeof item.title === "string")
-    .map((item) => item.title!);
-  const pressedEnter = actions.some((title) => /keypress.*enter/i.test(title));
-  if (
-    pressedEnter &&
-    /\bsave\b/i.test(summary) &&
-    /\benter\b/i.test(summary) &&
-    /(did nothing|didn't|did not|unresponsive|broken|workaround|instead)/i.test(summary)
-  ) {
-    return ["Unresponsive Save control bypassed via Enter key workaround"];
-  }
-  return [];
 }
 
 function formatVerifyClarity(verify: NonNullable<QuickRunResult["verify"]>): string {
@@ -142,21 +127,32 @@ function formatVerifyClarity(verify: NonNullable<QuickRunResult["verify"]>): str
   return `${status} (${verify.shareSafety})${note}`;
 }
 
+function formatVerifyCommand(cacheDir: string | undefined): string {
+  if (!cacheDir) return "humanish verify";
+  const flag = cwdFlag(cacheDir);
+  return flag ? `humanish verify${flag}` : `humanish verify --cwd ${cacheDir}`;
+}
+
 /** Render a plain-English terminal summary for one zero-config quick-run result. */
 export function formatQuickRunHuman(result: QuickRunResult): string {
   const lines: string[] = [];
-  if (!result.ok && result.error) {
-    lines.push(`humanish quick-run failed: ${result.error.message}`);
-    if (result.cacheDir) lines.push(`cache:    ${result.cacheDir}`);
-    return `${lines.join("\n")}\n`;
-  }
-
   const costText =
     result.estimatedCostUsd === null ? "unpriced" : `~$${result.estimatedCostUsd.toFixed(4)}`;
-  lines.push("");
-  lines.push(
-    `humanish quick-run complete (${result.wallTimeSec.toFixed(1)}s, ${result.steps} steps, ${costText})`,
-  );
+
+  if (!result.ok && result.error) {
+    lines.push(`humanish quick-run failed: ${result.error.message}`);
+    if (result.bundleDir === undefined) {
+      if (result.cacheDir) lines.push(`cache:    ${result.cacheDir}`);
+      return `${lines.join("\n")}\n`;
+    }
+    lines.push(`session:  ${result.wallTimeSec.toFixed(1)}s, ${result.steps} steps, ${costText}`);
+  } else {
+    lines.push("");
+    lines.push(
+      `humanish quick-run complete (${result.wallTimeSec.toFixed(1)}s, ${result.steps} steps, ${costText})`,
+    );
+  }
+
   if (result.brain) {
     lines.push(
       `brain:    ${result.brain.model} (${result.brain.vendor}, ${result.inputMode}) via ${result.brain.keyName}`,
@@ -165,12 +161,6 @@ export function formatQuickRunHuman(result: QuickRunResult): string {
   lines.push(`target:   ${result.url}`);
   if (result.persona) lines.push(`persona:  ${result.persona}`);
   if (result.outcome) lines.push(`outcome:  ${result.outcome}`);
-
-  if (result.detours.length > 0) {
-    lines.push("");
-    lines.push("Detours detected:");
-    for (const item of result.detours) lines.push(`  - ${item}`);
-  }
 
   if (result.findings.length > 0) {
     lines.push("");
@@ -184,8 +174,12 @@ export function formatQuickRunHuman(result: QuickRunResult): string {
   if (result.analysis) {
     lines.push("");
     if (result.analysis.ok) {
+      const analysisCost =
+        result.analysis.estimatedCostUsd === null
+          ? "unpriced"
+          : `~$${result.analysis.estimatedCostUsd.toFixed(4)}`;
       lines.push(
-        `Analysis (${result.analysis.provider} ${result.analysis.model}): ${result.analysis.findingsCount} finding${result.analysis.findingsCount === 1 ? "" : "s"}`,
+        `Analysis (${result.analysis.provider} ${result.analysis.model}, ${analysisCost}): ${result.analysis.findingsCount} finding${result.analysis.findingsCount === 1 ? "" : "s"}`,
       );
       for (const headline of result.analysis.headlines ?? []) {
         lines.push(`  - ${headline}`);
@@ -200,21 +194,32 @@ export function formatQuickRunHuman(result: QuickRunResult): string {
     }
   }
 
+  if (result.warnings && result.warnings.length > 0) {
+    lines.push("");
+    for (const warning of result.warnings) lines.push(`warning:  ${warning}`);
+  }
+
   lines.push("");
   if (result.verify) {
     lines.push(
-      `verify:   ${formatVerifyClarity(result.verify)} -> humanish verify --cwd ${result.cacheDir}`,
+      `verify:   ${formatVerifyClarity(result.verify)} -> ${formatVerifyCommand(result.cacheDir)}`,
     );
   }
   if (result.observerPath) lines.push(`observer: ${result.observerPath}`);
-  lines.push("reopen:   humanish observe --latest-quick");
-  if (result.cacheDir) {
-    lines.push(`bundle:   ${result.bundleDir ?? result.cacheDir} (0 repo files written)`);
+  if (result.bundleDir) {
+    lines.push("reopen:   humanish observe --latest-quick");
+    lines.push(`bundle:   ${result.bundleDir} (0 repo files written)`);
+  } else if (result.cacheDir) {
+    lines.push(`cache:    ${result.cacheDir}`);
   }
   return `${lines.join("\n")}\n`;
 }
 
-/** Wrap a CuaProvider to enforce optional `--turns` limits and emit turn progress callbacks. */
+/**
+ * Wrap a CuaProvider via a transparent Proxy so every provider property and capability (such as
+ * `requireReportedUsageForSpendCap`, `requestPolicy`, `executionProfile`, and `conversation`)
+ * stays intact while enforcing `--turns` through `ComputerUseAdmissionLimitError`.
+ */
 export function wrapQuickProvider(
   inner: CuaProvider,
   options: {
@@ -224,14 +229,19 @@ export function wrapQuickProvider(
 ): {
   provider: CuaProvider;
   getUsage: () => ActorTokenUsage;
+  isUsageComplete: () => boolean;
   getActionCount: () => number;
 } {
   const usage: ActorTokenUsage = {};
   let turnCount = 0;
   let actionCount = 0;
+  let usageComplete = true;
 
-  const addUsage = (u: CuaTurn["usage"]) => {
-    if (!u) return;
+  const recordUsage = (u: CuaTurn["usage"]) => {
+    if (!u) {
+      usageComplete = false;
+      return;
+    }
     usage.input = (usage.input ?? 0) + (u.input ?? 0);
     usage.output = (usage.output ?? 0) + (u.output ?? 0);
     if (u.cachedInput !== undefined) {
@@ -242,91 +252,75 @@ export function wrapQuickProvider(
     }
   };
 
-  const provider: CuaProvider = {
-    id: inner.id,
-    ...(inner.version === undefined ? {} : { version: inner.version }),
-    ...(inner.modelSettings === undefined ? {} : { modelSettings: inner.modelSettings }),
-    capabilities: inner.capabilities,
-    ...(inner.requiresFrame === undefined ? {} : { requiresFrame: inner.requiresFrame }),
-    ...(inner.outputLimitRetry === undefined ? {} : { outputLimitRetry: inner.outputLimitRetry }),
-    ...(inner.batchFailure === undefined ? {} : { batchFailure: inner.batchFailure }),
-    ...(inner.batchScreenshots === undefined ? {} : { batchScreenshots: inner.batchScreenshots }),
-    get interactionUsageIncomplete() {
-      return inner.interactionUsageIncomplete ?? false;
-    },
-    get conversation() {
-      return (
-        inner.conversation ?? {
-          mode: "explicit_context" as const,
-          explicitReason: "stateless_api" as const,
-          summarizedTurns: 0,
-          requests: [],
-        }
-      );
-    },
-    async nextTurn(
-      req: CuaTurnRequest,
-      signal: AbortSignal,
-      spend?: CuaSpendGate,
-    ): Promise<CuaTurn> {
-      if (options.maxTurns !== undefined && turnCount >= options.maxTurns) {
-        return {
-          actions: [],
-          pendingSafetyChecks: [],
-          done: true,
-          message: `Stopped after reaching the quick-run turn limit (${options.maxTurns} turns).`,
-        };
-      }
-      turnCount += 1;
-      const turn = await inner.nextTurn(req, signal, spend);
-      addUsage(turn.usage);
-      actionCount += turn.actions.length;
-      const labels = turn.actions.map((action) => {
-        if (action.kind === "click") return `click(${action.x},${action.y})`;
-        if (action.kind === "type") return `type(${action.text.length} chars)`;
-        if (action.kind === "keypress") return `keypress(${action.keys.join("+")})`;
-        return action.kind;
-      });
-      options.onStep(turnCount, labels, turn.done ? "finished" : undefined);
-      return turn;
-    },
-    ...(inner.debrief
-      ? {
-          debrief: async (req: CuaTurnRequest, signal: AbortSignal) => {
-            const turn = await inner.debrief!(req, signal);
-            addUsage(turn.usage);
-            return turn;
-          },
-        }
-      : {}),
-    ...(inner.requestImpressions
-      ? {
-          requestImpressions: async (req: CuaTurnRequest, signal: AbortSignal) => {
-            const turn = await inner.requestImpressions!(req, signal);
-            addUsage(turn.usage);
-            return turn;
-          },
-        }
-      : {}),
-    close: () => (inner.close ? inner.close() : Promise.resolve()),
+  const nextTurn = async (
+    req: CuaTurnRequest,
+    signal: AbortSignal,
+    spend?: CuaSpendGate,
+  ): Promise<CuaTurn> => {
+    if (options.maxTurns !== undefined && turnCount >= options.maxTurns) {
+      throw new ComputerUseAdmissionLimitError();
+    }
+    turnCount += 1;
+    const turn = await inner.nextTurn(req, signal, spend);
+    recordUsage(turn.usage);
+    actionCount += turn.actions.length;
+    const labels = turn.actions.map((action) => {
+      if (action.kind === "click") return `click(${action.x},${action.y})`;
+      if (action.kind === "type") return `type(${action.text.length} chars)`;
+      if (action.kind === "keypress") return `keypress(${action.keys.join("+")})`;
+      return action.kind;
+    });
+    options.onStep(turnCount, labels, turn.done ? "finished" : undefined);
+    return turn;
   };
+
+  const debrief = inner.debrief
+    ? async (req: CuaTurnRequest, signal: AbortSignal): Promise<CuaTurn> => {
+        const turn = await inner.debrief!(req, signal);
+        recordUsage(turn.usage);
+        return turn;
+      }
+    : undefined;
+
+  const requestImpressions = inner.requestImpressions
+    ? async (req: CuaTurnRequest, signal: AbortSignal): Promise<CuaTurn> => {
+        const turn = await inner.requestImpressions!(req, signal);
+        recordUsage(turn.usage);
+        return turn;
+      }
+    : undefined;
+
+  const provider = new Proxy(inner, {
+    get(target, prop) {
+      if (prop === "nextTurn") return nextTurn;
+      if (prop === "debrief") return debrief;
+      if (prop === "requestImpressions") return requestImpressions;
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 
   return {
     provider,
     getUsage: () => ({ ...usage }),
+    isUsageComplete: () => usageComplete,
     getActionCount: () => actionCount,
   };
 }
 
-function analysisConfigForBrain(brain: SelectedQuickBrain, maxCostUsd: number): AnalysisConfig {
-  const cap = Math.max(1, maxCostUsd);
+function analysisConfigForBrain(
+  brain: SelectedQuickBrain,
+  maxCostUsd: number,
+  timeoutMs: number,
+): AnalysisConfig {
+  const boundedTimeout = Math.max(1, Math.min(DEFAULT_ANALYSIS_TIMEOUT_MS, Math.floor(timeoutMs)));
   if (brain.vendor === "google") {
     return {
       provider: "gemini",
       model: DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL,
       question: null,
-      maxCostUsd: cap,
-      timeoutMs: DEFAULT_ANALYSIS_TIMEOUT_MS,
+      maxCostUsd,
+      timeoutMs: boundedTimeout,
       maxOutputTokens: DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS,
     };
   }
@@ -335,8 +329,8 @@ function analysisConfigForBrain(brain: SelectedQuickBrain, maxCostUsd: number): 
       provider: "anthropic",
       model: DEFAULT_ANTHROPIC_ANALYSIS_MODEL,
       question: null,
-      maxCostUsd: cap,
-      timeoutMs: DEFAULT_ANALYSIS_TIMEOUT_MS,
+      maxCostUsd,
+      timeoutMs: boundedTimeout,
       maxOutputTokens: DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS,
     };
   }
@@ -344,46 +338,130 @@ function analysisConfigForBrain(brain: SelectedQuickBrain, maxCostUsd: number): 
     model: DEFAULT_ANALYSIS_MODEL,
     reasoningEffort: DEFAULT_ANALYSIS_EFFORT,
     question: null,
-    maxCostUsd: cap,
-    timeoutMs: DEFAULT_ANALYSIS_TIMEOUT_MS,
+    maxCostUsd,
+    timeoutMs: boundedTimeout,
     maxOutputTokens: DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS,
   };
 }
 
-/** Run optional single-key post-run analysis (`--analyze`) on a completed quick-run bundle. */
-export async function runQuickPostAnalysis(
-  cacheDir: string,
-  runId: string,
-  brain: SelectedQuickBrain,
-  maxUsd: number,
-  log: (line: string) => void,
-): Promise<NonNullable<QuickRunResult["analysis"]>> {
-  const analysisConfig = analysisConfigForBrain(brain, maxUsd);
-  const analysisProviderName = analysisConfig.provider ?? "openai";
-  log(`running post-run analysis (${analysisProviderName} ${analysisConfig.model})...`);
+/**
+ * Run optional single-key post-run analysis (`--analyze`) under the remaining `--max-usd`
+ * admission budget and remaining `--timeout` deadline. Admission caps check expected cost before
+ * dispatch and are not a provider billing guarantee.
+ */
+export async function runQuickPostAnalysis(args: {
+  readonly cacheDir: string;
+  readonly runId: string;
+  readonly brain: SelectedQuickBrain;
+  readonly maxUsd: number;
+  readonly participantCostUsd: number | null;
+  readonly deadlineMs: number;
+  readonly log: (line: string) => void;
+}): Promise<QuickRunAnalysisSummary> {
+  const { cacheDir, runId, brain, maxUsd, participantCostUsd, deadlineMs, log } = args;
+  const previewConfig = analysisConfigForBrain(brain, maxUsd, DEFAULT_ANALYSIS_TIMEOUT_MS);
+  const analysisProviderName = previewConfig.provider ?? "openai";
+  const model = previewConfig.model;
+
+  if (participantCostUsd === null) {
+    return {
+      ok: false,
+      provider: analysisProviderName,
+      model,
+      findingsCount: 0,
+      estimatedCostUsd: null,
+      dispatched: false,
+      error:
+        "Cannot establish the remaining --max-usd budget for post-run analysis because participant cost is unknown.",
+    };
+  }
+
+  const remainingBudgetUsd = Number((maxUsd - participantCostUsd).toFixed(4));
+  if (remainingBudgetUsd <= 0) {
+    return {
+      ok: false,
+      provider: analysisProviderName,
+      model,
+      findingsCount: 0,
+      estimatedCostUsd: 0,
+      dispatched: false,
+      error: `The $${maxUsd.toFixed(2)} --max-usd limit was already reached by participant spend ($${participantCostUsd.toFixed(4)}). Raise --max-usd to include post-run analysis.`,
+    };
+  }
+
+  const remainingTimeoutMs = Math.floor(deadlineMs - Date.now());
+  if (remainingTimeoutMs < 1_000) {
+    return {
+      ok: false,
+      provider: analysisProviderName,
+      model,
+      findingsCount: 0,
+      estimatedCostUsd: 0,
+      dispatched: false,
+      error: "The --timeout deadline elapsed before post-run analysis could start.",
+    };
+  }
+
+  const analysisConfig = analysisConfigForBrain(brain, remainingBudgetUsd, remainingTimeoutMs);
+  log(
+    `running post-run analysis (${analysisProviderName} ${model}, remaining admission budget $${remainingBudgetUsd.toFixed(4)})...`,
+  );
   const analyzed = await analyzeRun(
     cacheDir,
     runId,
     { config: analysisConfig, preferLargerOutput: true },
     { apiKey: brain.apiKey },
   );
+  const dispatched = analyzed.usage?.dispatched === true;
+  const estimatedCostUsd = !dispatched
+    ? 0
+    : analyzed.usage?.usageComplete === true
+      ? analyzed.usage.estimatedCostUsd
+      : null;
+
   if (!analyzed.ok) {
     return {
       ok: false,
       provider: analysisProviderName,
-      model: analysisConfig.model,
+      model,
       findingsCount: 0,
+      estimatedCostUsd,
+      dispatched,
       error: analyzed.error?.message ?? "Analysis failed.",
     };
   }
+
   const prepared = await resolveRunPath(cacheDir, runId).catch(() => null);
   const loadedAnalysis = prepared ? await loadAnalysis(prepared).catch(() => null) : null;
-  const foundList = loadedAnalysis?.analysis?.result?.findings ?? [];
+  if (
+    prepared === null ||
+    loadedAnalysis === null ||
+    loadedAnalysis.state !== "ready" ||
+    loadedAnalysis.analysis?.result === null ||
+    loadedAnalysis.analysis?.result === undefined
+  ) {
+    return {
+      ok: false,
+      provider: analysisProviderName,
+      model,
+      findingsCount: 0,
+      estimatedCostUsd,
+      dispatched,
+      ...(analyzed.artifactPath === undefined
+        ? {}
+        : { artifactPath: path.resolve(cacheDir, analyzed.artifactPath) }),
+      error: "Analysis finished, but the saved analysis artifact could not be read.",
+    };
+  }
+
+  const foundList = loadedAnalysis.analysis.result.findings;
   return {
     ok: true,
     provider: analysisProviderName,
-    model: analysisConfig.model,
+    model,
     findingsCount: foundList.length,
+    estimatedCostUsd,
+    dispatched,
     ...(analyzed.artifactPath === undefined
       ? {}
       : { artifactPath: path.resolve(cacheDir, analyzed.artifactPath) }),

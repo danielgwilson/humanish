@@ -42,10 +42,12 @@ describe("localhost dev-server probe", () => {
     expect(DEFAULT_DEV_PROBE_TIMEOUT_MS).toBe(350);
   });
 
-  it("detects a live loopback HTML server and extracts its title", async () => {
+  it("detects a live loopback HTML server and strips terminal escapes from its title", async () => {
     const port = await startServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end("<!doctype html><html><head><title>Tiny Tasks</title></head><body>Hi</body></html>");
+      res.end(
+        "<!doctype html><html><head><title>\u001b[31mTiny\tTasks\u0007</title></head><body>Hi</body></html>",
+      );
     });
 
     const found = await probeLocalDevServers(".", { ports: [port] });
@@ -66,30 +68,64 @@ describe("localhost dev-server probe", () => {
     expect(found).toEqual([{ port, url: `http://localhost:${port}`, title: "Cold App" }]);
   });
 
-  it("detects a non-HTML HTTP server without waiting for a title", async () => {
-    const port = await startServer((_req, res) => {
+  it("detects a 302 redirect web app and destroys streaming responses without hanging", async () => {
+    const redirectPort = await startServer((_req, res) => {
+      res.writeHead(302, { location: "/login" });
+      res.write("redirecting");
+      // Intentionally leave stream open to confirm the probe destroys the response immediately.
+    });
+    const streamPort = await startServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: keepalive\n\n");
+    });
+
+    const startedAt = Date.now();
+    const found = await probeLocalDevServers(".", {
+      ports: [redirectPort, streamPort],
+      timeoutMs: 350,
+    });
+    expect(Date.now() - startedAt).toBeLessThan(1000);
+    expect(found).toEqual([{ port: redirectPort, url: `http://localhost:${redirectPort}` }]);
+  });
+
+  it("ignores AirPlay 403 responses and plain JSON API endpoints", async () => {
+    const airplayPort = await startServer((_req, res) => {
+      res.writeHead(403, { server: "AirTunes/740.25.1", "content-type": "text/html" });
+      res.end("<html><title>Forbidden</title></html>");
+    });
+    const jsonPort = await startServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
     });
 
-    const found = await probeLocalDevServers(".", { ports: [port] });
-    expect(found).toEqual([{ port, url: `http://localhost:${port}` }]);
+    const found = await probeLocalDevServers(".", { ports: [airplayPort, jsonPort] });
+    expect(found).toEqual([]);
   });
 
-  it("discovers explicit ports declared in package.json dev and start scripts", async () => {
+  it("ranks package.json dev ports ahead of common ports and ignores arbitrary colon numbers", async () => {
     const port = await startServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end("<!doctype html><html><head><title>Script App</title></head><body></body></html>");
     });
+    const fakeColonPort = await startServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><head><title>Not A Port</title></head><body></body></html>");
+    });
     tempDir = await mkdtemp(path.join(tmpdir(), "humanish-dev-probe-"));
     await writeFile(
       path.join(tempDir, "package.json"),
-      JSON.stringify({ name: "demo", scripts: { dev: `PORT=${port} node server.mjs` } }),
+      JSON.stringify({
+        name: "demo",
+        scripts: {
+          dev: `PORT=${port} node server.mjs --label foo:${fakeColonPort}`,
+        },
+      }),
       "utf8",
     );
 
     const found = await probeLocalDevServers(tempDir);
-    expect(found.some((entry) => entry.port === port && entry.title === "Script App")).toBe(true);
+    expect(found[0]).toEqual({ port, url: `http://localhost:${port}`, title: "Script App" });
+    expect(found.some((entry) => entry.port === fakeColonPort)).toBe(false);
   });
 
   it("drops a server that exceeds the per-port timeout budget", async () => {

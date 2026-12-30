@@ -216,6 +216,21 @@ function nextCommandsForStudies(args: {
 export function formatOrientationHuman(state: OrientationState): string {
   const lines: string[] = [`humanish: ${PRODUCT_SENTENCE}`, ""];
 
+  if (!state.initialized) {
+    lines.push("This project is not set up yet.");
+  } else {
+    const studies = state.studyCount === 1 ? "1 study" : `${state.studyCount} studies`;
+    const runs =
+      state.runCount === 0
+        ? "no runs yet"
+        : state.runCount === 1
+          ? "1 run"
+          : `${state.runCount} runs`;
+    lines.push(
+      `This project has ${studies} and ${runs}${state.latestRunId ? ` (latest: ${state.latestRunId})` : ""}.`,
+    );
+  }
+
   const primaryServer = state.detectedServers?.[0];
   if (primaryServer !== undefined) {
     const label = primaryServer.title ? ` (${primaryServer.title})` : "";
@@ -229,19 +244,6 @@ export function formatOrientationHuman(state: OrientationState): string {
         .join(", ");
       lines.push(`Other local apps listening: ${others}`);
     }
-  } else if (!state.initialized) {
-    lines.push("This project is not set up yet.");
-  } else {
-    const studies = state.studyCount === 1 ? "1 study" : `${state.studyCount} studies`;
-    const runs =
-      state.runCount === 0
-        ? "no runs yet"
-        : state.runCount === 1
-          ? "1 run"
-          : `${state.runCount} runs`;
-    lines.push(
-      `This project has ${studies} and ${runs}${state.latestRunId ? ` (latest: ${state.latestRunId})` : ""}.`,
-    );
   }
 
   lines.push("");

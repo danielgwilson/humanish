@@ -62,46 +62,74 @@ beforeEach(async () => {
 
 async function runAnalyzeCli(
   args: readonly string[],
-): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  options: { readonly json?: boolean } = {},
+): Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  discoveries: number;
+  ghCalls: number;
+}> {
   const stdout: string[] = [];
   const stderr: string[] = [];
   let exitCode = 0;
+  let discoveries = 0;
+  let ghCalls = 0;
   const program = createProgram({
     writeOut: (text) => stdout.push(text),
     writeErr: (text) => stderr.push(text),
     setExitCode: (code) => {
       exitCode = code;
     },
-    keyDiscovery: (options) =>
-      discoverProviderKeys({
-        ...options,
-        deps: { homeDir: home, execText: async () => null },
-      }),
+    keyDiscovery: (discoveryArgs) => {
+      discoveries += 1;
+      return discoverProviderKeys({
+        ...discoveryArgs,
+        deps: {
+          homeDir: home,
+          execText: async () => {
+            ghCalls += 1;
+            return null;
+          },
+        },
+      });
+    },
   });
   program.exitOverride();
-  await program.parseAsync(["node", "humanish", "analyze", "--cwd", project, ...args, "--json"], {
-    from: "node",
-  });
-  return { exitCode, stdout: stdout.join(""), stderr: stderr.join("") };
+  const fullArgs = [
+    "node",
+    "humanish",
+    "analyze",
+    "--cwd",
+    project,
+    ...args,
+    ...(options.json === false ? [] : ["--json"]),
+  ];
+  await program.parseAsync(fullArgs, { from: "node" });
+  return { exitCode, stdout: stdout.join(""), stderr: stderr.join(""), discoveries, ghCalls };
 }
 
 describe("autoSelectAnalysisProvider", () => {
   it("selects openai, gemini, or anthropic from whichever single key is set", () => {
-    expect(autoSelectAnalysisProvider({ OPENAI_API_KEY: "sk-o" })).toEqual({
+    expect(autoSelectAnalysisProvider({ OPENAI_API_KEY: "synthetic-o" })).toEqual({
       provider: "openai",
       model: "gpt-6.1-sol",
+      keyName: "OPENAI_API_KEY",
     });
-    expect(autoSelectAnalysisProvider({ GEMINI_API_KEY: "AIza-g" })).toEqual({
+    expect(autoSelectAnalysisProvider({ GEMINI_API_KEY: "synthetic-g" })).toEqual({
       provider: "gemini",
       model: "gemini-helium",
+      keyName: "GEMINI_API_KEY",
     });
-    expect(autoSelectAnalysisProvider({ GOOGLE_API_KEY: "AIza-goog" })).toEqual({
+    expect(autoSelectAnalysisProvider({ GOOGLE_API_KEY: "synthetic-goog" })).toEqual({
       provider: "gemini",
       model: "gemini-helium",
+      keyName: "GOOGLE_API_KEY",
     });
-    expect(autoSelectAnalysisProvider({ ANTHROPIC_API_KEY: "sk-ant" })).toEqual({
+    expect(autoSelectAnalysisProvider({ ANTHROPIC_API_KEY: "synthetic-ant" })).toEqual({
       provider: "anthropic",
       model: "claude-sonnet-5-6",
+      keyName: "ANTHROPIC_API_KEY",
     });
     expect(autoSelectAnalysisProvider({})).toBeUndefined();
   });
@@ -109,67 +137,88 @@ describe("autoSelectAnalysisProvider", () => {
 
 describe("CLI analyze single-key auto-selection", () => {
   it("dispatches OpenAI gpt-6.1-sol when only OPENAI_API_KEY is exported", async () => {
-    vi.stubEnv("OPENAI_API_KEY", "sk-openai-only");
-    await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"]);
+    vi.stubEnv("OPENAI_API_KEY", "synthetic-openai-only");
+    const res = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"]);
+    expect(res.ghCalls).toBe(0);
     expect(sent.calls).toHaveLength(1);
     expect(sent.calls[0]?.url).toBe("https://api.openai.com/v1/responses");
-    expect(sent.calls[0]?.headers.Authorization).toBe("Bearer sk-openai-only");
+    expect(sent.calls[0]?.headers.Authorization).toBe("Bearer synthetic-openai-only");
     expect(sent.calls[0]?.body.model).toBe("gpt-6.1-sol");
   });
 
-  it("dispatches Gemini gemini-helium when only GEMINI_API_KEY is exported", async () => {
-    vi.stubEnv("GEMINI_API_KEY", "AIza-gemini-only");
-    await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"]);
+  it("dispatches Gemini gemini-helium when only GEMINI_API_KEY or GOOGLE_API_KEY is exported", async () => {
+    vi.stubEnv("GEMINI_API_KEY", "synthetic-gemini-only");
+    const { stderr } = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"], { json: false });
     expect(sent.calls).toHaveLength(1);
     expect(sent.calls[0]?.url).toBe(
       "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent",
     );
-    expect(sent.calls[0]?.headers["x-goog-api-key"]).toBe("AIza-gemini-only");
-  });
+    expect(sent.calls[0]?.headers["x-goog-api-key"]).toBe("synthetic-gemini-only");
+    expect(stderr).toContain("Analyst: gemini gemini-helium (from GEMINI_API_KEY)");
 
-  it("dispatches Gemini gemini-helium when only GOOGLE_API_KEY is exported", async () => {
-    vi.stubEnv("GOOGLE_API_KEY", "AIza-google-only");
+    sent.calls.length = 0;
+    vi.stubEnv("GEMINI_API_KEY", undefined);
+    vi.stubEnv("GOOGLE_API_KEY", "synthetic-google-only");
     await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"]);
     expect(sent.calls).toHaveLength(1);
-    expect(sent.calls[0]?.url).toBe(
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent",
-    );
-    expect(sent.calls[0]?.headers["x-goog-api-key"]).toBe("AIza-google-only");
+    expect(sent.calls[0]?.headers["x-goog-api-key"]).toBe("synthetic-google-only");
   });
 
   it("dispatches Anthropic claude-sonnet-5-6 when only ANTHROPIC_API_KEY is exported", async () => {
-    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-only");
-    await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"]);
+    vi.stubEnv("ANTHROPIC_API_KEY", "synthetic-ant-only");
+    const { stderr } = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"], { json: false });
     expect(sent.calls).toHaveLength(1);
     expect(sent.calls[0]?.url).toBe("https://api.anthropic.com/v1/messages");
-    expect(sent.calls[0]?.headers["x-api-key"]).toBe("sk-ant-only");
+    expect(sent.calls[0]?.headers["x-api-key"]).toBe("synthetic-ant-only");
     expect(sent.calls[0]?.body.model).toBe("claude-sonnet-5-6");
+    expect(stderr).toContain("Analyst: anthropic claude-sonnet-5-6 (from ANTHROPIC_API_KEY)");
   });
 
-  it("prefers an explicit GEMINI_API_KEY in process env over OPENAI_API_KEY in keys.env", async () => {
+  it("keeps stored OPENAI_API_KEY ahead of ambient ANTHROPIC_API_KEY or GOOGLE_API_KEY", async () => {
     vi.stubEnv("HUMANISH_STRICT_KEYS", "");
-    setUserKey("OPENAI_API_KEY", "sk-stored-openai", process.env, { homeDir: home });
-    vi.stubEnv("GEMINI_API_KEY", "AIza-explicit-env");
+    setUserKey("OPENAI_API_KEY", "synthetic-stored-openai", process.env, { homeDir: home });
+    vi.stubEnv("ANTHROPIC_API_KEY", "synthetic-ambient-ant");
 
     await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"]);
     expect(sent.calls).toHaveLength(1);
-    expect(sent.calls[0]?.url).toContain("gemini-helium:generateContent");
-    expect(sent.calls[0]?.headers["x-goog-api-key"]).toBe("AIza-explicit-env");
+    expect(sent.calls[0]?.url).toBe("https://api.openai.com/v1/responses");
+    expect(sent.calls[0]?.headers.Authorization).toBe("Bearer synthetic-stored-openai");
   });
 
-  it("discovers a stored GEMINI_API_KEY when process env has no key at all", async () => {
+  it("discovers a stored GEMINI_API_KEY and keeps --dry-run consistent without key discovery", async () => {
     vi.stubEnv("HUMANISH_STRICT_KEYS", "");
-    setUserKey("GEMINI_API_KEY", "AIza-stored-gemini", process.env, { homeDir: home });
+    setUserKey("GEMINI_API_KEY", "synthetic-stored-gemini", process.env, { homeDir: home });
 
-    await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"]);
+    const dry = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5", "--dry-run"], {
+      json: false,
+    });
+    expect(dry.exitCode).toBe(0);
+    expect(dry.discoveries).toBe(0);
+    expect(dry.stderr).toContain("Analyst: gemini gemini-helium (from GEMINI_API_KEY)");
+    expect(sent.calls).toHaveLength(0);
+
+    const live = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"]);
+    expect(live.ghCalls).toBe(0);
     expect(sent.calls).toHaveLength(1);
     expect(sent.calls[0]?.url).toContain("gemini-helium:generateContent");
-    expect(sent.calls[0]?.headers["x-goog-api-key"]).toBe("AIza-stored-gemini");
+    expect(sent.calls[0]?.headers["x-goog-api-key"]).toBe("synthetic-stored-gemini");
+  });
+
+  it("validates --max-cost before running key discovery", async () => {
+    vi.stubEnv("HUMANISH_STRICT_KEYS", "");
+    const res = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "nonsense"]);
+    expect(res.exitCode).toBe(2);
+    expect(res.discoveries).toBe(0);
+    expect(sent.calls).toHaveLength(0);
+    expect(JSON.parse(res.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "ANALYSIS_CONFIG_INVALID" },
+    });
   });
 
   it("infers provider anthropic when --model claude-sonnet-5-6 is passed without --provider", async () => {
-    vi.stubEnv("OPENAI_API_KEY", "sk-openai-also-set");
-    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-selected");
+    vi.stubEnv("OPENAI_API_KEY", "synthetic-openai-also-set");
+    vi.stubEnv("ANTHROPIC_API_KEY", "synthetic-ant-selected");
     await runAnalyzeCli(["--run", RUN_ID, "--model", "claude-sonnet-5-6", "--max-cost", "5"]);
     expect(sent.calls).toHaveLength(1);
     expect(sent.calls[0]?.url).toBe("https://api.anthropic.com/v1/messages");
@@ -189,7 +238,7 @@ describe("CLI analyze single-key auto-selection", () => {
   });
 
   it("never falls back to OpenAI when --provider anthropic is explicit and ANTHROPIC_API_KEY is missing", async () => {
-    vi.stubEnv("OPENAI_API_KEY", "sk-openai-present");
+    vi.stubEnv("OPENAI_API_KEY", "synthetic-openai-present");
     const { exitCode, stdout } = await runAnalyzeCli([
       "--run",
       RUN_ID,

@@ -1,10 +1,17 @@
-// Cache path resolution for zero-config quick-runs, shared by `quick` and `observe --latest-quick`.
-// Writes stay under `$XDG_CACHE_HOME/humanish/quick-runs` (or `~/.cache/humanish/quick-runs`),
-// honoring `HUMANISH_QUICK_RUN_DIR`, so quick-runs never touch the current working directory.
+// Cache path validation and lookup for zero-config quick-runs, shared by `quick` and
+// `observe --latest-quick`. Writes stay under `$XDG_CACHE_HOME/humanish/quick-runs` (or
+// `~/.cache/humanish/quick-runs`), honoring `HUMANISH_QUICK_RUN_DIR`, and refuse symlinked
+// roots or destinations inside the current working project so quick-runs never touch cwd.
 
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+
+import { isPathInside, resolveExistingRunDirectory, resolvePhysicalCwd } from "../run/paths.js";
+import { isNodeError } from "../run/type-guards.js";
+
+/** Naming contract for minted quick-run IDs and their cache subdirectories. */
+const QUICK_RUN_ID_PATTERN = /^quick-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z-[0-9a-f]{6}$/;
 
 /** Cache root for ephemeral quick-runs (`HUMANISH_QUICK_RUN_DIR`, `$XDG_CACHE_HOME/humanish/quick-runs`, or `~/.cache/...`). */
 export function quickRunsCacheRoot(
@@ -28,66 +35,115 @@ export interface LatestQuickRun {
   readonly runId: string;
 }
 
-async function isRegularFile(filePath: string): Promise<boolean> {
-  try {
-    return (await lstat(filePath)).isFile();
-  } catch {
-    return false;
-  }
-}
-
-async function resolveRunInCacheEntry(
-  cacheDir: string,
-  entryName: string,
-): Promise<{ readonly runId: string; readonly mtimeMs: number } | null> {
-  const directBundle = path.join(cacheDir, ".humanish", "runs", entryName, "run.json");
-  if (await isRegularFile(directBundle)) {
-    const stat = await lstat(directBundle).catch(() => null);
-    if (stat) return { runId: entryName, mtimeMs: stat.mtimeMs };
-  }
-  const runsDir = path.join(cacheDir, ".humanish", "runs");
-  const subEntries = await readdir(runsDir).catch(() => [] as string[]);
-  let newest: { readonly runId: string; readonly mtimeMs: number } | null = null;
-  for (const name of subEntries) {
-    const bundlePath = path.join(runsDir, name, "run.json");
-    if (!(await isRegularFile(bundlePath))) continue;
-    const stat = await lstat(bundlePath).catch(() => null);
-    if (!stat) continue;
-    if (
-      newest === null ||
-      stat.mtimeMs > newest.mtimeMs ||
-      (stat.mtimeMs === newest.mtimeMs && name > newest.runId)
-    ) {
-      newest = { runId: name, mtimeMs: stat.mtimeMs };
+/** Resolve the physical destination of `targetPath` by resolving its nearest existing ancestor. */
+async function resolvePhysicalTargetPath(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  const missing: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const physical = await realpath(cursor);
+      return missing.length === 0 ? physical : path.join(physical, ...missing.reverse());
+    } catch (error) {
+      if (!isNodeError(error) || error.code !== "ENOENT") {
+        throw error;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      missing.push(path.basename(cursor));
+      cursor = parent;
     }
   }
-  return newest;
 }
 
-/** Locate the most recent completed or in-progress quick-run stored in the quick-runs cache dir. */
+/**
+ * Create and validate the cache root and `<root>/<runId>` directory for a new quick-run.
+ * Refuses symlinked roots, non-directory paths, and destinations inside `cwd` so the
+ * zero-repo-writes boundary holds even when `HUMANISH_QUICK_RUN_DIR` is overridden.
+ */
+export async function prepareQuickRunCacheDir(
+  runId: string,
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home = homedir(),
+): Promise<{ readonly root: string; readonly cacheDir: string }> {
+  if (!QUICK_RUN_ID_PATTERN.test(runId)) {
+    throw new Error(`Invalid quick-run id "${runId}".`);
+  }
+  const root = quickRunsCacheRoot(env, home);
+  const [physicalCwd, physicalRoot] = await Promise.all([
+    resolvePhysicalCwd(cwd),
+    resolvePhysicalTargetPath(root),
+  ]);
+  if (isPathInside(path.resolve(cwd), root) || isPathInside(physicalCwd, physicalRoot)) {
+    throw new Error(
+      `Quick-run cache directory "${root}" is inside the current working directory. Set HUMANISH_QUICK_RUN_DIR outside the project (or unset it) so quick-runs write zero repo files.`,
+    );
+  }
+
+  let rootStat;
+  try {
+    rootStat = await lstat(root);
+  } catch (error) {
+    if (!isNodeError(error) || error.code !== "ENOENT") {
+      throw error;
+    }
+    await mkdir(root, { recursive: true });
+    rootStat = await lstat(root);
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(
+      `Quick-run cache root "${root}" must be a non-symlink directory, not a symlink or file.`,
+    );
+  }
+
+  const cacheDir = path.join(root, runId);
+  await mkdir(cacheDir);
+  const dirStat = await lstat(cacheDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Quick-run cache entry "${cacheDir}" must be a non-symlink directory.`);
+  }
+  return { root, cacheDir };
+}
+
+/** Locate the most recent quick-run bundle stored under the validated quick-runs cache root. */
 export async function findLatestQuickRun(
   env: Readonly<Record<string, string | undefined>> = process.env,
   home = homedir(),
 ): Promise<LatestQuickRun | null> {
   const root = quickRunsCacheRoot(env, home);
   const rootStat = await lstat(root).catch(() => null);
-  if (!rootStat || !rootStat.isDirectory()) return null;
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
 
   const entries = await readdir(root).catch(() => [] as string[]);
   let best: { cacheDir: string; runId: string; mtimeMs: number } | null = null;
 
   for (const name of entries) {
+    if (!QUICK_RUN_ID_PATTERN.test(name)) continue;
     const candidateDir = path.join(root, name);
     const dirStat = await lstat(candidateDir).catch(() => null);
-    if (!dirStat || !dirStat.isDirectory()) continue;
-    const found = await resolveRunInCacheEntry(candidateDir, name);
-    if (!found) continue;
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+
+    // Validate the full `.humanish/runs/<name>` chain with no intervening directory symlinks.
+    const runDir = await resolveExistingRunDirectory(candidateDir, name).catch(() => null);
+    if (runDir === null) continue;
+    const bundlePath = path.join(runDir, "run.json");
+    const bundleStat = await lstat(bundlePath).catch(() => null);
+    if (
+      !bundleStat ||
+      bundleStat.isSymbolicLink() ||
+      !bundleStat.isFile() ||
+      bundleStat.nlink > 1
+    ) {
+      continue;
+    }
+
     if (
       best === null ||
-      found.mtimeMs > best.mtimeMs ||
-      (found.mtimeMs === best.mtimeMs && found.runId > best.runId)
+      bundleStat.mtimeMs > best.mtimeMs ||
+      (bundleStat.mtimeMs === best.mtimeMs && name > best.runId)
     ) {
-      best = { cacheDir: candidateDir, runId: found.runId, mtimeMs: found.mtimeMs };
+      best = { cacheDir: candidateDir, runId: name, mtimeMs: bundleStat.mtimeMs };
     }
   }
 

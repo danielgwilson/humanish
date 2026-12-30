@@ -16,6 +16,13 @@ export interface DetectedDevServer {
   readonly title?: string;
 }
 
+const PACKAGE_PORT_PATTERN =
+  /(?:--port(?:=|\s+)|-p\s+|\bPORT=|(?:localhost|127\.0\.0\.1|0\.0\.0\.0):)(\d{2,5})\b/g;
+
+const ANSI_ESCAPE_PATTERN =
+  /\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f-\u009f]/g;
+
 /** Extract explicit port numbers mentioned in package.json dev/start scripts. */
 async function packageScriptPorts(cwd: string): Promise<number[]> {
   try {
@@ -26,7 +33,7 @@ async function packageScriptPorts(cwd: string): Promise<number[]> {
     for (const key of ["dev", "start", "serve", "preview"]) {
       const value = parsed.scripts[key];
       if (typeof value !== "string") continue;
-      for (const match of value.matchAll(/(?:--port(?:=|\s+)|-p\s+|PORT=|:)(\d{2,5})\b/g)) {
+      for (const match of value.matchAll(PACKAGE_PORT_PATTERN)) {
         const port = Number.parseInt(match[1]!, 10);
         if (port >= 1024 && port <= 65535) found.add(port);
       }
@@ -40,7 +47,11 @@ async function packageScriptPorts(cwd: string): Promise<number[]> {
 function extractHtmlTitle(body: string): string | undefined {
   const match = /<title[^>]*>([^<]{1,120})<\/title>/i.exec(body);
   if (!match) return undefined;
-  const cleaned = match[1]!.replace(/\s+/g, " ").trim();
+  const cleaned = match[1]!
+    .replace(ANSI_ESCAPE_PATTERN, "")
+    .replace(CONTROL_CHAR_PATTERN, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   return cleaned.length > 0 ? cleaned.slice(0, 60) : undefined;
 }
 
@@ -69,14 +80,31 @@ function probeHostPort(host: string, port: number, timeoutMs: number): Promise<P
         headers: { accept: "text/html,*/*;q=0.5" },
       },
       (res) => {
-        let body = "";
+        const serverHeader = String(res.headers.server ?? "");
+        const statusCode = res.statusCode ?? 0;
         const contentType = String(res.headers["content-type"] ?? "");
-        const wantsTitle = contentType.includes("text/html");
-        if (!wantsTitle) {
-          res.resume();
+        const isRedirect =
+          statusCode >= 300 && statusCode < 400 && typeof res.headers.location === "string";
+        const isHtml =
+          statusCode >= 200 &&
+          statusCode < 300 &&
+          /(?:text\/html|application\/xhtml\+xml)/i.test(contentType);
+
+        // Reject macOS AirPlay Receiver (403 on port 5000 with Server: AirTunes/...) and
+        // non-web API daemons, destroying the stream immediately so keep-alive/streaming sockets
+        // never hold the CLI open.
+        if (/airtunes|airplay/i.test(serverHeader) || (!isHtml && !isRedirect)) {
+          res.destroy();
+          done({ state: "missed" });
+          return;
+        }
+        if (isRedirect) {
+          res.destroy();
           done({ state: "found", server: { port, url } });
           return;
         }
+
+        let body = "";
         res.setEncoding("utf8");
         res.on("data", (chunk: string) => {
           body += chunk;
@@ -94,6 +122,7 @@ function probeHostPort(host: string, port: number, timeoutMs: number): Promise<P
           }
         });
         res.on("end", () => {
+          res.destroy();
           const title = extractHtmlTitle(body);
           done({
             state: "found",
@@ -105,6 +134,7 @@ function probeHostPort(host: string, port: number, timeoutMs: number): Promise<P
           });
         });
         res.on("error", () => {
+          res.destroy();
           done({ state: "found", server: { port, url } });
         });
       },
@@ -136,7 +166,7 @@ async function probeSinglePort(port: number, timeoutMs: number): Promise<Detecte
 
 /**
  * Probe loopback dev ports in parallel within a bounded per-port timeout (default 350 ms).
- * Returns live HTTP servers ordered by configured port priority.
+ * Ports explicitly declared in package.json scripts rank ahead of common default ports.
  */
 export async function probeLocalDevServers(
   cwd: string,
@@ -144,7 +174,7 @@ export async function probeLocalDevServers(
 ): Promise<DetectedDevServer[]> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_DEV_PROBE_TIMEOUT_MS;
   const extraPorts = options.ports === undefined ? await packageScriptPorts(cwd) : [];
-  const ports = [...new Set([...(options.ports ?? COMMON_DEV_PORTS), ...extraPorts])];
+  const ports = [...new Set([...extraPorts, ...(options.ports ?? COMMON_DEV_PORTS)])];
   const results = await Promise.all(ports.map((port) => probeSinglePort(port, timeoutMs)));
   return results.filter((entry): entry is DetectedDevServer => entry !== null);
 }

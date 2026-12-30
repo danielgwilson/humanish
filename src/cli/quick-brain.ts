@@ -1,11 +1,15 @@
-// Single-key auto-brain selection for zero-config quick-runs. Prefers explicit process
-// environment keys before falling back to humanish's key discovery chain, so exporting
-// GEMINI_API_KEY or ANTHROPIC_API_KEY selects that vendor even if another key sits in keys.env.
+// Single-key auto-brain selection for zero-config quick-runs. Resolves available model keys in
+// one pass (honoring process env, `.humanish/local/provider.env`, and `keys.env` without spawning
+// unrelated vendor CLIs) and picks the fastest default computer-use model for the active vendor.
 
 import { participantEffortReason, resolveParticipantModel } from "../actors/computer-use/models.js";
 import type { ParticipantVendor } from "../actors/computer-use/providers.js";
 import type { ReasoningEffort } from "../actors/reasoning-effort.js";
-import { discoverProviderKeys, type KeyResolutionDeps } from "../keys/key-resolution.js";
+import {
+  discoverProviderKeys,
+  MODEL_API_KEYS,
+  type KeyResolutionDeps,
+} from "../keys/key-resolution.js";
 
 export interface SelectedQuickBrain {
   readonly vendor: ParticipantVendor;
@@ -14,26 +18,13 @@ export interface SelectedQuickBrain {
   readonly apiKey: string;
   readonly keyName: string;
   readonly keySource: string;
-  readonly transport: "http" | "websocket";
-  readonly imageFormat: "png" | "jpeg";
 }
+
+type QuickBrainFailureCode = "HUMANISH_QUICK_INVALID_OPTION" | "HUMANISH_QUICK_KEYS_MISSING";
 
 export type QuickBrainSelection =
   | { readonly ok: true; readonly brain: SelectedQuickBrain }
-  | { readonly ok: false; readonly message: string };
-
-/**
- * Optional extension hook allowing alternate quick-run transports (such as a streaming voice
- * session) to customize the resolved brain without duplicating single-key discovery.
- */
-export type QuickBrainCustomizer = (
-  selected: SelectedQuickBrain,
-  context: {
-    readonly explicitProvider: boolean;
-    readonly explicitModel: boolean;
-    readonly explicitEffort: boolean;
-  },
-) => QuickBrainSelection | undefined;
+  | { readonly ok: false; readonly code: QuickBrainFailureCode; readonly message: string };
 
 interface KeyMatch {
   readonly vendor: ParticipantVendor;
@@ -63,104 +54,84 @@ function keySetAliasForVendor(vendor: ParticipantVendor): string {
   return vendor === "google" ? "gemini" : vendor;
 }
 
-function readExplicitKey(
+function readKeyFromResolvedEnv(
   env: Readonly<Record<string, string | undefined>>,
+  sources: ReadonlyMap<string, string>,
   vendor: ParticipantVendor,
 ): KeyMatch | null {
+  const sourceOf = (name: string): string => sources.get(name) ?? "process env";
   if (vendor === "openai") {
     const val = env.OPENAI_API_KEY?.trim();
     return val
-      ? { vendor, apiKey: val, keyName: "OPENAI_API_KEY", keySource: "process env" }
+      ? { vendor, apiKey: val, keyName: "OPENAI_API_KEY", keySource: sourceOf("OPENAI_API_KEY") }
       : null;
   }
   if (vendor === "google") {
     const gemini = env.GEMINI_API_KEY?.trim();
-    if (gemini)
-      return { vendor, apiKey: gemini, keyName: "GEMINI_API_KEY", keySource: "process env" };
+    if (gemini) {
+      return {
+        vendor,
+        apiKey: gemini,
+        keyName: "GEMINI_API_KEY",
+        keySource: sourceOf("GEMINI_API_KEY"),
+      };
+    }
     const google = env.GOOGLE_API_KEY?.trim();
-    if (google)
-      return { vendor, apiKey: google, keyName: "GOOGLE_API_KEY", keySource: "process env" };
+    if (google) {
+      return {
+        vendor,
+        apiKey: google,
+        keyName: "GOOGLE_API_KEY",
+        keySource: sourceOf("GOOGLE_API_KEY"),
+      };
+    }
     return null;
   }
   const anthropic = env.ANTHROPIC_API_KEY?.trim();
   return anthropic
-    ? { vendor, apiKey: anthropic, keyName: "ANTHROPIC_API_KEY", keySource: "process env" }
+    ? {
+        vendor,
+        apiKey: anthropic,
+        keyName: "ANTHROPIC_API_KEY",
+        keySource: sourceOf("ANTHROPIC_API_KEY"),
+      }
     : null;
 }
 
-async function resolveKeyForVendor(
-  vendor: ParticipantVendor,
+async function resolveAvailableModelKeys(
   cwd: string,
   env: NodeJS.ProcessEnv,
   deps?: KeyResolutionDeps,
-): Promise<KeyMatch | null> {
-  const direct = readExplicitKey(env, vendor);
-  if (direct) return direct;
-  const scratch: NodeJS.ProcessEnv = { ...env };
+): Promise<{
+  readonly resolvedEnv: NodeJS.ProcessEnv;
+  readonly sources: ReadonlyMap<string, string>;
+}> {
+  const resolvedEnv: NodeJS.ProcessEnv = { ...env };
   const fills = await discoverProviderKeys({
     cwd,
-    env: scratch,
+    env: resolvedEnv,
     announce: () => {},
+    only: MODEL_API_KEYS,
     ...(deps === undefined ? {} : { deps }),
   });
-  const byName = new Map(fills.map((fill) => [fill.name, fill.source]));
-  const discovered = readExplicitKey(scratch, vendor);
-  if (!discovered) return null;
   return {
-    ...discovered,
-    keySource: byName.get(discovered.keyName) ?? "discovered store",
+    resolvedEnv,
+    sources: new Map(fills.map((fill) => [fill.name, fill.source])),
   };
 }
 
 function defaultBrainForVendor(
   vendor: ParticipantVendor,
-): Pick<SelectedQuickBrain, "model" | "effort" | "transport" | "imageFormat"> {
-  if (vendor === "openai") {
-    return {
-      model: "gpt-6.1-terra",
-      effort: "low",
-      transport: "websocket",
-      imageFormat: "jpeg",
-    };
-  }
-  if (vendor === "google") {
-    return {
-      model: "gemini-helium",
-      effort: "low",
-      transport: "http",
-      imageFormat: "jpeg",
-    };
-  }
-  return {
-    model: "claude-sonnet-5-6",
-    effort: "low",
-    transport: "http",
-    imageFormat: "jpeg",
-  };
-}
-
-function finalizeBrain(
-  brain: SelectedQuickBrain,
-  options: {
-    readonly provider?: string;
-    readonly model?: string;
-    readonly effort?: ReasoningEffort;
-    readonly customize?: QuickBrainCustomizer;
-  },
-): QuickBrainSelection {
-  if (options.customize === undefined) return { ok: true, brain };
-  const customized = options.customize(brain, {
-    explicitProvider: options.provider !== undefined,
-    explicitModel: options.model !== undefined,
-    explicitEffort: options.effort !== undefined,
-  });
-  return customized ?? { ok: true, brain };
+): Pick<SelectedQuickBrain, "model" | "effort"> {
+  if (vendor === "openai") return { model: "gpt-6.1-terra", effort: "low" };
+  if (vendor === "google") return { model: "gemini-helium", effort: "low" };
+  return { model: "claude-sonnet-5-6", effort: "low" };
 }
 
 /**
- * Pick the fastest available computer-use brain from whichever single API key is set.
- * Supports explicit `--provider`, `--model`, and `--effort` overrides, plus a clean
- * `customize` seam for alternate quick-run transports.
+ * Pick the fastest available computer-use brain from whichever single API key is configured.
+ * Supports explicit `--provider`, `--model`, and `--effort` overrides and discovers model keys
+ * once without spawning unrelated vendor CLIs.
  */
 export async function selectQuickBrain(options: {
   readonly cwd: string;
@@ -169,7 +140,6 @@ export async function selectQuickBrain(options: {
   readonly model?: string;
   readonly effort?: ReasoningEffort;
   readonly keyDeps?: KeyResolutionDeps;
-  readonly customize?: QuickBrainCustomizer;
 }): Promise<QuickBrainSelection> {
   const { cwd, env, provider, model, effort, keyDeps } = options;
 
@@ -179,6 +149,7 @@ export async function selectQuickBrain(options: {
     if (normalizedProvider === undefined) {
       return {
         ok: false,
+        code: "HUMANISH_QUICK_INVALID_OPTION",
         message: `Unsupported --provider "${provider}". Use openai, google (or gemini), or anthropic.`,
       };
     }
@@ -187,34 +158,34 @@ export async function selectQuickBrain(options: {
   if (model !== undefined) {
     const resolved = resolveParticipantModel(model, normalizedProvider);
     if (!resolved.ok) {
-      return { ok: false, message: resolved.reason };
+      return { ok: false, code: "HUMANISH_QUICK_INVALID_OPTION", message: resolved.reason };
     }
     const effortError = participantEffortReason(resolved, effort, "--effort");
     if (effortError !== undefined) {
-      return { ok: false, message: effortError };
+      return { ok: false, code: "HUMANISH_QUICK_INVALID_OPTION", message: effortError };
     }
-    const key = await resolveKeyForVendor(resolved.vendor, cwd, env, keyDeps);
+    const { resolvedEnv, sources } = await resolveAvailableModelKeys(cwd, env, keyDeps);
+    const key = readKeyFromResolvedEnv(resolvedEnv, sources, resolved.vendor);
     if (!key) {
       const envName = keyEnvNameForVendor(resolved.vendor);
       return {
         ok: false,
+        code: "HUMANISH_QUICK_KEYS_MISSING",
         message: `Model ${model} needs ${envName}. Export ${envName} or run \`humanish keys set ${keySetAliasForVendor(resolved.vendor)}\`.`,
       };
     }
     const defaults = defaultBrainForVendor(resolved.vendor);
-    return finalizeBrain(
-      {
+    return {
+      ok: true,
+      brain: {
         vendor: resolved.vendor,
         model: resolved.model,
         effort: effort ?? defaults.effort,
         apiKey: key.apiKey,
         keyName: key.keyName,
         keySource: key.keySource,
-        transport: defaults.transport,
-        imageFormat: defaults.imageFormat,
       },
-      options,
-    );
+    };
   }
 
   if (normalizedProvider !== undefined) {
@@ -222,83 +193,61 @@ export async function selectQuickBrain(options: {
     const resolved = resolveParticipantModel(defaults.model, normalizedProvider);
     if (resolved.ok) {
       const effortError = participantEffortReason(resolved, effort, "--effort");
-      if (effortError !== undefined) return { ok: false, message: effortError };
+      if (effortError !== undefined) {
+        return { ok: false, code: "HUMANISH_QUICK_INVALID_OPTION", message: effortError };
+      }
     }
-    const key = await resolveKeyForVendor(normalizedProvider, cwd, env, keyDeps);
+    const { resolvedEnv, sources } = await resolveAvailableModelKeys(cwd, env, keyDeps);
+    const key = readKeyFromResolvedEnv(resolvedEnv, sources, normalizedProvider);
     if (!key) {
       const envName = keyEnvNameForVendor(normalizedProvider);
       return {
         ok: false,
+        code: "HUMANISH_QUICK_KEYS_MISSING",
         message: `Provider ${normalizedProvider} needs ${envName}. Export ${envName} or run \`humanish keys set ${keySetAliasForVendor(normalizedProvider)}\`.`,
       };
     }
-    return finalizeBrain(
-      {
+    return {
+      ok: true,
+      brain: {
         vendor: normalizedProvider,
         model: defaults.model,
         effort: effort ?? defaults.effort,
         apiKey: key.apiKey,
         keyName: key.keyName,
         keySource: key.keySource,
-        transport: defaults.transport,
-        imageFormat: defaults.imageFormat,
       },
-      options,
-    );
+    };
   }
 
-  // Check explicit process env first so a single exported key always wins over stored keys.
+  const { resolvedEnv, sources } = await resolveAvailableModelKeys(cwd, env, keyDeps);
   for (const vendor of VENDOR_ORDER) {
-    const explicit = readExplicitKey(env, vendor);
-    if (!explicit) continue;
-    const defaults = defaultBrainForVendor(vendor);
-    const resolved = resolveParticipantModel(defaults.model, vendor);
-    if (resolved.ok) {
-      const effortError = participantEffortReason(resolved, effort, "--effort");
-      if (effortError !== undefined) return { ok: false, message: effortError };
-    }
-    return finalizeBrain(
-      {
-        vendor,
-        model: defaults.model,
-        effort: effort ?? defaults.effort,
-        apiKey: explicit.apiKey,
-        keyName: explicit.keyName,
-        keySource: explicit.keySource,
-        transport: defaults.transport,
-        imageFormat: defaults.imageFormat,
-      },
-      options,
-    );
-  }
-
-  // No explicit process env key: check the humanish key discovery chain.
-  for (const vendor of VENDOR_ORDER) {
-    const found = await resolveKeyForVendor(vendor, cwd, env, keyDeps);
+    const found = readKeyFromResolvedEnv(resolvedEnv, sources, vendor);
     if (!found) continue;
     const defaults = defaultBrainForVendor(vendor);
     const resolved = resolveParticipantModel(defaults.model, vendor);
     if (resolved.ok) {
       const effortError = participantEffortReason(resolved, effort, "--effort");
-      if (effortError !== undefined) return { ok: false, message: effortError };
+      if (effortError !== undefined) {
+        return { ok: false, code: "HUMANISH_QUICK_INVALID_OPTION", message: effortError };
+      }
     }
-    return finalizeBrain(
-      {
+    return {
+      ok: true,
+      brain: {
         vendor,
         model: defaults.model,
         effort: effort ?? defaults.effort,
         apiKey: found.apiKey,
         keyName: found.keyName,
         keySource: found.keySource,
-        transport: defaults.transport,
-        imageFormat: defaults.imageFormat,
       },
-      options,
-    );
+    };
   }
 
   return {
     ok: false,
+    code: "HUMANISH_QUICK_KEYS_MISSING",
     message:
       "No model API key found. Export any one key (OPENAI_API_KEY, GEMINI_API_KEY, or ANTHROPIC_API_KEY) or save one with `humanish keys set openai|gemini|anthropic`.",
   };

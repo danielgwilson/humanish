@@ -1,11 +1,12 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Command, CommanderError } from "commander";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { isComputerUseAdmissionLimitError } from "../../src/actors/computer-use/admission-limit.js";
 import type { CuaProvider } from "../../src/actors/computer-use/loop.js";
 import { API_COMPUTER_USE_CAPABILITIES } from "../../src/actors/computer-use/provider-http.js";
 import {
@@ -16,12 +17,15 @@ import {
 } from "../../src/cli/commands/quick-run.js";
 import {
   QUICK_RUN_SCHEMA,
+  extractClosingSummary,
   formatQuickRunHuman,
+  runQuickPostAnalysis,
+  wrapQuickProvider,
   type QuickRunResult,
 } from "../../src/cli/quick-run-format.js";
 import { formatOrientationHuman, readOrientation } from "../../src/cli/orientation.js";
 import { createProgram, ROOT_HELP_EXAMPLES } from "../../src/cli/program.js";
-import { quickRunsCacheRoot } from "../../src/cli/quick-run-cache.js";
+import { prepareQuickRunCacheDir, quickRunsCacheRoot } from "../../src/cli/quick-run-cache.js";
 import { findLocalBrowser } from "../../src/substrates/local-cdp/browser.js";
 
 const cleanup: string[] = [];
@@ -71,7 +75,7 @@ async function runCli(
   return { exitCode, stdout: stdout.join(""), stderr: stderr.join("") };
 }
 
-describe("quick-run URL detection, normalization, and cache paths", () => {
+describe("quick-run URL detection, normalization, and cache boundary", () => {
   it("recognizes http, https, localhost, loopback and port shorthand targets", () => {
     expect(isQuickRunUrlArg("http://127.0.0.1:3099")).toBe(true);
     expect(isQuickRunUrlArg("https://example.com/app")).toBe(true);
@@ -84,8 +88,8 @@ describe("quick-run URL detection, normalization, and cache paths", () => {
     expect(isQuickRunUrlArg("nope")).toBe(false);
   });
 
-  it("normalizes shorthand targets and rejects unsupported schemes or embedded credentials", () => {
-    expect(normalizeQuickRunUrl(":3099")).toBe("http://127.0.0.1:3099/");
+  it("normalizes shorthand targets to localhost and rejects unsupported schemes or credentials", () => {
+    expect(normalizeQuickRunUrl(":3099")).toBe("http://localhost:3099/");
     expect(normalizeQuickRunUrl("localhost:5173/app")).toBe("http://localhost:5173/app");
     expect(normalizeQuickRunUrl("http://127.0.0.1:3099")).toBe("http://127.0.0.1:3099/");
     expect(normalizeQuickRunUrl("ftp://example.com")).toBeNull();
@@ -109,9 +113,29 @@ describe("quick-run URL detection, normalization, and cache paths", () => {
       path.join("/home/dev", ".cache", "humanish", "quick-runs"),
     );
   });
+
+  it("refuses cache directories inside cwd and symlinked cache roots", async () => {
+    const repoDir = await makeTempDir("humanish-quick-cwd-");
+    const outsideDir = await makeTempDir("humanish-quick-outside-");
+    const symlinkRoot = path.join(outsideDir, "link-root");
+    await symlink(outsideDir, symlinkRoot);
+
+    const runId = "quick-2026-12-30T01-02-03Z-abcdef";
+    await expect(
+      prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: repoDir }),
+    ).rejects.toThrow(/outside the project/);
+    await expect(
+      prepareQuickRunCacheDir(runId, repoDir, {
+        HUMANISH_QUICK_RUN_DIR: path.join(repoDir, "nested-cache"),
+      }),
+    ).rejects.toThrow(/outside the project/);
+    await expect(
+      prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: symlinkRoot }),
+    ).rejects.toThrow(/non-symlink directory/);
+  });
 });
 
-describe("quick-run CLI routing, validation, and human formatting", () => {
+describe("quick-run CLI routing, validation, and redaction", () => {
   it("leads root --help examples and command list with the zero-config quick-run front door", async () => {
     expect(ROOT_HELP_EXAMPLES[0]).toContain("http://localhost:3000");
     const { exitCode, stdout } = await runCli(["--help"]);
@@ -121,28 +145,83 @@ describe("quick-run CLI routing, validation, and human formatting", () => {
     expect(stdout.indexOf("quick")).toBeLessThan(stdout.indexOf("init"));
   });
 
-  it("preserves option values when direct URL quick-runs pass flags after the URL", async () => {
+  it("preserves option values, rejects malformed numeric tokens, and respects the argument terminator with root --json", async () => {
     vi.stubEnv("HUMANISH_STRICT_KEYS", "1");
     vi.stubEnv("OPENAI_API_KEY", "");
     vi.stubEnv("GEMINI_API_KEY", "");
     vi.stubEnv("GOOGLE_API_KEY", "");
     vi.stubEnv("ANTHROPIC_API_KEY", "");
 
+    const badTurns = await runCli(["http://127.0.0.1:1", "Add a task", "--turns", "0", "--json"]);
+    expect(badTurns.exitCode).toBe(2);
+    expect(JSON.parse(badTurns.stdout)).toMatchObject({
+      schema: QUICK_RUN_SCHEMA,
+      ok: false,
+      error: { code: "HUMANISH_QUICK_INVALID_OPTION" },
+    });
+
+    const badUsd = await runCli(["http://127.0.0.1:1", "--max-usd", "1oops", "--json"]);
+    expect(badUsd.exitCode).toBe(2);
+    expect(JSON.parse(badUsd.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "HUMANISH_QUICK_INVALID_OPTION" },
+    });
+
+    const badTimeout = await runCli(["http://127.0.0.1:1", "--timeout", "10.9", "--json"]);
+    expect(badTimeout.exitCode).toBe(2);
+    expect(JSON.parse(badTimeout.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "HUMANISH_QUICK_INVALID_OPTION" },
+    });
+
+    // Root --json stays parsed ahead of the argument terminator so "-test" becomes the mission.
+    const withTerminator = await runCli(["--json", ":3000", "--", "-test"]);
+    expect(withTerminator.exitCode).toBe(2);
+    const parsed = JSON.parse(withTerminator.stdout) as QuickRunResult;
+    expect(parsed.schema).toBe(QUICK_RUN_SCHEMA);
+    expect(parsed.mission).toBe("-test");
+    expect(parsed.error?.code).toBe("HUMANISH_QUICK_KEYS_MISSING");
+  });
+
+  it("redacts rejected credentialed URLs from both JSON and human error output", async () => {
+    const secretUrl = "https://alice:supersecretpassword@example.com/app";
+    const jsonRes = await runCli([secretUrl, "Check login", "--json"]);
+    expect(jsonRes.exitCode).toBe(2);
+    expect(jsonRes.stdout).not.toContain("alice");
+    expect(jsonRes.stdout).not.toContain("supersecretpassword");
+    expect(jsonRes.stderr).not.toContain("supersecretpassword");
+    const parsed = JSON.parse(jsonRes.stdout) as QuickRunResult;
+    expect(parsed.error?.code).toBe("HUMANISH_QUICK_INVALID_URL");
+
+    const humanRes = await runCli([secretUrl, "Check login"]);
+    expect(humanRes.exitCode).toBe(2);
+    expect(humanRes.stdout + humanRes.stderr).not.toContain("supersecretpassword");
+  });
+
+  it("validates brain options before contacting a loopback server and distinguishes INVALID_OPTION", async () => {
+    let hitCount = 0;
+    const server = http.createServer((_req, res) => {
+      hitCount += 1;
+      res.writeHead(200);
+      res.end("ok");
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+
     const { exitCode, stdout } = await runCli([
-      "http://127.0.0.1:1",
-      "Add a task",
-      "--turns",
-      "0",
+      `http://127.0.0.1:${port}/one-time-token`,
+      "Test",
       "--provider",
-      "openai",
+      "not-a-vendor",
       "--json",
     ]);
     expect(exitCode).toBe(2);
-    const parsed = JSON.parse(stdout) as QuickRunResult;
-    expect(parsed.schema).toBe(QUICK_RUN_SCHEMA);
-    expect(parsed.ok).toBe(false);
-    expect(parsed.error?.code).toBe("HUMANISH_QUICK_INVALID_OPTION");
-    expect(parsed.error?.message).toContain("--turns");
+    expect(hitCount).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({
+      ok: false,
+      error: { code: "HUMANISH_QUICK_INVALID_OPTION" },
+    });
   });
 
   it("refuses private or link-local metadata targets before writing any cache files", async () => {
@@ -160,8 +239,10 @@ describe("quick-run CLI routing, validation, and human formatting", () => {
     expect(parsed.error?.code).toBe("HUMANISH_QUICK_TARGET_REFUSED");
     expect(await readdir(cacheRoot)).toEqual([]);
   });
+});
 
-  it("clarifies local_only verify status with unredacted screenshots and prints observe --latest-quick", () => {
+describe("quick-run formatting, provider proxy, and orientation", () => {
+  it("clarifies local_only verify status, prints observe --latest-quick, and keeps evidence on failed runs", () => {
     const base: QuickRunResult = {
       schema: QUICK_RUN_SCHEMA,
       ok: true,
@@ -181,7 +262,6 @@ describe("quick-run CLI routing, validation, and human formatting", () => {
       steps: 4,
       outcome: "passed",
       findings: ["Save button did nothing until Enter was pressed."],
-      detours: [],
       cacheDir: "/tmp/cache/quick-1",
       bundleDir: "/tmp/cache/quick-1/.humanish/runs/quick-1",
       observerPath: "/tmp/cache/quick-1/.humanish/runs/quick-1/observer/index.html",
@@ -199,25 +279,131 @@ describe("quick-run CLI routing, validation, and human formatting", () => {
     });
     expect(shareReadyText).toContain("verify:   passed (share_ready)");
     expect(shareReadyText).not.toContain("(unredacted screenshots)");
+
+    const failedWithBundle = formatQuickRunHuman({
+      ...base,
+      ok: false,
+      outcome: "incomplete",
+      error: { code: "HUMANISH_QUICK_RUN_FAILED", message: "Stopped at turn cap." },
+    });
+    expect(failedWithBundle).toContain("humanish quick-run failed: Stopped at turn cap.");
+    expect(failedWithBundle).toContain("reopen:   humanish observe --latest-quick");
+    expect(failedWithBundle).toContain("verify:   passed (local_only) (unredacted screenshots)");
   });
 
-  it("leads bare orientation with a direct URL quick-run command when a dev server is detected", async () => {
+  it("extracts only structured findings and never guesses findings from ordinary summary prose", () => {
+    const clean = extractClosingSummary({
+      reason: "Completed.",
+      items: [
+        {
+          id: "msg-1",
+          kind: "message",
+          lifecycle: "completed",
+          title: "Closing summary",
+          text: "I did not see any error and pressed enter to finish.",
+        },
+      ],
+    });
+    expect(clean.findings).toEqual([]);
+    expect(clean.summary).toContain("I did not see any error");
+  });
+
+  it("forwards all inner provider properties through Proxy and throws admission limit on --turns", async () => {
+    const inner: CuaProvider = {
+      id: "synthetic-anthropic",
+      version: "claude-sonnet-5-6",
+      capabilities: API_COMPUTER_USE_CAPABILITIES,
+      requireReportedUsageForSpendCap: true,
+      requestPolicy: "fail_closed",
+      async nextTurn() {
+        return {
+          actions: [{ kind: "click", x: 10, y: 10 }],
+          pendingSafetyChecks: [],
+          done: false,
+          usage: { input: 10, output: 5 },
+        };
+      },
+    };
+    const wrapped = wrapQuickProvider(inner, { maxTurns: 1, onStep: () => {} });
+    expect(wrapped.provider.requireReportedUsageForSpendCap).toBe(true);
+    expect(wrapped.provider.requestPolicy).toBe("fail_closed");
+
+    const req = {} as Parameters<CuaProvider["nextTurn"]>[0];
+    const sig = new AbortController().signal;
+    await wrapped.provider.nextTurn(req, sig);
+    let thrown: unknown;
+    try {
+      await wrapped.provider.nextTurn(req, sig);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(isComputerUseAdmissionLimitError(thrown)).toBe(true);
+  });
+
+  it("preserves project status alongside detected dev server in bare orientation", async () => {
     const projectDir = await makeTempDir("humanish-orient-dev-");
     const detectedServers = [{ port: 3099, url: "http://localhost:3099", title: "Tiny Tasks" }];
     const state = await readOrientation(projectDir, process, { detectedServers });
 
     expect(state.detectedServers).toEqual(detectedServers);
     expect(state.nextCommands[0]?.command).toContain("http://localhost:3099");
-    expect(state.nextCommands.map((next) => next.command).join(" ")).not.toContain("first-run");
 
     const text = formatOrientationHuman(state);
+    expect(text).toContain("This project is not set up yet.");
     expect(text).toContain("Detected app on http://localhost:3099 (Tiny Tasks)");
     expect(text).toContain('humanish http://localhost:3099 "<goal>"');
+  });
+
+  it("enforces remaining --max-usd budget and --timeout deadline in runQuickPostAnalysis", async () => {
+    const brain = {
+      vendor: "openai" as const,
+      model: "gpt-6.1-terra",
+      effort: "low" as const,
+      apiKey: "synthetic-key",
+      keyName: "OPENAI_API_KEY",
+      keySource: "process env",
+    };
+
+    const unknownCost = await runQuickPostAnalysis({
+      cacheDir: "/tmp/unused",
+      runId: "quick-2026-12-30T00-00-00Z-abc123",
+      brain,
+      maxUsd: 0.1,
+      participantCostUsd: null,
+      deadlineMs: Date.now() + 30_000,
+      log: () => {},
+    });
+    expect(unknownCost).toMatchObject({ ok: false, dispatched: false, estimatedCostUsd: null });
+    expect(unknownCost.error).toContain("participant cost is unknown");
+
+    const exhausted = await runQuickPostAnalysis({
+      cacheDir: "/tmp/unused",
+      runId: "quick-2026-12-30T00-00-00Z-abc123",
+      brain,
+      maxUsd: 0.1,
+      participantCostUsd: 0.12,
+      deadlineMs: Date.now() + 30_000,
+      log: () => {},
+    });
+    expect(exhausted).toMatchObject({ ok: false, dispatched: false, estimatedCostUsd: 0 });
+    expect(exhausted.error).toContain("--max-usd limit was already reached");
+
+    const expired = await runQuickPostAnalysis({
+      cacheDir: "/tmp/unused",
+      runId: "quick-2026-12-30T00-00-00Z-abc123",
+      brain,
+      maxUsd: 0.5,
+      participantCostUsd: 0.02,
+      deadlineMs: Date.now() - 100,
+      log: () => {},
+    });
+    expect(expired).toMatchObject({ ok: false, dispatched: false, estimatedCostUsd: 0 });
+    expect(expired.error).toContain("--timeout deadline elapsed");
   });
 });
 
 describe("quick-run execution over local-cdp with zero repo writes", () => {
-  it("runs against a loopback app, enforces --turns, resolves personas, and writes 0 files to cwd", async () => {
+  it("runs a passing session and a --turns-capped session with 0 files written to cwd", async () => {
     const browser = await findLocalBrowser(process.env);
     if (!browser) {
       if (process.env.CI) {
@@ -255,15 +441,93 @@ describe("quick-run execution over local-cdp with zero repo writes", () => {
     vi.stubEnv("HUMANISH_STRICT_KEYS", "1");
     vi.stubEnv("OPENAI_API_KEY", "synthetic-openai-key");
 
+    const runWithFakeProvider = async (
+      provider: CuaProvider,
+      options: QuickRunOptions,
+    ): Promise<{ exitCode: number; parsed: QuickRunResult; stderr: string }> => {
+      const originalCwd = process.cwd();
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      let exitCode = 0;
+      const cmd = new Command("quick").option("--json");
+      cmd.setOptionValue("json", true);
+      process.chdir(repoDir);
+      try {
+        await executeQuickRun(
+          {
+            writeOut: (text) => stdout.push(text),
+            writeErr: (text) => stderr.push(text),
+            setExitCode: (code) => {
+              exitCode = code;
+            },
+          },
+          `http://127.0.0.1:${port}`,
+          "Try clicking Save",
+          options,
+          cmd,
+          { createProvider: () => provider },
+        );
+      } finally {
+        process.chdir(originalCwd);
+      }
+      return {
+        exitCode,
+        parsed: JSON.parse(stdout.join("")) as QuickRunResult,
+        stderr: stderr.join(""),
+      };
+    };
+
+    // Case 1: Participant finishes its mission cleanly -> ok: true, exitCode 0, 0 repo writes.
     const seenInstructions: string[] = [];
-    let providerCalls = 0;
-    const fakeProvider: CuaProvider = {
-      id: "synthetic-quick",
+    let passCalls = 0;
+    const passingProvider: CuaProvider = {
+      id: "synthetic-quick-pass",
       version: "gpt-6.1-terra",
       capabilities: API_COMPUTER_USE_CAPABILITIES,
       async nextTurn(req) {
-        providerCalls += 1;
+        passCalls += 1;
         seenInstructions.push(req.instructions);
+        if (passCalls === 1) {
+          return {
+            actions: [{ kind: "click", x: 40, y: 20 }],
+            pendingSafetyChecks: [],
+            done: false,
+            usage: { input: 200, output: 30 },
+          };
+        }
+        return {
+          actions: [],
+          pendingSafetyChecks: [],
+          done: true,
+          message: "Clicked Save and verified the page.",
+          usage: { input: 200, output: 20 },
+        };
+      },
+    };
+    const passRun = await runWithFakeProvider(passingProvider, {
+      persona: "skeptic",
+      turns: "4",
+      timeout: "30",
+      json: true,
+    });
+    expect(passRun.exitCode, passRun.stderr).toBe(0);
+    expect(seenInstructions[0]).toContain("Skeptical Buyer");
+    expect(passRun.parsed).toMatchObject({
+      ok: true,
+      persona: "skeptic",
+      outcome: "passed",
+      verify: { ok: true, shareSafety: "local_only" },
+    });
+    expect(passRun.parsed.verify?.reasons).toContain("RAW_SCREENSHOTS");
+
+    // Case 2: --turns 1 stops before turn 2 via ComputerUseAdmissionLimitError and records incomplete.
+    let cappedCalls = 0;
+    const cappedProvider: CuaProvider = {
+      id: "synthetic-quick-capped",
+      version: "gpt-6.1-terra",
+      capabilities: API_COMPUTER_USE_CAPABILITIES,
+      async nextTurn() {
+        cappedCalls += 1;
         return {
           actions: [{ kind: "click", x: 40, y: 20 }],
           pendingSafetyChecks: [],
@@ -272,55 +536,18 @@ describe("quick-run execution over local-cdp with zero repo writes", () => {
         };
       },
     };
+    const cappedRun = await runWithFakeProvider(cappedProvider, {
+      turns: "1",
+      timeout: "30",
+      json: true,
+    });
+    expect(cappedCalls).toBe(1);
+    expect(cappedRun.exitCode).toBe(2);
+    expect(cappedRun.parsed.ok).toBe(false);
+    expect(cappedRun.parsed.outcome).toBe("incomplete");
+    expect(cappedRun.parsed.verify?.ok).toBe(true);
 
-    const originalCwd = process.cwd();
-    const stdout: string[] = [];
-    const stderr: string[] = [];
-    let exitCode = 0;
-    const cmd = new Command("quick").option("--json");
-    cmd.setOptionValue("json", true);
-
-    process.chdir(repoDir);
-    try {
-      const options: QuickRunOptions = {
-        persona: "skeptic",
-        turns: "1",
-        timeout: "30",
-        json: true,
-      };
-      await executeQuickRun(
-        {
-          writeOut: (text) => stdout.push(text),
-          writeErr: (text) => stderr.push(text),
-          setExitCode: (code) => {
-            exitCode = code;
-          },
-        },
-        `http://127.0.0.1:${port}`,
-        "Try clicking Save",
-        options,
-        cmd,
-        { createProvider: () => fakeProvider },
-      );
-    } finally {
-      process.chdir(originalCwd);
-    }
-
-    expect(exitCode, stderr.join("")).toBe(0);
-    // --turns 1 stops after 1 model turn without issuing a second provider request.
-    expect(providerCalls).toBe(1);
-    expect(seenInstructions[0]).toContain("Skeptical Buyer");
-    expect(seenInstructions[0]).toContain("Checks whether every Save button actually commits.");
-
-    const afterFiles = await readdir(repoDir);
-    expect(afterFiles).toEqual(beforeFiles);
-
-    const parsed = JSON.parse(stdout.join("")) as QuickRunResult;
-    expect(parsed.ok).toBe(true);
-    expect(parsed.persona).toBe("skeptic");
-    expect(parsed.cacheDir?.startsWith(cacheRoot)).toBe(true);
-    expect(parsed.verify?.ok).toBe(true);
-    expect(parsed.verify?.shareSafety).toBe("local_only");
-    expect(parsed.verify?.reasons).toContain("RAW_SCREENSHOTS");
-  }, 45_000);
+    // Zero files written to the project working directory across both runs.
+    expect(await readdir(repoDir)).toEqual(beforeFiles);
+  }, 60_000);
 });

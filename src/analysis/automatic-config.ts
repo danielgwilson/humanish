@@ -4,7 +4,6 @@ import { analysisCostRange } from "./execute.js";
 import { DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS, MAX_ANALYSIS_OUTPUT_TOKENS } from "./output-limit.js";
 import { analysisEffort, analysisEfforts, isSupportedAnalysisModel } from "./models.js";
 import type { AnalysisApiVendor } from "./provider.js";
-import { analysisApiKey } from "../keys/key-resolution.js";
 import { isReasoningEffort, type ReasoningEffort } from "../actors/reasoning-effort.js";
 import { admissionRule } from "./admission.js";
 import { analysisRequestCount, EVIDENCE_LIMITS } from "./analysis-limits.js";
@@ -32,6 +31,42 @@ export const DEFAULT_ANTHROPIC_ANALYSIS_MODEL = "claude-sonnet-5-6";
 export interface AutoSelectedAnalysisProvider {
   readonly provider: AnalysisApiVendor;
   readonly model: string;
+  readonly keyName: string;
+}
+
+/**
+ * Pick an analysis provider and model from a set of available key names without touching secret
+ * values. Priority: OPENAI_API_KEY -> openai (gpt-6.1-sol), GEMINI_API_KEY/GOOGLE_API_KEY ->
+ * gemini (gemini-helium), ANTHROPIC_API_KEY -> anthropic (claude-sonnet-5-6).
+ */
+export function autoSelectAnalysisProviderFromNames(
+  availableKeyNames: ReadonlySet<string>,
+): AutoSelectedAnalysisProvider | undefined {
+  if (availableKeyNames.has("OPENAI_API_KEY")) {
+    return { provider: "openai", model: DEFAULT_ANALYSIS_MODEL, keyName: "OPENAI_API_KEY" };
+  }
+  if (availableKeyNames.has("GEMINI_API_KEY")) {
+    return {
+      provider: "gemini",
+      model: DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL,
+      keyName: "GEMINI_API_KEY",
+    };
+  }
+  if (availableKeyNames.has("GOOGLE_API_KEY")) {
+    return {
+      provider: "gemini",
+      model: DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL,
+      keyName: "GOOGLE_API_KEY",
+    };
+  }
+  if (availableKeyNames.has("ANTHROPIC_API_KEY")) {
+    return {
+      provider: "anthropic",
+      model: DEFAULT_ANTHROPIC_ANALYSIS_MODEL,
+      keyName: "ANTHROPIC_API_KEY",
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -43,16 +78,11 @@ export interface AutoSelectedAnalysisProvider {
 export function autoSelectAnalysisProvider(
   env: Readonly<Record<string, string | undefined>>,
 ): AutoSelectedAnalysisProvider | undefined {
-  if (analysisApiKey("openai", env).trim()) {
-    return { provider: "openai", model: DEFAULT_ANALYSIS_MODEL };
+  const present = new Set<string>();
+  for (const name of ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY"]) {
+    if ((env[name]?.trim() ?? "") !== "") present.add(name);
   }
-  if (analysisApiKey("gemini", env).trim()) {
-    return { provider: "gemini", model: DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL };
-  }
-  if (analysisApiKey("anthropic", env).trim()) {
-    return { provider: "anthropic", model: DEFAULT_ANTHROPIC_ANALYSIS_MODEL };
-  }
-  return undefined;
+  return autoSelectAnalysisProviderFromNames(present);
 }
 
 interface StudyAnalysisSettings {

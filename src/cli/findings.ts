@@ -237,7 +237,9 @@ function analyzeCommand(source: FindingsSource, analyst: Analyst | undefined): s
   if (analyst?.provider === "codex") return `${run} --provider codex`;
   if (analyst?.provider === "gemini" || analyst?.provider === "anthropic") {
     const model = analyst.model === undefined ? "" : ` --model ${analyst.model}`;
-    return `${run} --provider ${analyst.provider}${model} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
+    const effort =
+      analyst.reasoningEffort === undefined ? "" : ` --reasoning-effort ${analyst.reasoningEffort}`;
+    return `${run} --provider ${analyst.provider}${model}${effort} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
   }
   // A named model or effort stays in the command, so the rerun is the same analyst. The default
   // analyst needs neither: `analyze` without flags runs it.
@@ -415,28 +417,21 @@ function dryRunFindings(source: FindingsSource): AnalysisFindings {
  */
 function missingKeyFindings(source: FindingsSource, reason: string): AnalysisFindings {
   // The skip reason records which analyst's key was missing; the study file only adds its model.
-  if (reason === "AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING")
+  if (
+    reason === "AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING" ||
+    reason === "AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING"
+  ) {
+    const provider = reason === "AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING" ? "gemini" : "anthropic";
+    const keys = analysisKeyNames(provider);
+    const verb = keys.length > 1 ? "are" : "is";
     return withoutFindings(
       source,
       "skipped",
       reason,
-      `The automatic analysis was skipped because ${analysisKeyNames("gemini").join(" and ")} are not set. Store the key with ${cli("keys set gemini")}, then run the next command.`,
-      analyzeCommand(source, {
-        provider: "gemini",
-        ...(source.analyst?.provider === "gemini" ? { model: source.analyst.model } : {}),
-      }),
+      `The automatic analysis was skipped because ${keys.join(" and ")} ${verb} not set. Store the key with ${cli(`keys set ${provider}`)}, then run the next command.`,
+      analyzeCommand(source, source.analyst?.provider === provider ? source.analyst : { provider }),
     );
-  if (reason === "AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING")
-    return withoutFindings(
-      source,
-      "skipped",
-      reason,
-      `The automatic analysis was skipped because ${analysisKeyNames("anthropic").join(" and ")} is not set. Store the key with ${cli("keys set anthropic")}, then run the next command.`,
-      analyzeCommand(source, {
-        provider: "anthropic",
-        ...(source.analyst?.provider === "anthropic" ? { model: source.analyst.model } : {}),
-      }),
-    );
+  }
   const opening = "The automatic analysis was skipped because OPENAI_API_KEY is not set.";
   if (source.codexSignedIn !== true)
     return withoutFindings(

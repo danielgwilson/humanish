@@ -6,8 +6,8 @@ deterministic review verdict. Opening an Observer never starts a provider reques
 Supported live runs request analysis on completion by default. A study that declares no analyst
 gets the Codex account analyst when its participant is a Codex `local-agent`, and the OpenAI
 analyst with a separate $10 cap on its expected cost otherwise. A study can also select the
-[Gemini API analyst](#gemini-api-analysis). Set `review.analysis: false` to
-disable that request; see [automatic analysis](../product/automatic-analysis.md).
+[Gemini API analyst](#gemini-api-analysis) or the [Anthropic API analyst](#anthropic-api-analysis).
+Set `review.analysis: false` to disable that request; see [automatic analysis](../product/automatic-analysis.md).
 
 ## Invocation
 
@@ -26,7 +26,12 @@ or a new analysis artifact. It prints the expected cost, the worst case and the
 cap; a refused dry run says why, and names the `--max-cost` that admits it.
 
 The default provider is `openai`; its default model is `gpt-6.1-sol`, at medium reasoning effort
-([reasoning effort](#reasoning-effort)). A request sends selected retained text and
+([reasoning effort](#reasoning-effort)). On the CLI, when `humanish analyze` is run with neither
+`--provider` nor `--model`, it checks configured model keys in vendor order (`OPENAI_API_KEY`,
+then `GEMINI_API_KEY`/`GOOGLE_API_KEY`, then `ANTHROPIC_API_KEY`) and selects `openai`
+(`gpt-6.1-sol`), `gemini` (`gemini-helium`), or `anthropic` (`claude-sonnet-5-6`) automatically,
+printing the selected vendor and key name to stderr before dispatch. Passing `--provider` explicitly
+never falls back to another vendor. A request sends selected retained text and
 captures to OpenAI, without tools, redirects or provider-side response storage. A request that
 runs out of output is sent once more while the cap admits it
 ([a request that runs out of output](#a-request-that-runs-out-of-output)); no other failure is
@@ -224,9 +229,11 @@ else `GOOGLE_API_KEY`. Google's client libraries prefer `GOOGLE_API_KEY`; humani
 discovery fills neither name while the other is already in the environment. Without either, the attempt ends with
 `ANALYSIS_API_KEY_MISSING` and nothing is sent; the OpenAI key is never used.
 
-The supported model is `gemini-3.8-flash`, the one with a completed live analysis. The other
-Gemini models whose pages list image input and structured output join once a live analysis on
-each completes. `--max-cost` is required, and admission, the cost cap, `--max-output-tokens`
+The supported models are `gemini-3.8-flash` (default when `--provider gemini` or
+`review.analysis.provider: gemini` is explicit) and `gemini-helium` (default when `humanish analyze`
+auto-selects Gemini from a single key). Other Gemini models whose pages list image input and
+structured output join once qualified. `--max-cost` is required, and admission, the cost cap,
+`--max-output-tokens`
 (at most 32,768) and the partial result for a bill above the worst case work as on OpenAI.
 Admission prices each capture at 1,120 tokens, the media-resolution guide's figure for a
 high-resolution image, and expects twice the output it expects from OpenAI: one
@@ -246,6 +253,31 @@ as `output_incomplete`. A blocked prompt and the `SAFETY`, `RECITATION`, `LANGUA
 `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `ESCALATION` and image-safety finish reasons end as
 `refusal`. Any other finish reason or answer shape ends as `invalid_response`. An HTTP error
 keeps only its status code, which the attempt's warnings name.
+
+## Anthropic API analysis
+
+`review.analysis.provider: anthropic`, or `analyze --provider anthropic`, sends the same request
+to Anthropic's Messages API (`https://api.anthropic.com/v1/messages`):
+
+```bash
+humanish keys set anthropic
+humanish analyze --run latest --provider anthropic --max-cost 2 --dry-run --json
+humanish analyze --run latest --provider anthropic --model claude-sonnet-5-6 --max-cost 2 --json
+```
+
+The request carries the `x-api-key` and `anthropic-version: 2023-06-01` headers, adaptive thinking
+with the analysis's effort in `output_config.effort`, JSON constrained through
+`output_config.format` (`type: "json_schema"`), no tools, and base64 captures labelled by evidence
+key. The key is `ANTHROPIC_API_KEY`; when `--provider anthropic` is explicit and the key is absent,
+the attempt ends with `ANALYSIS_API_KEY_MISSING` without falling back to another vendor.
+
+Supported models are `claude-sonnet-5-6` (default) and `claude-haiku-5-5`. Anthropic refuses
+`maxItems` in output schemas, so array limits are stripped from the sent schema and stated by field
+path in the system instructions while full validation runs after parsing. `end_turn` with a single
+text block completes; `max_tokens` ends as `output_incomplete` (eligible for one retry under the
+cap); `model_context_window_exceeded` ends as non-retryable `context_limit` with billed usage kept;
+`refusal` ends as `refusal`. Non-standard service tiers, non-global inference geography, and 1-hour
+cache writes keep usage unpriced (`null`) so no request is priced at the wrong rate.
 
 ## Codex account analysis
 

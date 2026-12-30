@@ -23,7 +23,7 @@ humanish [options] [command]
 | `--json` | Print machine-readable JSON responses where supported. |
 | `-h, --help` | Show help for this command. |
 
-- [humanish quick](#humanish-quick): Run a zero-config local browser study against a URL.
+- [humanish quick](#humanish-quick): Run a zero-config browser study against a URL.
 - [humanish init](#humanish-init): Set up starter studies and personas in this project.
 - [humanish doctor](#humanish-doctor): Check what this project and machine need for a run.
 - [humanish run](#humanish-run): Run a study, as a dry run or with live participants.
@@ -64,7 +64,7 @@ humanish quick [options] <url> [mission]
 | --- | --- |
 | `--provider <vendor>` | Override the auto-selected vendor (openai, google, anthropic). |
 | `--model <id>` | Override the auto-selected participant model. |
-| `--effort <level>` | Override the reasoning effort (minimal, low, medium, high). |
+| `--effort <level>` | Override the reasoning effort (levels accepted by the chosen model). |
 | `--persona <persona>` | Optional persona id (from humanish/personas/) or description. |
 | `--turns <n>` | Maximum model turns before stopping (1-200). |
 | `--analyze` | Run post-run analysis on the quick-run bundle using the active key. |

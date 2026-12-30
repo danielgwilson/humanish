@@ -59,19 +59,32 @@ describe("humanish observe --latest-quick", () => {
     expect(await findLatestQuickRun({ HUMANISH_QUICK_RUN_DIR: empty })).toBeNull();
   });
 
-  it("resolves the newest quick-run in HUMANISH_QUICK_RUN_DIR and ignores symlinks", async () => {
+  it("resolves the newest quick-run and ignores symlinks and non-quick study folders", async () => {
     const cacheRoot = await makeTempDir("humanish-quick-latest-");
     const olderDir = path.join(cacheRoot, "quick-2026-12-30T01-00-00Z-aaaaaa");
     const newerDir = path.join(cacheRoot, "quick-2026-12-30T02-00-00Z-bbbbbb");
+    const regularStudyDir = path.join(cacheRoot, "not-a-quick-run");
+    const nestedSymlinkEntry = path.join(cacheRoot, "quick-2026-12-30T08-00-00Z-dddddd");
     await mkdir(olderDir, { recursive: true });
     await mkdir(newerDir, { recursive: true });
+    await mkdir(regularStudyDir, { recursive: true });
+    await mkdir(nestedSymlinkEntry, { recursive: true });
+
     await cp(path.resolve("fixtures/minimal-app"), olderDir, { recursive: true });
     await cp(path.resolve("fixtures/minimal-app"), newerDir, { recursive: true });
+    await cp(path.resolve("fixtures/minimal-app"), regularStudyDir, { recursive: true });
     await runDryRun({ cwd: olderDir, dryRun: true, runId: "quick-2026-12-30T01-00-00Z-aaaaaa" });
     await runDryRun({ cwd: newerDir, dryRun: true, runId: "quick-2026-12-30T02-00-00Z-bbbbbb" });
+    await runDryRun({ cwd: regularStudyDir, dryRun: true, runId: "regular-study-run" });
+
+    // Symlinked `.humanish` directory inside a valid-looking quick-run entry must be skipped.
+    await symlink(path.join(newerDir, ".humanish"), path.join(nestedSymlinkEntry, ".humanish"));
+    // Symlinked top-level entry must also be skipped.
+    await symlink(olderDir, path.join(cacheRoot, "quick-2026-12-30T09-00-00Z-ffffff"));
 
     const oldTime = new Date("2026-12-30T01:00:00Z");
     const newTime = new Date("2026-12-30T02:00:00Z");
+    const futureTime = new Date("2026-12-30T10:00:00Z");
     await utimes(
       path.join(olderDir, ".humanish/runs/quick-2026-12-30T01-00-00Z-aaaaaa/run.json"),
       oldTime,
@@ -82,7 +95,11 @@ describe("humanish observe --latest-quick", () => {
       newTime,
       newTime,
     );
-    await symlink(olderDir, path.join(cacheRoot, "quick-2026-12-30T09-00-00Z-ffffff"));
+    await utimes(
+      path.join(regularStudyDir, ".humanish/runs/regular-study-run/run.json"),
+      futureTime,
+      futureTime,
+    );
 
     const latest = await findLatestQuickRun({ HUMANISH_QUICK_RUN_DIR: cacheRoot });
     expect(latest).toEqual({

@@ -171,6 +171,8 @@ export async function discoverCliKeys(args: {
   onDiscovered?: (names: string[]) => void;
   /** Announce only the fills of these names; every key is still filled. Undefined announces all. */
   announced?: ReadonlySet<string>;
+  /** When set, inspect and fill only these key names. */
+  only?: ReadonlySet<string>;
 }): Promise<void> {
   try {
     const discover = args.io.keyDiscovery ?? discoverProviderKeys;
@@ -179,6 +181,7 @@ export async function discoverCliKeys(args: {
       env: args.env ?? process.env,
       announce: (line) => args.io.writeErr(`${line}\n`),
       ...(args.announced === undefined ? {} : { announced: args.announced }),
+      ...(args.only === undefined ? {} : { only: args.only }),
     });
     args.onDiscovered?.(discovered.map((fill) => fill.name));
   } catch {

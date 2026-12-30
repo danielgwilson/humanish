@@ -74,8 +74,6 @@ function usageOf(raw: unknown): AnalysisTokenUsage | null {
   };
 }
 
-const CUT_OFF = new Set(["max_tokens", "model_context_window_exceeded"]);
-
 /** One Messages reply whose only non-thinking content block is the JSON answer. */
 function parseAnthropicMessage(raw: unknown): AnalysisProviderResult {
   const root = record(raw);
@@ -85,8 +83,11 @@ function parseAnthropicMessage(raw: unknown): AnalysisProviderResult {
   }
   const stopReason = typeof root.stop_reason === "string" ? root.stop_reason : undefined;
   if (stopReason === "refusal") return { ...base, status: "refused", errorCode: "refusal" };
-  if (stopReason !== undefined && CUT_OFF.has(stopReason)) {
+  if (stopReason === "max_tokens") {
     return { ...base, status: "incomplete", errorCode: "output_incomplete" };
+  }
+  if (stopReason === "model_context_window_exceeded") {
+    return { ...base, status: "failed", errorCode: "context_limit" };
   }
   if (stopReason !== "end_turn") {
     return { ...base, status: "failed", errorCode: "invalid_response" };

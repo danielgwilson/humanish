@@ -23,6 +23,7 @@ const EXPECTED_OUTPUT_TOKENS_PER_PARTICIPANT = 1_000;
  * How many times that expectation an API analyst writes. The OpenAI figures above come from its
  * billed analyses. A gemini-3.8-flash analysis of one participant at high thinking wrote 24,246
  * output tokens against 13,000 expected, so Gemini's expectation is doubled. That rests on one run.
+ * Anthropic starts at the OpenAI baseline (1) until billed Anthropic analyses are measured.
  */
 export const EXPECTED_OUTPUT_SCALE: Readonly<Record<AnalysisApiVendor, number>> = {
   openai: 1,

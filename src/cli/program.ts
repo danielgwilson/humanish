@@ -26,11 +26,7 @@ import { registerMigrateCommand } from "./commands/migrate.js";
 import { registerNotesCommand } from "./commands/notes.js";
 import { registerObserveCommand } from "./commands/observe.js";
 import { registerPersonasCommands } from "./commands/personas.js";
-import {
-  handleDirectUrlQuickRun,
-  isQuickRunUrlArg,
-  registerQuickCommand,
-} from "./commands/quick-run.js";
+import { isQuickRunUrlArg, registerQuickCommand } from "./commands/quick-run.js";
 import {
   registerExportCommand,
   registerReclaimCommand,
@@ -244,7 +240,7 @@ class HumanishCommand extends Command {
       if (urlIndex !== -1) {
         const before = argv.slice(0, urlIndex);
         if (before.length > 0) super.parseOptions(before);
-        return { operands: argv.slice(urlIndex), unknown: [] };
+        return { operands: ["quick"], unknown: argv.slice(urlIndex) };
       }
     }
     const parsed = super.parseOptions(argv);
@@ -419,19 +415,14 @@ export function createProgram(
     },
   };
   const program = new HumanishCommand(undefined, cliIo);
-  let quickCommand: Command | undefined;
 
   // Bare `humanish` orients instead of printing every subcommand. --help is untouched;
-  // this is only what happens when no command was chosen at all. A URL or localhost port
-  // (`humanish http://localhost:3000 "Save a task"`) routes straight to ephemeral quick-run;
-  // any other unrecognized word gets the closest command in place of the help dump.
+  // this is only what happens when no command was chosen at all. Direct URL invocations
+  // (`humanish http://localhost:3000 "Save a task"`) are dispatched straight to `quick` in
+  // HumanishCommand.parseOptions so only one command action and telemetry event runs.
   program.action(async (options: { json?: boolean }) => {
     const [word] = program.args;
     if (word !== undefined) {
-      if (isQuickRunUrlArg(word) && quickCommand !== undefined) {
-        await handleDirectUrlQuickRun(program.args, options.json === true, quickCommand);
-        return;
-      }
       const suggestion = closestCommand(
         word,
         program.commands.map((command) => command.name()),
@@ -444,7 +435,8 @@ export function createProgram(
       cliIo.setExitCode(1);
       return;
     }
-    const detectedServers = await probeLocalDevServers(".");
+    const detectedServers =
+      process.env.HUMANISH_NO_DEV_PROBE === "1" ? [] : await probeLocalDevServers(".");
     const state = await readOrientation(".", process, { detectedServers });
     if (options.json === true) {
       cliIo.writeOut(`${JSON.stringify(state, null, 2)}\n`);
@@ -469,6 +461,10 @@ export function createProgram(
         return Help.prototype.visibleCommands
           .call(this, command)
           .filter((child) => child.name() !== "help");
+      },
+      subcommandTerm(this: Help, command: Command): string {
+        if (command.name() === "quick") return "quick <url> [mission]";
+        return Help.prototype.subcommandTerm.call(this, command);
       },
     })
     .showHelpAfterError()
@@ -502,7 +498,7 @@ export function createProgram(
     );
 
   // --help lists commands in this order: zero-config quick-run and a study's workflow first, then supporting commands.
-  quickCommand = registerQuickCommand(program, cliIo);
+  registerQuickCommand(program, cliIo);
   registerInitCommand(program, cliIo);
   registerDoctorCommand(program, cliIo);
   registerRunCommand(program, cliIo);

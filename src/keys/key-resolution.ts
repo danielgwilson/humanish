@@ -135,6 +135,14 @@ const ANALYSIS_KEYS = {
   anthropic: "ANTHROPIC_API_KEY",
 } as const;
 
+/** The model API key names used by computer-use participants and API analysts (no CLI logins). */
+export const MODEL_API_KEYS: ReadonlySet<string> = new Set([
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "ANTHROPIC_API_KEY",
+]);
+
 /** The env names an API analyst's key may have, in the order they are read. */
 export const analysisKeyNames = (vendor: keyof typeof ANALYSIS_KEYS): readonly string[] =>
   keyNames(ANALYSIS_KEYS[vendor]);
@@ -319,8 +327,10 @@ export async function discoverProviderKeys(args: {
   announce: (line: string) => void;
   deps?: KeyResolutionDeps;
   announced?: ReadonlySet<string>;
+  /** When provided, only inspect and fill keys in this set (skipping unrelated vendor CLI logins). */
+  only?: ReadonlySet<string>;
 }): Promise<ResolvedKeyFill[]> {
-  const { cwd, env, announce, announced } = args;
+  const { cwd, env, announce, announced, only } = args;
   const deps = args.deps ?? {};
   if (env.HUMANISH_STRICT_KEYS?.trim() === "1") return [];
   const fills: ResolvedKeyFill[] = [];
@@ -331,8 +341,11 @@ export async function discoverProviderKeys(args: {
   // discovery: a repo overlay's GOOGLE_API_KEY must not stand beside, and outrank, an exported
   // GEMINI_API_KEY. Spellings that discovery itself fills may stand together.
   const explicit = new Set(Object.keys(env).filter((name) => env[name] !== undefined));
+  const wanted = (name: string): boolean => only === undefined || only.has(name);
   const fillable = (name: string): boolean =>
-    env[name] === undefined && keyNames(name).every((spelling) => !explicit.has(spelling));
+    wanted(name) &&
+    env[name] === undefined &&
+    keyNames(name).every((spelling) => !explicit.has(spelling));
   const fill = (name: string, value: string, source: string): void => {
     env[name] = value;
     fills.push({ name, source });
@@ -349,11 +362,12 @@ export async function discoverProviderKeys(args: {
     if (overlay.ok) {
       for (const name of overlay.loaded) {
         const value = scratch[name];
-        if (value === undefined || !fillable(name)) continue;
+        if (value === undefined) continue;
         if (!PROVIDER_KEY_SET.has(name)) {
-          ignored.push(`${name} (${PROJECT_OVERLAY_RELATIVE})`);
+          if (only === undefined) ignored.push(`${name} (${PROJECT_OVERLAY_RELATIVE})`);
           continue;
         }
+        if (!fillable(name)) continue;
         fill(name, value, PROJECT_OVERLAY_RELATIVE);
       }
     }
@@ -380,7 +394,7 @@ export async function discoverProviderKeys(args: {
   // Rung 3c: the gh CLI's credential chain. Only consulted when neither GitHub env name is
   // present; fills GH_TOKEN (the name humanish reads first). gh runs without any provider key in
   // its environment, so the keys the rungs above just filled stay in this process.
-  if (keyNames("GH_TOKEN").every((name) => env[name] === undefined)) {
+  if (wanted("GH_TOKEN") && keyNames("GH_TOKEN").every((name) => env[name] === undefined)) {
     const exec = deps.execText ?? defaultExecText;
     const token = await exec("gh", ["auth", "token"], 3_000, withoutProviderKeys(env));
     if (token !== null) fill("GH_TOKEN", token, "gh auth token");
@@ -392,11 +406,11 @@ export async function discoverProviderKeys(args: {
   const storePath = userKeyStorePath(env, deps);
   if (isRegularFile(storePath) && !dirIsSymlink(storePath)) {
     for (const [name, value] of readStoreEntries(storePath)) {
-      if (!fillable(name)) continue;
       if (!PROVIDER_KEY_SET.has(name)) {
-        ignored.push(`${name} (${storeLabel(env, deps)})`);
+        if (only === undefined) ignored.push(`${name} (${storeLabel(env, deps)})`);
         continue;
       }
+      if (!fillable(name)) continue;
       fill(name, value, storeLabel(env, deps));
     }
   }
@@ -409,6 +423,53 @@ export async function discoverProviderKeys(args: {
       `humanish keys: ignored ${name}, which is not a provider key. Discovery loads provider keys only; pass the file with --dotenv to load every name in it.`,
     );
   return fills;
+}
+
+/**
+ * Inspect which model API key names exist across `env`, the project-local overlay, and the user
+ * store without returning any secret values, mutating `env`, or spawning external CLIs. Honors
+ * `HUMANISH_STRICT_KEYS=1` and explicit empty-string env overrides so `--dry-run` selects the
+ * same vendor as a live run.
+ */
+export async function listAvailableModelKeyNames(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+  deps: KeyResolutionDeps = {},
+): Promise<ReadonlySet<string>> {
+  const available = new Set<string>();
+  const explicit = new Set(Object.keys(env).filter((name) => env[name] !== undefined));
+  for (const name of MODEL_API_KEYS) {
+    if ((env[name]?.trim() ?? "") !== "") available.add(name);
+  }
+  if (env.HUMANISH_STRICT_KEYS?.trim() === "1") return available;
+
+  const fillable = (name: string): boolean =>
+    MODEL_API_KEYS.has(name) &&
+    !available.has(name) &&
+    keyNames(name).every((spelling) => !explicit.has(spelling));
+
+  const overlayPath = path.resolve(cwd, PROJECT_OVERLAY_RELATIVE);
+  if (isRegularFile(overlayPath) && !dirIsSymlink(overlayPath)) {
+    const scratch: NodeJS.ProcessEnv = {};
+    const overlay = await loadEnvFile(cwd, PROJECT_OVERLAY_RELATIVE, scratch);
+    if (overlay.ok) {
+      for (const name of overlay.loaded) {
+        if (fillable(name) && (scratch[name]?.trim() ?? "") !== "") {
+          available.add(name);
+        }
+      }
+    }
+  }
+
+  const storePath = userKeyStorePath(env as NodeJS.ProcessEnv, deps);
+  if (isRegularFile(storePath) && !dirIsSymlink(storePath)) {
+    for (const [name, value] of readStoreEntries(storePath)) {
+      if (fillable(name) && value.trim() !== "") {
+        available.add(name);
+      }
+    }
+  }
+  return available;
 }
 
 /** True when the file's parent directory is (or traverses) a symlink at its last component:

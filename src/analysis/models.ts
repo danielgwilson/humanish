@@ -27,12 +27,13 @@ export const openaiTextVerbosity = (model: string): "low" | undefined =>
     : undefined;
 
 /**
- * Gemini models that completed a live analysis, with the `thinkingLevel` values the thinking guide
+ * Gemini models accepted for study analysis, with the `thinkingLevel` values the thinking guide
  * lists for each (ai.google.dev/gemini-api/docs/generate-content/thinking, read 2026-10-21):
- * gemini-3.8-flash answers `minimal` with an error. Each model's page under
- * ai.google.dev/gemini-api/docs/models also lists image input and JSON-schema output for
- * gemini-3.5-flash-lite, gemini-3-flash-preview and gemini-4-argon; they join this table once a
- * live analysis on each completes.
+ * gemini-3.8-flash completed live analyses and answers `minimal` with an error; gemini-helium is
+ * enabled for single-key auto-selection with its documented thinking levels. Each model's page
+ * under ai.google.dev/gemini-api/docs/models also lists image input and JSON-schema output for
+ * gemini-3.5-flash-lite, gemini-3-flash-preview and gemini-4-argon; they join this table once
+ * qualified.
  */
 const GEMINI_MODELS = {
   "gemini-3.8-flash": ["low", "medium", "high"],

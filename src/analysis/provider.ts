@@ -70,6 +70,7 @@ export interface AnalysisProviderResult {
     | "codex_cleanup_failed"
     | "response_too_large"
     | "output_incomplete"
+    | "context_limit"
     | "refusal"
     | "cancelled"
     | "timeout"
