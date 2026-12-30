@@ -232,13 +232,20 @@ describe("local CDP loopback-only proxy subresource tunnels vs private-IP denial
 
       // Slow DNS resolution completing after proxy.close() must never initiate an upstream dial.
       let releaseSlowDns!: (ips: readonly string[]) => void;
+      let notifyDnsStarted!: () => void;
+      const dnsStarted = new Promise<void>((resolve) => {
+        notifyDnsStarted = resolve;
+      });
       const slowDialed: string[] = [];
       const slowProxy = await startLocalCdpTrustProxy(
         boundary,
-        () =>
-          new Promise<readonly string[]>((resolve) => {
+        () => {
+          const pending = new Promise<readonly string[]>((resolve) => {
             releaseSlowDns = resolve;
-          }),
+          });
+          notifyDnsStarted();
+          return pending;
+        },
         {
           connectSocket: (ip, port) => {
             slowDialed.push(`${ip}:${port}`);
@@ -247,7 +254,7 @@ describe("local CDP loopback-only proxy subresource tunnels vs private-IP denial
         },
       );
       const pendingTunnel = sendConnectTunnel(slowProxy.port, "slow.example:443");
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await dnsStarted;
       await slowProxy.close();
       releaseSlowDns(["93.184.216.34"]);
       await pendingTunnel;
@@ -287,8 +294,10 @@ describeBrowser("browser-level CDP Fetch fencing for main-frame and popup redire
 
     // Passthrough proxy that forwards loopback HTTP without rewriting 302s and records every
     // outbound tunnel attempt so we can observe actual zero-dial proof on redirect hops.
+    let probeHttpHits = 0;
     const outboundConnects: string[] = [];
     const probeProxy = createHttpServer((req, res) => {
+      probeHttpHits += 1;
       const target = new URL(req.url ?? "/");
       const up = httpRequest(
         {
@@ -348,6 +357,7 @@ describeBrowser("browser-level CDP Fetch fencing for main-frame and popup redire
       ]);
       expect(failedReq.failure()?.errorText).toBe("net::ERR_BLOCKED_BY_CLIENT");
       expect(popup.url()).not.toContain("https://public.example");
+      expect(probeHttpHits).toBeGreaterThan(0);
       expect(outboundConnects.filter((host) => host.startsWith("public.example"))).toEqual([]);
     } finally {
       await context.close();
