@@ -8,54 +8,21 @@ The Unreleased section holds the full notes for the next version until it is tag
 
 ## Unreleased
 
-- The Codex app-server protocol check now intersects sibling `anyOf` and `oneOf` schemas,
-  enforces `additionalProperties` across schema intersections, scopes nested sent-field checks to
-  matching union branches, and validates sent payload witnesses directly against the raw schema for
-  deep branch splits and `oneOf` conflicts. Codex CLI 0.180.0's union `item/tool/call` reply schema
-  now passes launch checks while newly required fields, split branches and conflicting `oneOf`
-  schemas are still refused.
-- The closing-line directive for computer-use and shared-world participants now defines
-  `REACHED THE GOAL.` (clean completion without a blocking defect or workaround where the
-  participant would keep using the app), `DID NOT REACH THE GOAL.` (a defect, lost work or repeated
-  friction forced a workaround or stopped the participant from keeping the app, even after
-  evaluating it) and `BLOCKED.` (something prevented trying the core task). This changes the prompt
-  digest of computer-use and shared-world participants and shifts `declaredOutcome` rates relative
-  to 0.162.0.
-- Computer-use `app-url` studies can now set `execution.target: local-cdp` to drive host Chrome or
-  Chromium directly over the Chrome DevTools Protocol through the bundled `playwright-core` package,
-  with no Docker, KVM or E2B account required. Each participant starts in a fresh ephemeral
-  `userDataDir` cleaned up on exit, launches with non-webdriver flags and a standard desktop Chrome
-  user-agent with matching viewport and screen dimensions, enforces a browser-trust URL boundary
-  (loopback by default, public targets only with `policies.allowPublicTargets: true`), supports
-  native DOM `stopWhen.textIncludes` probes, mobile viewport emulation (`execution.desktop.fidelity`),
-  and browser time zones, and defaults to paced human input (character-by-character CDP key events
-  and Fitts's-law pointer glides honoring `execution.pointer`).
-- Added Dec-2026 computer-use participant models and rates: OpenAI `gpt-6.1-terra`, `gpt-6.2-sol`
-  (including `actor.serviceTier: ultrafast`) and `gpt-6.3-astra`, Anthropic `claude-sonnet-5-6`,
-  and the new Google Gemini 4 computer-use vendor (`actor.provider: google`, models `gemini-helium`,
-  `gemini-4-neon` and `gemini-4-hydrogen` with `GEMINI_API_KEY`).
-- Changed the default OpenAI computer-use participant to `gpt-6.1-terra` at `low` reasoning effort
-  (set `reasoningEffort: medium` for habit-persona calibration studies). `gpt-6.1-sol` remains
-  supported and priced, and stays the default post-run analyst at `medium` effort.
-- Enabled OpenAI Responses WebSocket transport (`wss://api.openai.com/v1/responses`) with automatic
-  HTTP fallback and confirmed socket teardown for OpenAI study participants, plus JPEG wire encoding
-  (`imageFormat: "jpeg"` default, keeping `"png"` fallback) for lower per-turn latency. Direct
-  library calls to `createOpenAiResponsesProvider` default to `"http"` and can opt into
-  `transport: "websocket"` with `await provider.close?.()`.
-- Computer-use and shared-world runs on E2B desktops now start a zero-dependency Python 3 input and
-  screen capture daemon inside the sandbox (`src/substrates/e2b/fast-daemon.ts`) using direct
-  `libX11`/`libXtst` input and synchronous X11 shared-memory root-window capture (with `XGetImage`
-  fallback and optional XFixes cursor compositing) over HTTP/1.1 keep-alive (with RFC 6455
-  WebSocket support), keeping lossless PNG evidence parity while lowering click and screenshot
-  latency on live E2B desktops. Human-paced input stays the default (char-by-char XTest typing at
-  75 ms/char with jitter and press-to-release dwell, approach glides via one daemon `/glide` call
-  matching trace `pointerApproach`, and smooth drag pacing under `execution.pointer: glide`). Each
-  session mints a fresh 256-bit hex bearer token registered in `RunSecrets` before sandbox calls,
-  staged via a `0600` file unlinked on boot, and confirmed over an ephemeral port before HTTPS
-  transmission; non-ASCII text, active keyboard modifiers, keypad keys and punctuation chords
-  delegate via marked HTTP 422 to stock UTF-8 `xdotool`, while post-dispatch errors degrade to
-  stock commands and report mutating actions as `outcome_uncertain` without replay. Set
-  `HUMANISH_E2B_FAST_DAEMON=0` to disable the daemon (forwarded on remote runs too).
+## 0.163.0: Faster runs on local Chrome and E2B, Dec-2026 models, and calibrated verdicts (2026-12-30)
+
+humanish 0.163.0 cuts per-turn latency across local and hosted runs while keeping human-paced
+typing and pointer motion on by default. Computer-use `app-url` studies can now run directly on
+host Chrome with `execution.target: local-cdp` (no Docker, KVM or E2B account needed), and E2B
+desktops launch an authenticated in-sandbox X11 input and shared-memory capture daemon with
+automatic fallback to stock commands. OpenAI participants now default to `gpt-6.1-terra` at `low`
+effort over the Responses WebSocket with JPEG screenshots, alongside new support for `gpt-6.2-sol`
+(including `ultrafast`), `gpt-6.3-astra`, `claude-sonnet-5-6` and Google's Gemini 4 computer-use
+vendor (`gemini-helium`, `gemini-4-neon` and `gemini-4-hydrogen`). Codex CLI 0.180.0's union
+tool-reply schema passes launch checks, and the closing-line directive now defines
+`REACHED THE GOAL.`, `DID NOT REACH THE GOAL.` and `BLOCKED.` so broken apps are no longer
+mislabeled as reached.
+
+[Release notes](https://github.com/danielgwilson/humanish/releases/tag/v0.163.0)
 
 ## 0.162.0: Every command reads a run's state the same way, and a remote run reports like a local one (2026-12-13)
 
