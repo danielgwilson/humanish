@@ -67,6 +67,8 @@ export interface AnalyzeOptions {
   rerun?: boolean;
   /** Set when the output limit was defaulted; an explicit limit is always used exactly. */
   preferLargerOutput?: boolean;
+  /** False disables output-limit retries so a single admitted request bounds worst-case spend. */
+  allowOutputRetry?: boolean;
 }
 export interface AnalyzeResult {
   schema: typeof ANALYZE_RESULT_SCHEMA;
@@ -472,6 +474,9 @@ async function executeAnalysis(attempt: AnalyzeAttempt): Promise<AnalyzeResult> 
     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     ...(deps.onProgress === undefined ? {} : { onProgress: deps.onProgress }),
     ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
+    ...(options.allowOutputRetry === undefined
+      ? {}
+      : { allowOutputRetry: options.allowOutputRetry }),
     warnings: base.warnings,
     onRejectedOutput: (output) => {
       rejection.output = output;

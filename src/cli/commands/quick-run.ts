@@ -6,7 +6,6 @@
 
 import { randomBytes } from "node:crypto";
 import { stat } from "node:fs/promises";
-import net from "node:net";
 import path from "node:path";
 import { Command } from "commander";
 
@@ -25,6 +24,7 @@ import { STUDY_SCHEMA, type StudyConfig } from "../../study/types.js";
 import { findLocalBrowser } from "../../substrates/local-cdp/browser.js";
 import { validateLocalCdpEntryUrlAsync } from "../../substrates/local-cdp/trust.js";
 import { verifyRun } from "../../verify/verify.js";
+import { checkLoopbackTcpReachable } from "../dev-server-probe.js";
 import { type CliIo, JSON_OPTION_DESCRIPTION, wantsJson, writeResult } from "../io.js";
 import { selectQuickBrain, type SelectedQuickBrain } from "../quick-brain.js";
 import { DEFAULT_MAX_RETAINED_QUICK_RUNS, prepareQuickRunCacheDir } from "../quick-run-cache.js";
@@ -36,6 +36,7 @@ import {
   resolveFinalQuickObserverPath,
   resolveQuickRunError,
   runQuickPostAnalysis,
+  scrubQuickRunText,
   wrapQuickProvider,
   type QuickRunResult,
 } from "../quick-run-format.js";
@@ -86,6 +87,8 @@ export function normalizeQuickRunUrl(raw: string): string | null {
     const parsed = new URL(candidate);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     if (parsed.username !== "" || parsed.password !== "") return null;
+    // Reject ambiguous `user:digits/part@host` credential shapes that URL parses as host:port + path.
+    if (parsed.port !== "" && /^\/[^/@]+@[^/@]+/.test(parsed.pathname)) return null;
     return parsed.toString();
   } catch {
     return null;
@@ -102,9 +105,9 @@ function scrubUrlForDisplay(validUrl: string): string {
   return redactText(`${parsed.origin}${parsed.pathname}`);
 }
 
-/** Strip embedded URL userinfo (even with unencoded slashes) and query/fragment before echoing rejected input. */
+/** Strip embedded URL userinfo (including `?`, `#`, or `/` in passwords) before cutting query/fragment. */
 function sanitizeRejectedUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/[?#].*$/, "");
+  const trimmed = raw.trim();
   const schemeEnd = trimmed.indexOf("://");
   let cleaned = trimmed;
   if (schemeEnd !== -1) {
@@ -114,6 +117,7 @@ function sanitizeRejectedUrl(raw: string): string {
       cleaned = `${trimmed.slice(0, schemeEnd + 3)}[REDACTED]@${afterScheme.slice(lastAt + 1)}`;
     }
   }
+  cleaned = cleaned.replace(/[?#].*$/, "");
   try {
     const parsed = new URL(cleaned);
     parsed.username = "";
@@ -130,57 +134,6 @@ function mintQuickRunId(): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19) + "Z";
   const suffix = randomBytes(3).toString("hex");
   return `quick-${stamp}-${suffix}`;
-}
-
-function probeTcpHost(host: string, port: number, timeoutMs: number): Promise<string | null> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (err: string | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(err);
-    };
-    const socket = net.createConnection({ host, port });
-    const timer = setTimeout(() => {
-      done(`Timed out after ${timeoutMs}ms waiting for ${host}:${port} to accept connections.`);
-    }, timeoutMs);
-    timer.unref?.();
-    socket.once("connect", () => done(null));
-    socket.once("error", (err) => done(err.message));
-  });
-}
-
-/**
- * Connection-only TCP readiness check for loopback targets before launching Chromium so dead dev
- * servers fail fast without sending an HTTP GET that could consume a one-time application link.
- */
-async function checkLoopbackReachable(
-  navigationUrl: string,
-  displayUrl: string,
-  timeoutMs = 2_500,
-): Promise<string | null> {
-  const parsed = new URL(navigationUrl);
-  const port = parsed.port
-    ? Number.parseInt(parsed.port, 10)
-    : parsed.protocol === "https:"
-      ? 443
-      : 80;
-  const host = parsed.hostname.replace(/^\[|\]$/g, "");
-  if (host.toLowerCase() === "localhost") {
-    const startedAt = Date.now();
-    const ipv4Err = await probeTcpHost("127.0.0.1", port, timeoutMs);
-    if (ipv4Err === null) return null;
-    const remaining = timeoutMs - (Date.now() - startedAt);
-    if (remaining >= 50) {
-      const ipv6Err = await probeTcpHost("::1", port, remaining);
-      if (ipv6Err === null) return null;
-    }
-    return `Could not reach ${displayUrl}: ${ipv4Err}`;
-  }
-  const err = await probeTcpHost(host, port, timeoutMs);
-  return err === null ? null : `Could not reach ${displayUrl}: ${err}`;
 }
 
 async function hasPersonasDirectory(cwd: string): Promise<boolean> {
@@ -425,6 +378,18 @@ function buildQuickStudyConfig(
   };
 }
 
+/** Drop study-manifest boilerplate warnings that do not apply to ephemeral quick-runs. */
+function filterQuickStudyWarnings(warnings: readonly string[]): string[] {
+  return warnings.filter(
+    (warning) =>
+      !warning.includes("study show quick-run") &&
+      !warning.includes("policies.redactScreenshots") &&
+      !warning.includes("gitignored .humanish/") &&
+      !warning.includes("Observer renders verified local evidence artifacts") &&
+      !warning.includes("Before filing public feedback"),
+  );
+}
+
 async function runQuickSession(args: {
   readonly input: ParsedQuickRunInput;
   readonly brain: SelectedQuickBrain;
@@ -435,6 +400,7 @@ async function runQuickSession(args: {
   };
   readonly runId: string;
   readonly cacheDir: string;
+  readonly cacheWarnings: readonly string[];
   readonly wallStartMs: number;
   readonly participantTimeoutMs: number;
   readonly options: QuickRunOptions;
@@ -447,6 +413,7 @@ async function runQuickSession(args: {
     persona,
     runId,
     cacheDir,
+    cacheWarnings,
     wallStartMs,
     participantTimeoutMs,
     options,
@@ -520,11 +487,12 @@ async function runQuickSession(args: {
           })
         : undefined;
 
-    const warnings: string[] = [
+    const warnings = [
+      ...cacheWarnings,
       ...(persona.warning === undefined ? [] : [persona.warning]),
-      ...outcome.result.warnings,
+      ...filterQuickStudyWarnings(outcome.result.warnings),
       ...(analysisSummary?.warnings ?? []),
-    ];
+    ].map((item) => scrubQuickRunText(item, input.navigationUrl, input.displayUrl));
     const observerPath = await resolveFinalQuickObserverPath({
       cacheDir,
       runId,
@@ -534,17 +502,17 @@ async function runQuickSession(args: {
     });
 
     const analysisOk = analysisSummary === undefined || analysisSummary.ok;
-    const runOk = outcome.result.ok && verify.ok && analysisOk;
-    const estimatedCostUsd = combineQuickRunCost(participantCostUsd, analysisSummary);
-    const wallTimeSec = Number(((Date.now() - wallStartMs) / 1000).toFixed(2));
+    const runOk = outcome.result.ok && verify.ok && analysisOk && !interrupted;
     const error = resolveQuickRunError({
       runOk,
+      interrupted,
       ...(outcome.result.error === undefined ? {} : { outcomeError: outcome.result.error }),
       verifyOk: verify.ok,
       analysisOk,
       ...(analysisSummary?.error === undefined ? {} : { analysisError: analysisSummary.error }),
+      navigationUrl: input.navigationUrl,
+      displayUrl: input.displayUrl,
     });
-
     const { apiKey: _unusedKey, ...brainSummary } = brain;
     return {
       schema: QUICK_RUN_SCHEMA,
@@ -555,8 +523,8 @@ async function runQuickSession(args: {
       ...(persona.label === undefined ? {} : { persona: persona.label }),
       brain: brainSummary,
       inputMode: input.inputMode,
-      wallTimeSec,
-      estimatedCostUsd,
+      wallTimeSec: Number(((Date.now() - wallStartMs) / 1000).toFixed(2)),
+      estimatedCostUsd: combineQuickRunCost(participantCostUsd, analysisSummary),
       ...(analysisSummary !== undefined ? { participantCostUsd } : {}),
       steps,
       ...(trace?.status ? { outcome: trace.status } : {}),
@@ -617,7 +585,7 @@ export async function executeQuickRun(
         ...extra,
       },
       code,
-      message,
+      scrubQuickRunText(message, input.navigationUrl, input.displayUrl),
     );
 
   try {
@@ -650,7 +618,7 @@ export async function executeQuickRun(
   }
 
   if (input.loopback) {
-    const reachError = await checkLoopbackReachable(input.navigationUrl, input.displayUrl);
+    const reachError = await checkLoopbackTcpReachable(input.navigationUrl, input.displayUrl);
     if (reachError) {
       fail("HUMANISH_QUICK_TARGET_UNREACHABLE", reachError);
       return;
@@ -660,8 +628,13 @@ export async function executeQuickRun(
   const persona = await resolveQuickPersona(process.cwd(), options.persona);
   const runId = mintQuickRunId();
   let cacheDir: string;
+  let cacheWarnings: string[];
   try {
-    ({ cacheDir } = await prepareQuickRunCacheDir(runId, process.cwd(), process.env));
+    ({ cacheDir, warnings: cacheWarnings } = await prepareQuickRunCacheDir(
+      runId,
+      process.cwd(),
+      process.env,
+    ));
   } catch (error) {
     fail("HUMANISH_QUICK_CACHE_INVALID", error instanceof Error ? error.message : String(error));
     return;
@@ -701,6 +674,7 @@ export async function executeQuickRun(
       persona,
       runId,
       cacheDir,
+      cacheWarnings,
       wallStartMs,
       participantTimeoutMs,
       options,

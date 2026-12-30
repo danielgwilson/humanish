@@ -351,17 +351,50 @@ function analysisConfigForBrain(brain: SelectedQuickBrain, maxCostUsd: number): 
   };
 }
 
+/** Scrub full navigation URLs (including short query tokens and fragments) and secrets from text. */
+export function scrubQuickRunText(
+  text: string,
+  navigationUrl?: string,
+  displayUrl?: string,
+): string {
+  let cleaned = text;
+  if (navigationUrl !== undefined && displayUrl !== undefined && navigationUrl !== displayUrl) {
+    cleaned = cleaned.split(navigationUrl).join(displayUrl);
+    try {
+      const parsed = new URL(navigationUrl);
+      const originPattern = parsed.origin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      cleaned = cleaned.replace(
+        new RegExp(`(${originPattern}[^\\s"'<>?#)]*)[?#][^\\s"'<>)]*`, "g"),
+        "$1",
+      );
+    } catch {
+      // Leave cleaned as-is when navigationUrl is not parseable.
+    }
+  }
+  return redactText(cleaned);
+}
+
 /** Compute a quick-run's structured error envelope when the run, verification, or analysis failed. */
 export function resolveQuickRunError(args: {
   readonly runOk: boolean;
+  readonly interrupted: boolean;
   readonly outcomeError?: { readonly code: string; readonly message: string };
   readonly verifyOk: boolean;
   readonly analysisOk: boolean;
   readonly analysisError?: string;
+  readonly navigationUrl?: string;
+  readonly displayUrl?: string;
 }): QuickRunResult["error"] {
   if (args.runOk) return undefined;
+  const scrub = (msg: string) => scrubQuickRunText(msg, args.navigationUrl, args.displayUrl);
   if (args.outcomeError !== undefined) {
-    return { code: args.outcomeError.code, message: redactText(args.outcomeError.message) };
+    return { code: args.outcomeError.code, message: scrub(args.outcomeError.message) };
+  }
+  if (args.interrupted) {
+    return {
+      code: "HUMANISH_RUN_INTERRUPTED",
+      message: "Quick-run was interrupted before finishing.",
+    };
   }
   if (!args.verifyOk) {
     return {
@@ -372,7 +405,7 @@ export function resolveQuickRunError(args: {
   if (!args.analysisOk) {
     return {
       code: "HUMANISH_QUICK_ANALYSIS_FAILED",
-      message: redactText(args.analysisError ?? "Post-run analysis failed."),
+      message: scrub(args.analysisError ?? "Post-run analysis failed."),
     };
   }
   return {
@@ -439,6 +472,7 @@ async function admitQuickPostAnalysis(args: {
   | {
       readonly ok: true;
       readonly config: AnalysisConfig;
+      readonly preferLargerOutput: boolean;
       readonly provider: string;
       readonly model: string;
       readonly remainingBudgetUsd: number;
@@ -479,12 +513,41 @@ async function admitQuickPostAnalysis(args: {
     );
   }
   const config = analysisConfigForBrain(brain, remainingBudgetUsd);
-  const check = await analyzeRun(
+  // Try the sized output allowance first; if its worst-case cost exceeds the remaining balance,
+  // fall back to the 16,384-token default allowance so tight budgets still run when they fit.
+  let chosenPreferLarger = true;
+  let check = await analyzeRun(
     cacheDir,
     runId,
-    { config, dryRun: true, preferLargerOutput: true },
+    { config, dryRun: true, preferLargerOutput: true, allowOutputRetry: false },
     ...(signal === undefined ? [] : [{ signal }]),
   );
+  if (
+    !check.ok ||
+    !check.admission?.allowed ||
+    check.admission.worstCaseCostUsd === null ||
+    check.admission.worstCaseCostUsd > remainingBudgetUsd
+  ) {
+    const fallback = await analyzeRun(
+      cacheDir,
+      runId,
+      { config, dryRun: true, preferLargerOutput: false, allowOutputRetry: false },
+      ...(signal === undefined ? [] : [{ signal }]),
+    );
+    if (
+      fallback.ok &&
+      fallback.admission?.allowed &&
+      fallback.admission.worstCaseCostUsd !== null &&
+      fallback.admission.worstCaseCostUsd <= remainingBudgetUsd
+    ) {
+      check = fallback;
+      chosenPreferLarger = false;
+    } else if (!check.ok && fallback.ok) {
+      check = fallback;
+      chosenPreferLarger = false;
+    }
+  }
+
   if (!check.ok || !check.admission?.allowed) {
     return refuse(check.error?.message ?? "Post-run analysis was refused at admission.");
   }
@@ -498,7 +561,15 @@ async function admitQuickPostAnalysis(args: {
   if (signal?.aborted) {
     return refuse("Post-run analysis skipped because the quick-run was cancelled.");
   }
-  return { ok: true, config, provider, model, remainingBudgetUsd, worstCaseUsd };
+  return {
+    ok: true,
+    config,
+    preferLargerOutput: chosenPreferLarger,
+    provider,
+    model,
+    remainingBudgetUsd,
+    worstCaseUsd,
+  };
 }
 
 /**
@@ -519,14 +590,15 @@ export async function runQuickPostAnalysis(args: {
   const admitted = await admitQuickPostAnalysis(args);
   if (!admitted.ok) return admitted.refusal;
 
-  const { config, provider, model, remainingBudgetUsd, worstCaseUsd } = admitted;
+  const { config, preferLargerOutput, provider, model, remainingBudgetUsd, worstCaseUsd } =
+    admitted;
   log(
     `running post-run analysis (${provider} ${model}, worst-case estimate $${worstCaseUsd.toFixed(4)} within $${remainingBudgetUsd.toFixed(4)} remaining)...`,
   );
   const analyzed = await analyzeRun(
     cacheDir,
     runId,
-    { config, preferLargerOutput: true },
+    { config, preferLargerOutput, allowOutputRetry: false },
     { apiKey: brain.apiKey, ...(signal === undefined ? {} : { signal }) },
   );
   const dispatched = analyzed.usage?.dispatched === true;

@@ -260,9 +260,7 @@ export function estimateAnalysisAdmission(
     (config.provider === "codex"
       ? !validCodexAnalysisConfig(config)
       : (config.provider !== undefined &&
-          config.provider !== "openai" &&
-          config.provider !== "gemini" &&
-          config.provider !== "anthropic") ||
+          !["openai", "gemini", "anthropic"].includes(config.provider)) ||
         !isSupportedAnalysisModel(config.model, config.provider) ||
         (config.reasoningEffort !== undefined &&
           !analysisEfforts(config.model, config.provider).includes(config.reasoningEffort)) ||
@@ -535,6 +533,8 @@ interface RunAnalysisOptions {
   /** Receives a completed response that failed validation, for local diagnosis only. The
    *  artifact still records only the allowlisted code. */
   onRejectedOutput?: (rejected: RejectedAnalysisOutput) => void;
+  /** False disables the automatic output-limit retry. */
+  allowOutputRetry?: boolean;
 }
 
 /** Check the caller's id, input metadata and admission; throw the stable code a direct caller receives. */
@@ -759,7 +759,7 @@ export async function runAnalysis(
   const cohorts = cohortInputs(input);
   const responses: AnalysisProviderResult[] = [];
   const retries =
-    config.provider === "codex"
+    config.provider === "codex" || options.allowOutputRetry === false
       ? undefined
       : outputRetries(
           config,

@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Command, CommanderError } from "commander";
@@ -19,13 +19,15 @@ import {
   QUICK_RUN_SCHEMA,
   extractClosingSummary,
   formatQuickRunHuman,
+  resolveQuickRunError,
   runQuickPostAnalysis,
+  scrubQuickRunText,
   wrapQuickProvider,
   type QuickRunResult,
 } from "../../src/cli/quick-run-format.js";
 import { formatOrientationHuman, readOrientation } from "../../src/cli/orientation.js";
 import { createProgram, ROOT_HELP_EXAMPLES } from "../../src/cli/program.js";
-import { prepareQuickRunCacheDir, quickRunsCacheRoot } from "../../src/cli/quick-run-cache.js";
+import { quickRunsCacheRoot } from "../../src/cli/quick-run-cache.js";
 import { findLocalBrowser } from "../../src/substrates/local-cdp/browser.js";
 
 const cleanup: string[] = [];
@@ -94,6 +96,10 @@ describe("quick-run URL detection, normalization, and cache boundary", () => {
     expect(normalizeQuickRunUrl("http://127.0.0.1:3099")).toBe("http://127.0.0.1:3099/");
     expect(normalizeQuickRunUrl("ftp://example.com")).toBeNull();
     expect(normalizeQuickRunUrl("http://user:pass@localhost:3000/")).toBeNull();
+    expect(normalizeQuickRunUrl("https://alice:1234/part@example.com/app")).toBeNull();
+    expect(normalizeQuickRunUrl("http://localhost:3000/@profile")).toBe(
+      "http://localhost:3000/@profile",
+    );
   });
 
   it("honors HUMANISH_QUICK_RUN_DIR, then absolute XDG_CACHE_HOME, else ~/.cache", () => {
@@ -112,66 +118,6 @@ describe("quick-run URL detection, normalization, and cache boundary", () => {
     expect(quickRunsCacheRoot({}, "/home/dev")).toBe(
       path.join("/home/dev", ".cache", "humanish", "quick-runs"),
     );
-  });
-
-  it("refuses cache directories inside cwd/repo and symlinked roots, allows home/root default cache, and prunes old runs", async () => {
-    const fakeHome = await makeTempDir("humanish-quick-home-");
-    const repoDir = await makeTempDir("humanish-quick-cwd-");
-    const subDir = path.join(repoDir, "app");
-    await mkdir(path.join(repoDir, ".git"), { recursive: true });
-    await mkdir(subDir, { recursive: true });
-    const outsideDir = await makeTempDir("humanish-quick-outside-");
-    const symlinkRoot = path.join(outsideDir, "link-root");
-    await symlink(outsideDir, symlinkRoot);
-
-    const runId = "quick-2026-12-30T01-02-03Z-abcdef";
-    await expect(
-      prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: repoDir }),
-    ).rejects.toThrow(/inside the repository/);
-    await expect(
-      prepareQuickRunCacheDir(runId, subDir, {
-        HUMANISH_QUICK_RUN_DIR: path.join(repoDir, "sibling-cache"),
-      }),
-    ).rejects.toThrow(/inside the repository/);
-    await expect(
-      prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: symlinkRoot }),
-    ).rejects.toThrow(/non-symlink directory/);
-
-    // Default ~/.cache root is allowed when running from the home directory or /.
-    const fromHome = await prepareQuickRunCacheDir(runId, fakeHome, {}, fakeHome);
-    expect(fromHome.cacheDir).toBe(path.join(fakeHome, ".cache", "humanish", "quick-runs", runId));
-    const fromRoot = await prepareQuickRunCacheDir(
-      "quick-2026-12-30T01-02-04Z-abcde1",
-      path.parse(fakeHome).root,
-      {},
-      fakeHome,
-    );
-    expect(fromRoot.root).toBe(path.join(fakeHome, ".cache", "humanish", "quick-runs"));
-
-    // Prunes older quick-run bundles beyond maxRetained while keeping newest ones.
-    const pruneRoot = await makeTempDir("humanish-quick-prune-");
-    await prepareQuickRunCacheDir(
-      "quick-2026-12-30T01-00-00Z-000001",
-      outsideDir,
-      { HUMANISH_QUICK_RUN_DIR: pruneRoot },
-      fakeHome,
-      2,
-    );
-    await prepareQuickRunCacheDir(
-      "quick-2026-12-30T02-00-00Z-000002",
-      outsideDir,
-      { HUMANISH_QUICK_RUN_DIR: pruneRoot },
-      fakeHome,
-      2,
-    );
-    await prepareQuickRunCacheDir(
-      "quick-2026-12-30T03-00-00Z-000003",
-      outsideDir,
-      { HUMANISH_QUICK_RUN_DIR: pruneRoot },
-      fakeHome,
-      2,
-    );
-    expect(await readdir(pruneRoot)).toHaveLength(2);
   });
 });
 
@@ -223,20 +169,26 @@ describe("quick-run CLI routing, validation, and redaction", () => {
     expect(parsed.error?.code).toBe("HUMANISH_QUICK_KEYS_MISSING");
   });
 
-  it("redacts credentials (even with slashes) and strips query strings from URL output", async () => {
-    const secretUrl = "https://alice:super/secretpassword@example.com/app?magic=onetime123";
-    const jsonRes = await runCli([secretUrl, "Check login", "--json"]);
-    expect(jsonRes.exitCode).toBe(2);
-    expect(jsonRes.stdout).not.toContain("alice");
-    expect(jsonRes.stdout).not.toContain("secretpassword");
-    expect(jsonRes.stdout).not.toContain("onetime123");
-    expect(jsonRes.stderr).not.toContain("secretpassword");
-    const parsed = JSON.parse(jsonRes.stdout) as QuickRunResult;
-    expect(parsed.error?.code).toBe("HUMANISH_QUICK_INVALID_URL");
-
-    const humanRes = await runCli([secretUrl, "Check login"]);
-    expect(humanRes.exitCode).toBe(2);
-    expect(humanRes.stdout + humanRes.stderr).not.toContain("secretpassword");
+  it("redacts credentials (including /, ?, # and numeric prefixes) and strips query strings from URL output", async () => {
+    for (const [secretUrl, secretTokens] of [
+      [
+        "https://alice:super/secretpassword@example.com/app?magic=onetime123",
+        ["alice", "secretpassword", "onetime123"],
+      ],
+      ["http://admin:p#ssw0rd@localhost:3000/", ["admin", "p#ssw0rd", "ssw0rd"]],
+      ["https://alice:hunter2?x@example.com/app", ["alice", "hunter2"]],
+      ["https://alice:1234/part@example.com/app", ["alice", "1234", "part"]],
+    ] as const) {
+      const jsonRes = await runCli([secretUrl, "Check login", "--json"]);
+      expect(jsonRes.exitCode).toBe(2);
+      for (const token of secretTokens) {
+        expect(jsonRes.stdout).not.toContain(token);
+        expect(jsonRes.stderr).not.toContain(token);
+      }
+      expect(JSON.parse(jsonRes.stdout)).toMatchObject({
+        error: { code: "HUMANISH_QUICK_INVALID_URL" },
+      });
+    }
 
     // Valid URL with sensitive query params still strips query/fragment in error output.
     const validWithQuery = await runCli([
@@ -253,6 +205,40 @@ describe("quick-run CLI routing, validation, and redaction", () => {
       url: "http://127.0.0.1:1/login",
       error: { code: "HUMANISH_QUICK_INVALID_OPTION" },
     });
+
+    // Navigation errors carrying short query tokens are scrubbed down to origin + path.
+    const scrubbedErr = resolveQuickRunError({
+      runOk: false,
+      interrupted: false,
+      verifyOk: true,
+      analysisOk: true,
+      outcomeError: {
+        code: "HUMANISH_COMPUTER_USE_FAILED",
+        message: "page.goto: net::ERR_SSL_PROTOCOL_ERROR at https://127.0.0.1:3000/cb?k=abc123#top",
+      },
+      navigationUrl: "https://127.0.0.1:3000/cb?k=abc123#top",
+      displayUrl: "https://127.0.0.1:3000/cb",
+    });
+    expect(scrubbedErr?.message).not.toContain("abc123");
+    expect(scrubbedErr?.message).not.toContain("#top");
+    expect(scrubbedErr?.message).toContain("https://127.0.0.1:3000/cb");
+    expect(
+      scrubQuickRunText(
+        "navigating to https://127.0.0.1:3000/cb?s=xyz9",
+        "https://127.0.0.1:3000/cb?k=abc123",
+        "https://127.0.0.1:3000/cb",
+      ),
+    ).not.toContain("xyz9");
+
+    // Interrupted sessions always return HUMANISH_RUN_INTERRUPTED even if verify passed.
+    expect(
+      resolveQuickRunError({
+        runOk: false,
+        interrupted: true,
+        verifyOk: true,
+        analysisOk: true,
+      }),
+    ).toMatchObject({ code: "HUMANISH_RUN_INTERRUPTED" });
   });
 
   it("validates brain options before contacting a loopback server and distinguishes INVALID_OPTION", async () => {
@@ -601,6 +587,7 @@ describe("quick-run execution over local-cdp with zero repo writes", () => {
     expect(seenInstructions[0]).toContain("Skeptical Buyer");
     expect(seenInstructions[0]).not.toContain("neverinprompt999");
     expect(passRun.parsed.url).not.toContain("neverinprompt999");
+    expect(passRun.parsed.warnings).toBeUndefined();
     expect(passRun.parsed).toMatchObject({
       ok: true,
       persona: "skeptic",

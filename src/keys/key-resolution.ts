@@ -425,11 +425,39 @@ export async function discoverProviderKeys(args: {
   return fills;
 }
 
+/** Extract model key names that have a non-empty assignment in `filePath` without retaining values. */
+function readNonEmptyModelKeyNames(filePath: string): ReadonlySet<string> {
+  const names = new Set<string>();
+  if (!isRegularFile(filePath) || dirIsSymlink(filePath)) return names;
+  let text: string;
+  try {
+    text = readFileSync(filePath, "utf8");
+  } catch {
+    return names;
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const withoutExport = trimmed.startsWith("export ") ? trimmed.slice(7).trimStart() : trimmed;
+    const sep = withoutExport.indexOf("=");
+    if (sep <= 0) continue;
+    const name = withoutExport.slice(0, sep).trim();
+    if (!MODEL_API_KEYS.has(name)) continue;
+    const rhs = withoutExport
+      .slice(sep + 1)
+      .trim()
+      .replace(/^(['"])(.*)\1$/, "$2")
+      .trim();
+    if (rhs.length > 0) names.add(name);
+  }
+  return names;
+}
+
 /**
  * Inspect which model API key names exist across `env`, the project-local overlay, and the user
- * store without returning any secret values, mutating `env`, or spawning external CLIs. Honors
- * `HUMANISH_STRICT_KEYS=1` and explicit empty-string env overrides so `--dry-run` selects the
- * same vendor as a live run.
+ * store without returning secret values, mutating `env`, loading credential maps, or spawning
+ * external CLIs. Honors `HUMANISH_STRICT_KEYS=1` and explicit empty-string env overrides so
+ * `--dry-run` selects the same vendor as a live run.
  */
 export async function listAvailableModelKeyNames(
   cwd: string,
@@ -449,25 +477,13 @@ export async function listAvailableModelKeyNames(
     keyNames(name).every((spelling) => !explicit.has(spelling));
 
   const overlayPath = path.resolve(cwd, PROJECT_OVERLAY_RELATIVE);
-  if (isRegularFile(overlayPath) && !dirIsSymlink(overlayPath)) {
-    const scratch: NodeJS.ProcessEnv = {};
-    const overlay = await loadEnvFile(cwd, PROJECT_OVERLAY_RELATIVE, scratch);
-    if (overlay.ok) {
-      for (const name of overlay.loaded) {
-        if (fillable(name) && (scratch[name]?.trim() ?? "") !== "") {
-          available.add(name);
-        }
-      }
-    }
+  for (const name of readNonEmptyModelKeyNames(overlayPath)) {
+    if (fillable(name)) available.add(name);
   }
 
   const storePath = userKeyStorePath(env as NodeJS.ProcessEnv, deps);
-  if (isRegularFile(storePath) && !dirIsSymlink(storePath)) {
-    for (const [name, value] of readStoreEntries(storePath)) {
-      if (fillable(name) && value.trim() !== "") {
-        available.add(name);
-      }
-    }
+  for (const name of readNonEmptyModelKeyNames(storePath)) {
+    if (fillable(name)) available.add(name);
   }
   return available;
 }

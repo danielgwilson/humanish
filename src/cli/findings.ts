@@ -12,6 +12,7 @@ import {
   DEFAULT_ANALYSIS_MODEL,
   resolveAutomaticAnalysis,
 } from "../analysis/automatic-config.js";
+import { analysisProviderForModel } from "../analysis/models.js";
 import { ANALYSIS_USUALLY_TAKES } from "../analysis/analysis-limits.js";
 import { bySeverity } from "../analysis/finding-lead.js";
 import { loadAnalysis } from "../analysis/load.js";
@@ -242,12 +243,15 @@ function analyzeCommand(source: FindingsSource, analyst: Analyst | undefined): s
     return `${run} --provider ${analyst.provider}${model}${effort} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
   }
   // A named model or effort stays in the command, so the rerun is the same analyst. When OpenAI
-  // is explicitly known (such as an OpenAI key-missing skip), pin `--provider openai` so single-key
+  // is explicitly known or inferred from the model, pin `--provider openai` so single-key
   // auto-selection never redirects the retry to another vendor.
+  const inferredProvider =
+    analyst?.provider ??
+    (analyst?.model !== undefined ? analysisProviderForModel(analyst.model) : undefined);
   const isDefault =
     (analyst?.model ?? DEFAULT_ANALYSIS_MODEL) === DEFAULT_ANALYSIS_MODEL &&
     (analyst?.model === undefined || analyst.reasoningEffort === DEFAULT_ANALYSIS_EFFORT);
-  const providerFlag = analyst?.provider === "openai" ? " --provider openai" : "";
+  const providerFlag = inferredProvider === "openai" ? " --provider openai" : "";
   const flags = isDefault
     ? ""
     : ` --model ${analyst!.model}${analyst!.reasoningEffort === undefined ? "" : ` --reasoning-effort ${analyst!.reasoningEffort}`}`;

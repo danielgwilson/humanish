@@ -4,6 +4,7 @@
 
 import { readFile } from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 
 export const COMMON_DEV_PORTS = [3000, 5173, 4173, 8080, 8000, 4321, 5000, 4200, 3001] as const;
@@ -75,13 +76,14 @@ function probeHostPort(
       resolve(outcome);
     };
 
+    const hostHeader = new URL(advertisedUrl).host;
     const req = http.request(
       {
         host,
         port,
         path: "/",
         method: "GET",
-        headers: { host: `localhost:${port}`, accept: "text/html,*/*;q=0.5" },
+        headers: { host: hostHeader, accept: "text/html,*/*;q=0.5" },
       },
       (res) => {
         const serverHeader = String(res.headers.server ?? "");
@@ -184,4 +186,55 @@ export async function probeLocalDevServers(
   const ports = [...new Set([...extraPorts, ...(options.ports ?? COMMON_DEV_PORTS)])];
   const results = await Promise.all(ports.map((port) => probeSinglePort(port, timeoutMs)));
   return results.filter((entry): entry is DetectedDevServer => entry !== null);
+}
+
+function probeTcpHost(host: string, port: number, timeoutMs: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (err: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(err);
+    };
+    const socket = net.createConnection({ host, port });
+    const timer = setTimeout(() => {
+      done(`Timed out after ${timeoutMs}ms waiting for ${host}:${port} to accept connections.`);
+    }, timeoutMs);
+    timer.unref?.();
+    socket.once("connect", () => done(null));
+    socket.once("error", (err) => done(err.message));
+  });
+}
+
+/**
+ * Connection-only TCP readiness check for loopback targets before launching Chromium so dead dev
+ * servers fail fast without sending an HTTP GET that could consume a one-time application link.
+ */
+export async function checkLoopbackTcpReachable(
+  navigationUrl: string,
+  displayUrl: string,
+  timeoutMs = 2_500,
+): Promise<string | null> {
+  const parsed = new URL(navigationUrl);
+  const port = parsed.port
+    ? Number.parseInt(parsed.port, 10)
+    : parsed.protocol === "https:"
+      ? 443
+      : 80;
+  const host = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (host.toLowerCase() === "localhost") {
+    const startedAt = Date.now();
+    const ipv4Err = await probeTcpHost("127.0.0.1", port, timeoutMs);
+    if (ipv4Err === null) return null;
+    const remaining = timeoutMs - (Date.now() - startedAt);
+    if (remaining >= 50) {
+      const ipv6Err = await probeTcpHost("::1", port, remaining);
+      if (ipv6Err === null) return null;
+    }
+    return `Could not reach ${displayUrl}: ${ipv4Err}`;
+  }
+  const err = await probeTcpHost(host, port, timeoutMs);
+  return err === null ? null : `Could not reach ${displayUrl}: ${err}`;
 }

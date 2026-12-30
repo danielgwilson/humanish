@@ -1,11 +1,11 @@
-import { cp, mkdir, mkdtemp, rm, symlink, utimes } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Command, CommanderError } from "commander";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createProgram } from "../../src/cli/program.js";
-import { findLatestQuickRun } from "../../src/cli/quick-run-cache.js";
+import { findLatestQuickRun, prepareQuickRunCacheDir } from "../../src/cli/quick-run-cache.js";
 import { runDryRun } from "../../src/run/dry-run.js";
 
 const cleanup: string[] = [];
@@ -146,5 +146,85 @@ describe("humanish observe --latest-quick", () => {
       ok: false,
       error: { code: "HUMANISH_INVALID_CWD" },
     });
+  });
+});
+
+describe("quick-run cache boundary and safe pruning", () => {
+  it("refuses repo-internal and symlinked roots, allows default and XDG cache from ~ or /, and prunes only finalized bundles", async () => {
+    const fakeHome = await makeTempDir("humanish-quick-home-");
+    const repoDir = await makeTempDir("humanish-quick-cwd-");
+    const subDir = path.join(repoDir, "app");
+    await mkdir(path.join(repoDir, ".git"), { recursive: true });
+    await mkdir(subDir, { recursive: true });
+    const outsideDir = await makeTempDir("humanish-quick-outside-");
+    const symlinkRoot = path.join(outsideDir, "link-root");
+    await symlink(outsideDir, symlinkRoot);
+
+    const runId = "quick-2026-12-30T01-02-03Z-abcdef";
+    await expect(
+      prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: repoDir }),
+    ).rejects.toThrow(/inside the repository/);
+    await expect(
+      prepareQuickRunCacheDir(runId, subDir, {
+        HUMANISH_QUICK_RUN_DIR: path.join(repoDir, "sibling-cache"),
+      }),
+    ).rejects.toThrow(/inside the repository/);
+    await expect(
+      prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: symlinkRoot }),
+    ).rejects.toThrow(/non-symlink directory/);
+
+    const fromHome = await prepareQuickRunCacheDir(runId, fakeHome, {}, fakeHome);
+    expect(fromHome.cacheDir).toBe(path.join(fakeHome, ".cache", "humanish", "quick-runs", runId));
+    const xdgHome = { XDG_CACHE_HOME: path.join(fakeHome, ".cache") };
+    const xdgFromHome = await prepareQuickRunCacheDir(
+      "quick-2026-12-30T01-02-04Z-abcde1",
+      fakeHome,
+      xdgHome,
+      fakeHome,
+    );
+    expect(xdgFromHome.root).toBe(path.join(fakeHome, ".cache", "humanish", "quick-runs"));
+    const xdgFromRoot = await prepareQuickRunCacheDir(
+      "quick-2026-12-30T01-02-05Z-abcde2",
+      path.parse(fakeHome).root,
+      xdgHome,
+      fakeHome,
+    );
+    expect(xdgFromRoot.root).toBe(path.join(fakeHome, ".cache", "humanish", "quick-runs"));
+    expect(await findLatestQuickRun(xdgHome, fakeHome, fakeHome)).toBeNull();
+    expect(await findLatestQuickRun(xdgHome, path.parse(fakeHome).root, fakeHome)).toBeNull();
+
+    const pruneRoot = await makeTempDir("humanish-quick-prune-");
+    const makeBundle = async (id: string, active: boolean) => {
+      const dir = path.join(pruneRoot, id, ".humanish", "runs", id);
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, "run.json"), "{}\n", "utf8");
+      if (active) {
+        await writeFile(
+          path.join(dir, "status.json"),
+          JSON.stringify({ state: "running" }),
+          "utf8",
+        );
+      }
+    };
+    await makeBundle("quick-2026-12-30T01-00-00Z-000001", false);
+    await makeBundle("quick-2026-12-30T02-00-00Z-000002", true);
+    await makeBundle("quick-2026-12-30T03-00-00Z-000003", false);
+    await mkdir(path.join(pruneRoot, "unowned-folder"), { recursive: true });
+
+    const created = await prepareQuickRunCacheDir(
+      "quick-2026-12-30T04-00-00Z-000004",
+      outsideDir,
+      { HUMANISH_QUICK_RUN_DIR: pruneRoot },
+      fakeHome,
+      2,
+    );
+    expect(created.warnings).toEqual([]);
+    const remaining = (await readdir(pruneRoot)).sort();
+    expect(remaining).toEqual([
+      "quick-2026-12-30T02-00-00Z-000002",
+      "quick-2026-12-30T03-00-00Z-000003",
+      "quick-2026-12-30T04-00-00Z-000004",
+      "unowned-folder",
+    ]);
   });
 });
