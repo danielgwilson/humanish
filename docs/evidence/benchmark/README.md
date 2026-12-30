@@ -540,8 +540,9 @@ said it would not keep using the app and wrote `DID NOT REACH THE GOAL.` under t
 directive. Report recall fell from 11/15 (95% interval 0.48 to 0.89) to 6/15 (0.20 to 0.64) and
 analysis recall from 9/15 to 3/10 (analysis D4 fell from 3/3 to 1/2), with 0 false assurance and 0
 invented claims on both arms. Sessions ran 6 to 8 turns; none of the three planted participants
-typed a task over 30 characters (D2) or pressed Clear completed (D1), and only one opened Edit
-(it committed with Enter and never clicked Save). Planted 3's analysis failed with
+typed a task over 30 characters (D2) or pressed Clear completed (D1), and only one opened Edit (it
+clicked Save, then refreshed in the same turn before a screenshot could show whether the edit
+saved). Planted 3's analysis failed with
 `analysis_output_incomplete` ($0.20 of a $0.21 cap), so the analysis column covers 2 planted and 3
 clean runs. Three runs per arm cannot separate this recall figure from run-to-run variation.
 

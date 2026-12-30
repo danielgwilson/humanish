@@ -19,8 +19,8 @@ Responses WebSocket with JPEG screenshots, alongside new support for `gpt-6.2-so
 `ultrafast`), `gpt-6.3-astra`, `claude-sonnet-5-6` and Google's Gemini 4 computer-use vendor
 (`gemini-helium`, `gemini-4-neon` and `gemini-4-hydrogen`). Codex CLI 0.180.0's union tool-reply
 schema passes launch checks, and the closing-line directive now defines `REACHED THE GOAL.`,
-`DID NOT REACH THE GOAL.` and `BLOCKED.` so defects and workarounds count as failure, shifting
-`declaredOutcome` rates and run exit statuses relative to 0.162.0.
+`DID NOT REACH THE GOAL.` and `BLOCKED.` so a blocking defect, lost work or a forced workaround is
+reported as not reached, shifting `declaredOutcome` rates and run exit statuses relative to 0.162.0.
 
 [Release notes](https://github.com/danielgwilson/humanish/releases/tag/v0.163.0)
 
