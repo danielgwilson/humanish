@@ -162,14 +162,6 @@ function probeHostPort(
 async function probeSinglePort(port: number, timeoutMs: number): Promise<DetectedDevServer | null> {
   const deadline = Date.now() + timeoutMs;
   const localhostUrl = `http://localhost:${port}`;
-  const [ipv4, ipv6] = await Promise.all([
-    probeHostPort("127.0.0.1", port, timeoutMs, localhostUrl),
-    probeHostPort("::1", port, timeoutMs, localhostUrl),
-  ]);
-
-  if (ipv4.state === "found" && ipv6.state === "refused") return ipv4.server;
-  if (ipv6.state === "found" && ipv4.state === "refused") return ipv6.server;
-
   const verifyLiteral = async (host: string, url: string): Promise<DetectedDevServer | null> => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) return null;
@@ -177,14 +169,75 @@ async function probeSinglePort(port: number, timeoutMs: number): Promise<Detecte
     return verified.state === "found" ? verified.server : null;
   };
 
+  // Start literal-host verification concurrently if one stack answers while the other stays
+  // pending (e.g., blackholed IPv6), so a responsive server is still verified inside `deadline`
+  // without issuing an extra GET when the other stack refuses immediately.
+  let ipv4Settled = false;
+  let ipv6Settled = false;
+  let ipv4Literal: Promise<DetectedDevServer | null> | undefined;
+  let ipv6Literal: Promise<DetectedDevServer | null> | undefined;
+
+  const pendingTimers: ReturnType<typeof setTimeout>[] = [];
+  const scheduleLiteralIfOtherPending = (
+    host: "127.0.0.1" | "::1",
+    url: string,
+    otherIsSettled: () => boolean,
+    assign: (promise: Promise<DetectedDevServer | null>) => void,
+  ): void => {
+    const waitMs = Math.min(25, Math.max(0, Math.floor((deadline - Date.now()) / 2)));
+    const timer = setTimeout(() => {
+      if (!otherIsSettled()) assign(verifyLiteral(host, url));
+    }, waitMs);
+    timer.unref?.();
+    pendingTimers.push(timer);
+  };
+
+  const ipv4Promise = probeHostPort("127.0.0.1", port, timeoutMs, localhostUrl).then((res) => {
+    ipv4Settled = true;
+    if (res.state === "found" && !ipv6Settled) {
+      scheduleLiteralIfOtherPending(
+        "127.0.0.1",
+        `http://127.0.0.1:${port}`,
+        () => ipv6Settled,
+        (promise) => {
+          ipv4Literal = promise;
+        },
+      );
+    }
+    return res;
+  });
+  const ipv6Promise = probeHostPort("::1", port, timeoutMs, localhostUrl).then((res) => {
+    ipv6Settled = true;
+    if (res.state === "found" && !ipv4Settled) {
+      scheduleLiteralIfOtherPending(
+        "::1",
+        `http://[::1]:${port}`,
+        () => ipv4Settled,
+        (promise) => {
+          ipv6Literal = promise;
+        },
+      );
+    }
+    return res;
+  });
+
+  const [ipv4, ipv6] = await Promise.all([ipv4Promise, ipv6Promise]);
+  for (const timer of pendingTimers) clearTimeout(timer);
+
+  if (ipv4.state === "found" && ipv6.state === "refused") return ipv4.server;
+  if (ipv6.state === "found" && ipv4.state === "refused") return ipv6.server;
   if (ipv4.state === "found" && ipv6.state === "found") {
     if (ipv4.server.title === ipv6.server.title) return ipv4.server;
     // Distinct apps are bound to 127.0.0.1 and ::1 on the same port; verify the literal IPv4
     // authority within the remaining per-port deadline so Chrome hits the same app that answered.
-    return verifyLiteral("127.0.0.1", `http://127.0.0.1:${port}`);
+    return (await ipv4Literal) ?? verifyLiteral("127.0.0.1", `http://127.0.0.1:${port}`);
   }
-  if (ipv4.state === "found") return verifyLiteral("127.0.0.1", `http://127.0.0.1:${port}`);
-  if (ipv6.state === "found") return verifyLiteral("::1", `http://[::1]:${port}`);
+  if (ipv4.state === "found") {
+    return (await ipv4Literal) ?? verifyLiteral("127.0.0.1", `http://127.0.0.1:${port}`);
+  }
+  if (ipv6.state === "found") {
+    return (await ipv6Literal) ?? verifyLiteral("::1", `http://[::1]:${port}`);
+  }
   return null;
 }
 

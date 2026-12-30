@@ -171,6 +171,9 @@ function buildQuickStudyConfig(
   personaContext: string | undefined,
   participantTimeoutMs: number,
 ): StudyConfig {
+  const scrub = (text: string) =>
+    scrubQuickRunText(text, input.navigationUrl, input.displayUrl, input.rawUrl);
+  const safePersona = personaContext === undefined ? undefined : scrub(personaContext);
   return {
     schema: STUDY_SCHEMA,
     id: "quick-run",
@@ -187,7 +190,7 @@ function buildQuickStudyConfig(
       provider: brain.vendor,
       model: brain.model,
       reasoningEffort: brain.effort,
-      mission: buildQuickInstructions(input.displayUrl, input.mission, personaContext),
+      mission: buildQuickInstructions(input.displayUrl, scrub(input.mission), safePersona),
     },
     caps: { maxUsd: input.maxUsd },
     policies: input.loopback ? {} : { allowPublicTargets: true },
@@ -210,16 +213,30 @@ function filterQuickStudyWarnings(warnings: readonly string[]): string[] {
 /** Scrub full navigation URLs and secrets out of nested analysis diagnostics. */
 function scrubAnalysisSummary(
   summary: QuickRunAnalysisSummary | undefined,
-  navigationUrl: string,
-  displayUrl: string,
+  input: ParsedQuickRunInput,
 ): QuickRunAnalysisSummary | undefined {
   if (summary === undefined) return undefined;
-  const scrub = (text: string) => scrubQuickRunText(text, navigationUrl, displayUrl);
+  const scrub = (text: string) =>
+    scrubQuickRunText(text, input.navigationUrl, input.displayUrl, input.rawUrl);
   return {
     ...summary,
     ...(summary.headlines === undefined ? {} : { headlines: summary.headlines.map(scrub) }),
     ...(summary.warnings === undefined ? {} : { warnings: summary.warnings.map(scrub) }),
     ...(summary.error === undefined ? {} : { error: scrub(summary.error) }),
+  };
+}
+
+/**
+ * Hand off process signals from run-signals.ts (which exits immediately once no run is active)
+ * to abort-only listeners kept active through post-run analysis, Observer refresh, and cache
+ * pruning so Ctrl-C never terminates mid-lock or skips emitting the structured result.
+ */
+function handOverToAbortSignals(onSignal: () => void): () => void {
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  handOverRunSignals();
+  for (const sig of signals) process.on(sig, onSignal);
+  return () => {
+    for (const sig of signals) process.off(sig, onSignal);
   };
 }
 
@@ -235,7 +252,6 @@ async function maybeRunQuickAnalysis(args: {
   readonly maxUsd: number;
   readonly participantCostUsd: number | null;
   readonly signal: AbortSignal;
-  readonly onAnalysisSignal: () => void;
   readonly log: (line: string) => void;
 }): Promise<QuickRunAnalysisSummary | undefined> {
   if (!args.requested || args.interrupted) return undefined;
@@ -263,17 +279,7 @@ async function maybeRunQuickAnalysis(args: {
         "Post-run analysis could not run because the participant trace was unavailable in the bundle.",
     };
   }
-  // Hand off process signals from run-signals.ts (which exits immediately when no run is active)
-  // to abort-only listeners so Ctrl-C cancels analysis cleanly, releases .analysis-lock, and
-  // still emits the structured quick-run result.
-  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-  handOverRunSignals();
-  for (const sig of signals) process.on(sig, args.onAnalysisSignal);
-  try {
-    return await runQuickPostAnalysis(args);
-  } finally {
-    for (const sig of signals) process.off(sig, args.onAnalysisSignal);
-  }
+  return runQuickPostAnalysis(args);
 }
 
 function assembleQuickRunResult(args: {
@@ -299,7 +305,7 @@ function assembleQuickRunResult(args: {
   readonly signalInterrupted: boolean;
 }): QuickRunResult {
   const scrub = (text: string) =>
-    scrubQuickRunText(text, args.input.navigationUrl, args.input.displayUrl);
+    scrubQuickRunText(text, args.input.navigationUrl, args.input.displayUrl, args.input.rawUrl);
   const verifyReasons = args.verify.shareSafety.reasons.map((reason) => reason.code);
   const analysisOk = args.analysisSummary === undefined || args.analysisSummary.ok;
   const runOk = args.outcomeOk && args.verify.ok && analysisOk && !args.interrupted;
@@ -315,6 +321,7 @@ function assembleQuickRunResult(args: {
       : { analysisError: args.analysisSummary.error }),
     navigationUrl: args.input.navigationUrl,
     displayUrl: args.input.displayUrl,
+    rawUrl: args.input.rawUrl,
   });
   const { apiKey: _unusedKey, ...brainSummary } = args.brain;
   return {
@@ -387,6 +394,7 @@ async function runQuickSession(args: {
   const unregisterAbort = registerRunShutdownCleanup(async () => {
     markSignalInterrupted();
   });
+  let releasePostRunSignals: (() => void) | undefined;
 
   try {
     const baseProvider = createProvider ? createProvider(brain) : createStandardProvider(brain);
@@ -397,14 +405,12 @@ async function runQuickSession(args: {
         log(`  [turn ${step} @${elapsedLabel()}] ${desc}`);
       },
     });
-
     const studyConfig = buildQuickStudyConfig(
       input,
       brain,
       persona.promptContext,
       participantTimeoutMs,
     );
-
     const outcome = await runStudyWith(studyConfig, {
       cwd: cacheDir,
       runId,
@@ -416,6 +422,7 @@ async function runQuickSession(args: {
     if (outcome.route !== "computer-use") {
       throw new Error(`Unexpected study route: ${outcome.route}`);
     }
+    releasePostRunSignals = handOverToAbortSignals(markSignalInterrupted);
 
     const bundleDir = path.join(cacheDir, ".humanish", "runs", runId);
     const loaded = await loadRunBundle(cacheDir, runId).catch(() => null);
@@ -452,14 +459,9 @@ async function runQuickSession(args: {
       maxUsd: input.maxUsd,
       participantCostUsd,
       signal: sessionAbort.signal,
-      onAnalysisSignal: markSignalInterrupted,
       log,
     });
-    const analysisSummary = scrubAnalysisSummary(
-      rawAnalysis,
-      input.navigationUrl,
-      input.displayUrl,
-    );
+    const analysisSummary = scrubAnalysisSummary(rawAnalysis, input);
 
     const rawWarnings: string[] = [
       ...(persona.warning === undefined ? [] : [persona.warning]),
@@ -473,9 +475,11 @@ async function runQuickSession(args: {
       analysisSucceeded: analysisSummary?.ok === true,
       warnings: rawWarnings,
     });
-    rawWarnings.push(...(await pruneRetainedQuickRuns(cacheRoot, runId)));
+    if (!sessionAbort.signal.aborted) {
+      rawWarnings.push(...(await pruneRetainedQuickRuns(cacheRoot, runId)));
+    }
     const warnings = rawWarnings.map((item) =>
-      scrubQuickRunText(item, input.navigationUrl, input.displayUrl),
+      scrubQuickRunText(item, input.navigationUrl, input.displayUrl, input.rawUrl),
     );
 
     return assembleQuickRunResult({
@@ -501,7 +505,101 @@ async function runQuickSession(args: {
       signalInterrupted,
     });
   } finally {
+    releasePostRunSignals?.();
     unregisterAbort();
+  }
+}
+
+type QuickPreflightResult =
+  | {
+      readonly ok: true;
+      readonly brain: SelectedQuickBrain;
+      readonly browser: { readonly familyLabel: string; readonly source: string };
+      readonly persona: {
+        readonly label?: string;
+        readonly promptContext?: string;
+        readonly warning?: string;
+      };
+      readonly participantTimeoutMs: number;
+      readonly runId: string;
+      readonly cacheRoot: string;
+      readonly cacheDir: string;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+async function preflightQuickRun(
+  input: ParsedQuickRunInput,
+  options: QuickRunOptions,
+  wallStartMs: number,
+): Promise<QuickPreflightResult> {
+  try {
+    await validateLocalCdpEntryUrlAsync(input.navigationUrl, !input.loopback);
+  } catch (error) {
+    return {
+      ok: false,
+      code: "HUMANISH_QUICK_TARGET_REFUSED",
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  const selected = await selectQuickBrain({
+    cwd: process.cwd(),
+    env: process.env,
+    ...(options.provider === undefined ? {} : { provider: options.provider }),
+    ...(options.model === undefined ? {} : { model: options.model }),
+    ...(input.effort === undefined ? {} : { effort: input.effort }),
+  });
+  if (!selected.ok) return { ok: false, code: selected.code, message: selected.message };
+
+  const browser = await findLocalBrowser(process.env);
+  if (!browser) {
+    return {
+      ok: false,
+      code: "HUMANISH_QUICK_BROWSER_MISSING",
+      message:
+        "No local Chrome or Chromium binary found. Install Chrome or Chromium, run `npx playwright-core install chromium`, or set HUMANISH_BROWSER_COMMAND.",
+    };
+  }
+
+  if (input.loopback) {
+    const reachError = await checkLoopbackTcpReachable(input.navigationUrl, input.displayUrl);
+    if (reachError)
+      return { ok: false, code: "HUMANISH_QUICK_TARGET_UNREACHABLE", message: reachError };
+  }
+
+  const persona = await resolveQuickPersona(process.cwd(), options.persona);
+  const participantTimeoutMs = Math.floor(wallStartMs + input.timeoutSec * 1000 - Date.now());
+  if (participantTimeoutMs < 1_000) {
+    return {
+      ok: false,
+      code: "HUMANISH_QUICK_TIMEOUT_EXCEEDED",
+      message: `The ${input.timeoutSec}s --timeout budget elapsed during preflight before the browser session started.`,
+    };
+  }
+
+  const runId = mintQuickRunId();
+  try {
+    const { root: cacheRoot, cacheDir } = await prepareQuickRunCacheDir(
+      runId,
+      process.cwd(),
+      process.env,
+    );
+    return {
+      ok: true,
+      brain: selected.brain,
+      browser,
+      persona,
+      participantTimeoutMs,
+      runId,
+      cacheRoot,
+      cacheDir,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: "HUMANISH_QUICK_CACHE_INVALID",
+      message: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
@@ -521,13 +619,11 @@ export async function executeQuickRun(
 
   const parsedInput = parseQuickRunInput(rawUrl, rawMission, options);
   if (!parsedInput.ok) {
-    const replacedRaw = rawUrl.trim()
-      ? fallbackMission.split(rawUrl.trim()).join(parsedInput.url)
-      : fallbackMission;
     const safeFallbackMission = scrubQuickRunText(
-      replacedRaw,
+      fallbackMission,
       parsedInput.navigationUrl,
       parsedInput.url,
+      rawUrl,
     );
     failQuickRun(
       command,
@@ -550,75 +646,26 @@ export async function executeQuickRun(
       io,
       {
         url: input.displayUrl,
-        mission: scrubQuickRunText(input.mission, input.navigationUrl, input.displayUrl),
+        mission: scrubQuickRunText(
+          input.mission,
+          input.navigationUrl,
+          input.displayUrl,
+          input.rawUrl,
+        ),
         inputMode: input.inputMode,
         wallStartMs,
         ...extra,
       },
       code,
-      scrubQuickRunText(message, input.navigationUrl, input.displayUrl),
+      scrubQuickRunText(message, input.navigationUrl, input.displayUrl, input.rawUrl),
     );
 
-  try {
-    await validateLocalCdpEntryUrlAsync(input.navigationUrl, !input.loopback);
-  } catch (error) {
-    fail("HUMANISH_QUICK_TARGET_REFUSED", error instanceof Error ? error.message : String(error));
+  const ready = await preflightQuickRun(input, options, wallStartMs);
+  if (!ready.ok) {
+    fail(ready.code, ready.message);
     return;
   }
-
-  const selected = await selectQuickBrain({
-    cwd: process.cwd(),
-    env: process.env,
-    ...(options.provider === undefined ? {} : { provider: options.provider }),
-    ...(options.model === undefined ? {} : { model: options.model }),
-    ...(input.effort === undefined ? {} : { effort: input.effort }),
-  });
-  if (!selected.ok) {
-    fail(selected.code, selected.message);
-    return;
-  }
-  const { brain } = selected;
-
-  const browser = await findLocalBrowser(process.env);
-  if (!browser) {
-    fail(
-      "HUMANISH_QUICK_BROWSER_MISSING",
-      "No local Chrome or Chromium binary found. Install Chrome or Chromium, run `npx playwright-core install chromium`, or set HUMANISH_BROWSER_COMMAND.",
-    );
-    return;
-  }
-
-  if (input.loopback) {
-    const reachError = await checkLoopbackTcpReachable(input.navigationUrl, input.displayUrl);
-    if (reachError) {
-      fail("HUMANISH_QUICK_TARGET_UNREACHABLE", reachError);
-      return;
-    }
-  }
-
-  const persona = await resolveQuickPersona(process.cwd(), options.persona);
-  const participantTimeoutMs = Math.floor(wallStartMs + input.timeoutSec * 1000 - Date.now());
-  if (participantTimeoutMs < 1_000) {
-    fail(
-      "HUMANISH_QUICK_TIMEOUT_EXCEEDED",
-      `The ${input.timeoutSec}s --timeout budget elapsed during preflight before the browser session started.`,
-    );
-    return;
-  }
-
-  const runId = mintQuickRunId();
-  let cacheRoot: string;
-  let cacheDir: string;
-  try {
-    ({ root: cacheRoot, cacheDir } = await prepareQuickRunCacheDir(
-      runId,
-      process.cwd(),
-      process.env,
-    ));
-  } catch (error) {
-    fail("HUMANISH_QUICK_CACHE_INVALID", error instanceof Error ? error.message : String(error));
-    return;
-  }
+  const { brain, browser, persona, participantTimeoutMs, runId, cacheRoot, cacheDir } = ready;
 
   const log = (line: string) => {
     if (!machine) io.writeErr(`${line}\n`);
@@ -635,7 +682,7 @@ export async function executeQuickRun(
   log(`browser: ${browser.familyLabel} (${browser.source}) | cache: ${cacheDir}`);
 
   // Install run-signal handlers so Ctrl-C closes local-cdp Chromium, cleans temp profiles,
-  // cancels any active post-run analysis, and marks the quick-run interrupted.
+  // hands over to abort-only listeners during post-run work, and marks the quick-run interrupted.
   const signals = beginRunSignalPhase(io);
   try {
     const result = await runQuickSession({

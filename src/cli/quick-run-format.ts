@@ -355,13 +355,29 @@ function analysisConfigForBrain(brain: SelectedQuickBrain, maxCostUsd: number): 
   };
 }
 
-/** Scrub full navigation URLs (including short query tokens and fragments) and secrets from text. */
+/**
+ * Scrub full navigation URLs (including shorthand spellings like `:3000/login?k=1` and short
+ * query tokens/fragments) and detected secrets from text before prompts, logs, or outputs.
+ */
 export function scrubQuickRunText(
   text: string,
   navigationUrl?: string,
   displayUrl?: string,
+  rawUrl?: string,
 ): string {
   let cleaned = text;
+  const trimmedRaw = rawUrl?.trim();
+  if (trimmedRaw && displayUrl !== undefined && trimmedRaw !== displayUrl) {
+    cleaned = cleaned.split(trimmedRaw).join(displayUrl);
+    const shortMatch = /^((?:localhost|127\.0\.0\.1|\[::1\])?:\d{2,5})/i.exec(trimmedRaw);
+    if (shortMatch !== null) {
+      const authorityPattern = shortMatch[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      cleaned = cleaned.replace(
+        new RegExp(`(${authorityPattern}[^\\s"'<>?#)]*)[?#][^\\s"'<>)]*`, "gi"),
+        "$1",
+      );
+    }
+  }
   if (navigationUrl !== undefined && displayUrl !== undefined && navigationUrl !== displayUrl) {
     cleaned = cleaned.split(navigationUrl).join(displayUrl);
     try {
@@ -389,9 +405,11 @@ export function resolveQuickRunError(args: {
   readonly analysisError?: string;
   readonly navigationUrl?: string;
   readonly displayUrl?: string;
+  readonly rawUrl?: string;
 }): QuickRunResult["error"] {
   if (args.runOk) return undefined;
-  const scrub = (msg: string) => scrubQuickRunText(msg, args.navigationUrl, args.displayUrl);
+  const scrub = (msg: string) =>
+    scrubQuickRunText(msg, args.navigationUrl, args.displayUrl, args.rawUrl);
   if (args.signalInterrupted) {
     const detail = args.outcomeError?.message ? ` (${scrub(args.outcomeError.message)})` : "";
     return {
@@ -560,17 +578,26 @@ async function admitQuickPostAnalysis(args: {
   }
 
   if (!check.ok || !check.admission?.allowed) {
+    const worst = check.admission?.worstCaseCostUsd;
+    if (
+      check.admission?.error === "analysis_cost_limit_exceeded" &&
+      worst !== null &&
+      worst !== undefined
+    ) {
+      const needed = participantCostUsd + worst;
+      return refuse(
+        `Analysis worst-case estimate ($${worst.toFixed(4)}) exceeds the remaining $${remainingBudgetUsd.toFixed(4)} budget under --max-usd ${maxUsd}. Retry with --max-usd ${(Math.ceil(needed * 100) / 100).toFixed(2)} (admission checks estimates before dispatch, not provider billing).`,
+      );
+    }
     return refuse(check.error?.message ?? "Post-run analysis was refused at admission.");
   }
   const worstCaseUsd = check.admission.worstCaseCostUsd;
-  if (worstCaseUsd === null || worstCaseUsd > remainingBudgetUsd) {
-    const needed = worstCaseUsd === null ? maxUsd : participantCostUsd + worstCaseUsd;
+  if (worstCaseUsd === null || signal?.aborted) {
     return refuse(
-      `Analysis worst-case estimate ($${worstCaseUsd === null ? "unknown" : worstCaseUsd.toFixed(4)}) exceeds the remaining $${remainingBudgetUsd.toFixed(4)} budget under --max-usd ${maxUsd}. Retry with --max-usd ${Math.ceil(needed * 100) / 100} (admission checks estimates before dispatch, not provider billing).`,
+      signal?.aborted
+        ? "Post-run analysis skipped because the quick-run was cancelled."
+        : "Post-run analysis was refused because worst-case cost could not be established.",
     );
-  }
-  if (signal?.aborted) {
-    return refuse("Post-run analysis skipped because the quick-run was cancelled.");
   }
   return {
     ok: true,

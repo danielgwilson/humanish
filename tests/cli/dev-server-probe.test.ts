@@ -139,4 +139,29 @@ describe("localhost dev-server probe", () => {
     const found = await probeLocalDevServers(".", { ports: [port], timeoutMs: 80 });
     expect(found).toEqual([]);
   });
+
+  it("detects a responsive IPv4 app even when ::1 on the same port hangs until timeout", async () => {
+    const ipv4Port = await startServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><head><title>Fast IPv4</title></head><body>ok</body></html>");
+    }, "127.0.0.1");
+
+    // Bind a stalling server on ::1 with the exact same port (skip if IPv6 loopback is unavailable).
+    const ipv6Server = http.createServer((_req, _res) => {
+      // Intentionally stall until the probe deadline expires.
+    });
+    const boundIpv6 = await new Promise<boolean>((resolve) => {
+      ipv6Server.once("error", () => resolve(false));
+      ipv6Server.listen(ipv4Port, "::1", () => resolve(true));
+    });
+    if (!boundIpv6) return;
+    servers.push(ipv6Server);
+
+    const startedAt = Date.now();
+    const found = await probeLocalDevServers(".", { ports: [ipv4Port], timeoutMs: 180 });
+    expect(Date.now() - startedAt).toBeLessThan(350);
+    expect(found).toEqual([
+      { port: ipv4Port, url: `http://127.0.0.1:${ipv4Port}`, title: "Fast IPv4" },
+    ]);
+  });
 });

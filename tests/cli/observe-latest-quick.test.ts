@@ -328,6 +328,33 @@ describe("quick-run safe deletion and orphan reclamation", () => {
     await mkdir(staleOrphan, { recursive: true });
     await utimes(staleOrphan, oldDate, oldDate);
 
+    // Stale orphan with symlinked .humanish must never delete external workspace runs/latest.json.
+    const externalWorkspace = await makeTempDir("humanish-quick-ext-ws-");
+    const externalRuns = path.join(externalWorkspace, "runs");
+    await mkdir(externalRuns, { recursive: true });
+    const symlinkOrphanId = "quick-2026-12-30T02-30-00Z-666666";
+    await writeFile(
+      path.join(externalRuns, "latest.json"),
+      `${JSON.stringify({ runId: symlinkOrphanId })}\n`,
+      "utf8",
+    );
+    const symlinkOrphan = path.join(pruneRoot, symlinkOrphanId);
+    await mkdir(symlinkOrphan, { recursive: true });
+    await symlink(externalWorkspace, path.join(symlinkOrphan, ".humanish"));
+    await utimes(symlinkOrphan, oldDate, oldDate);
+
+    // Stale incomplete orphan with an unrecognized file beside status.json must stay intact.
+    const diagOrphanId = "quick-2026-12-30T02-40-00Z-777777";
+    const diagRunDir = path.join(pruneRoot, diagOrphanId, ".humanish", "runs", diagOrphanId);
+    await mkdir(diagRunDir, { recursive: true });
+    await writeFile(
+      path.join(diagRunDir, "status.json"),
+      `${JSON.stringify({ runId: diagOrphanId, state: "interrupted", updatedAt: oldStamp })}\n`,
+      "utf8",
+    );
+    await writeFile(path.join(diagRunDir, "keep-note.txt"), "diagnostic\n", "utf8");
+    await utimes(path.join(pruneRoot, diagOrphanId), oldDate, oldDate);
+
     // Fresh empty orphan (<5 min old) -> kept while startup may still be in progress.
     const freshOrphan = path.join(pruneRoot, "quick-2026-12-30T11-59-30Z-444444");
     await mkdir(freshOrphan, { recursive: true });
@@ -346,7 +373,11 @@ describe("quick-run safe deletion and orphan reclamation", () => {
     ]);
     expect(await readdir(sharedCache)).toContain("keep-me.txt");
 
-    // Stale orphan was reclaimed; fresh orphan, recent finished run, and currentRunId remain.
+    // External workspace behind symlinked .humanish and diagnostic file inside orphan survived.
+    expect(await readdir(externalRuns)).toEqual(["latest.json"]);
+    expect(await readdir(diagRunDir)).toContain("keep-note.txt");
+
+    // Stale empty orphan was reclaimed; fresh orphan, recent finished run, and currentRunId remain.
     const topEntries = (await readdir(pruneRoot)).sort();
     expect(topEntries).not.toContain("quick-2026-12-30T02-00-00Z-333333");
     expect(topEntries).toContain("quick-2026-12-30T11-59-00Z-222222");

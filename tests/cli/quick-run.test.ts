@@ -170,7 +170,7 @@ describe("quick-run CLI routing and validation", () => {
   });
 });
 
-describe("quick-run URL redaction and target safety", () => {
+describe("quick-run URL redaction", () => {
   it("redacts credentials (including scheme-less, default-port, /, ?, #) and strips query strings from URL output", async () => {
     for (const [args, secretTokens] of [
       [
@@ -238,6 +238,26 @@ describe("quick-run URL redaction and target safety", () => {
       error: { code: "HUMANISH_QUICK_INVALID_OPTION" },
     });
 
+    // Shorthand URLs with query/fragment repeated in mission are scrubbed on downstream errors too.
+    vi.stubEnv("HUMANISH_STRICT_KEYS", "1");
+    vi.stubEnv("OPENAI_API_KEY", "");
+    vi.stubEnv("GEMINI_API_KEY", "");
+    vi.stubEnv("GOOGLE_API_KEY", "");
+    vi.stubEnv("ANTHROPIC_API_KEY", "");
+    const shorthandLeak = await runCli([
+      ":3000/login?k=shortsecret77#top",
+      "Open :3000/login?k=shortsecret77#top and verify",
+      "--json",
+    ]);
+    expect(shorthandLeak.exitCode).toBe(2);
+    expect(shorthandLeak.stdout).not.toContain("shortsecret77");
+    expect(shorthandLeak.stdout).not.toContain("#top");
+    expect(JSON.parse(shorthandLeak.stdout)).toMatchObject({
+      url: "http://localhost:3000/login",
+      mission: "Open http://localhost:3000/login and verify",
+      error: { code: "HUMANISH_QUICK_KEYS_MISSING" },
+    });
+
     // Navigation errors carrying short query tokens are scrubbed down to origin + path.
     const scrubbedErr = resolveQuickRunError({
       runOk: false,
@@ -283,7 +303,9 @@ describe("quick-run URL redaction and target safety", () => {
         "Quick-run was interrupted before finishing (browser target closed at https://127.0.0.1:3000/cb).",
     });
   });
+});
 
+describe("quick-run target safety", () => {
   it("validates brain options before contacting a loopback server and distinguishes INVALID_OPTION", async () => {
     let hitCount = 0;
     const server = http.createServer((_req, res) => {
@@ -617,7 +639,7 @@ describe("quick-run execution over local-cdp with zero repo writes", () => {
             },
           },
           `http://127.0.0.1:${port}/?one_time_secret=neverinprompt999`,
-          "Try clicking Save",
+          `Open http://127.0.0.1:${port}/?one_time_secret=neverinprompt999 and try clicking Save`,
           options,
           cmd,
           { createProvider: () => provider },
@@ -669,6 +691,7 @@ describe("quick-run execution over local-cdp with zero repo writes", () => {
     expect(seenInstructions[0]).toContain("Skeptical Buyer");
     expect(seenInstructions[0]).not.toContain("neverinprompt999");
     expect(passRun.parsed.url).not.toContain("neverinprompt999");
+    expect(passRun.parsed.mission).not.toContain("neverinprompt999");
     expect(passRun.parsed.warnings).toBeUndefined();
     expect(passRun.parsed).toMatchObject({
       ok: true,

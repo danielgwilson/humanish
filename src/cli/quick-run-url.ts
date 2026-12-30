@@ -29,6 +29,7 @@ export interface QuickRunOptions {
 }
 
 export interface ParsedQuickRunInput {
+  readonly rawUrl: string;
   readonly navigationUrl: string;
   readonly displayUrl: string;
   readonly loopback: boolean;
@@ -213,6 +214,7 @@ export function parseQuickRunInput(
   return {
     ok: true,
     parsed: {
+      rawUrl: rawUrl.trim(),
       navigationUrl: normalizedUrl,
       displayUrl,
       loopback: isLoopbackUrl(normalizedUrl),
