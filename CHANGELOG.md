@@ -8,19 +8,19 @@ The Unreleased section holds the full notes for the next version until it is tag
 
 ## Unreleased
 
-## 0.163.0: Faster runs on local Chrome and E2B, Dec-2026 models, and calibrated verdicts (2026-12-30)
+## 0.163.0: Local Chrome CDP, E2B fast daemon, Dec-2026 models, and explicit outcome labels (2026-12-30)
 
-humanish 0.163.0 cuts per-turn latency across local and hosted runs while keeping human-paced
-typing and pointer motion on by default. Computer-use `app-url` studies can now run directly on
-host Chrome with `execution.target: local-cdp` (no Docker, KVM or E2B account needed), and E2B
-desktops launch an authenticated in-sandbox X11 input and shared-memory capture daemon with
-automatic fallback to stock commands. OpenAI participants now default to `gpt-6.1-terra` at `low`
-effort over the Responses WebSocket with JPEG screenshots, alongside new support for `gpt-6.2-sol`
-(including `ultrafast`), `gpt-6.3-astra`, `claude-sonnet-5-6` and Google's Gemini 4 computer-use
-vendor (`gemini-helium`, `gemini-4-neon` and `gemini-4-hydrogen`). Codex CLI 0.180.0's union
-tool-reply schema passes launch checks, and the closing-line directive now defines
-`REACHED THE GOAL.`, `DID NOT REACH THE GOAL.` and `BLOCKED.` so broken apps are no longer
-mislabeled as reached.
+humanish 0.163.0 adds lower-latency local and hosted desktop paths while keeping human-paced typing
+and pointer motion on by default. Computer-use `app-url` studies can now run directly on host Chrome
+with `execution.target: local-cdp` (no Docker, KVM or E2B account needed), and E2B desktops launch
+an authenticated in-sandbox X11 input and shared-memory capture daemon with automatic fallback to
+stock commands. OpenAI participants now default to `gpt-6.1-terra` at `low` effort over the
+Responses WebSocket with JPEG screenshots, alongside new support for `gpt-6.2-sol` (including
+`ultrafast`), `gpt-6.3-astra`, `claude-sonnet-5-6` and Google's Gemini 4 computer-use vendor
+(`gemini-helium`, `gemini-4-neon` and `gemini-4-hydrogen`). Codex CLI 0.180.0's union tool-reply
+schema passes launch checks, and the closing-line directive now defines `REACHED THE GOAL.`,
+`DID NOT REACH THE GOAL.` and `BLOCKED.` so defects and workarounds count as failure, shifting
+`declaredOutcome` rates and run exit statuses relative to 0.162.0.
 
 [Release notes](https://github.com/danielgwilson/humanish/releases/tag/v0.163.0)
 
