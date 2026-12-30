@@ -363,10 +363,29 @@ async function dispatchDragAction(
   );
 }
 
+function swipeStartOnAxis(
+  requested: number,
+  remainingDelta: number,
+  margin: number,
+  axisSize: number,
+): number {
+  const minEdge = margin;
+  const maxEdge = Math.max(margin, axisSize - margin);
+  const clamped = Math.max(minEdge, Math.min(maxEdge, Math.round(requested)));
+  const fallbackSpan = Math.min(120, Math.floor((maxEdge - minEdge) / 2));
+  if (remainingDelta > 0 && clamped - minEdge < 24) {
+    return Math.min(maxEdge, minEdge + Math.max(24, fallbackSpan));
+  }
+  if (remainingDelta < 0 && maxEdge - clamped < 24) {
+    return Math.max(minEdge, maxEdge - Math.max(24, fallbackSpan));
+  }
+  return clamped;
+}
+
 /**
- * Translate a scroll delta on a touch-enabled mobile page into one or more safe in-bounds touch
- * swipes, shifting the start point away from viewport edges and skipping sub-threshold deltas so
- * a scroll never collapses into an unintended tap.
+ * Translate a scroll delta on a touch-enabled mobile page into in-bounds touch swipes anchored at
+ * the requested coordinates (so nested scrollers under `(x, y)` receive the gesture), shifting
+ * inward only when `(x, y)` is too close to the destination edge and skipping sub-18px deltas.
  */
 async function dispatchTouchScroll(
   runtime: ActionRuntime,
@@ -376,29 +395,20 @@ async function dispatchTouchScroll(
   if (Math.hypot(action.dx, action.dy) < 18) return;
   const marginX = Math.min(40, Math.floor(runtime.width / 6));
   const marginY = Math.min(48, Math.floor(runtime.height / 6));
-  const maxSpanX = Math.max(40, runtime.width - 2 * marginX);
-  const maxSpanY = Math.max(40, runtime.height - 2 * marginY);
-  const swipes = Math.max(
-    1,
-    Math.min(
-      6,
-      Math.ceil(Math.max(Math.abs(action.dx) / maxSpanX, Math.abs(action.dy) / maxSpanY)),
-    ),
-  );
-  const stepDx = action.dx / swipes;
-  const stepDy = action.dy / swipes;
+  let remDx = action.dx;
+  let remDy = action.dy;
 
-  for (let i = 0; i < swipes; i += 1) {
+  for (let i = 0; i < 12 && Math.hypot(remDx, remDy) >= 18; i += 1) {
     signal?.throwIfAborted();
-    const minStartX = marginX + Math.max(0, stepDx);
-    const maxStartX = runtime.width - marginX + Math.min(0, stepDx);
-    const minStartY = marginY + Math.max(0, stepDy);
-    const maxStartY = runtime.height - marginY + Math.min(0, stepDy);
-    const startX = Math.round(Math.max(minStartX, Math.min(maxStartX, action.x)));
-    const startY = Math.round(Math.max(minStartY, Math.min(maxStartY, action.y)));
-    const endX = Math.round(Math.max(marginX, Math.min(runtime.width - marginX, startX - stepDx)));
-    const endY = Math.round(Math.max(marginY, Math.min(runtime.height - marginY, startY - stepDy)));
-    if (Math.hypot(endX - startX, endY - startY) < 18) continue;
+    const startX = swipeStartOnAxis(action.x, remDx, marginX, runtime.width);
+    const startY = swipeStartOnAxis(action.y, remDy, marginY, runtime.height);
+    const availX = remDx >= 0 ? startX - marginX : runtime.width - marginX - startX;
+    const availY = remDy >= 0 ? startY - marginY : runtime.height - marginY - startY;
+    const stepDx = Math.sign(remDx) * Math.min(Math.abs(remDx), Math.max(0, availX));
+    const stepDy = Math.sign(remDy) * Math.min(Math.abs(remDy), Math.max(0, availY));
+    const endX = Math.round(startX - stepDx);
+    const endY = Math.round(startY - stepDy);
+    if (Math.hypot(endX - startX, endY - startY) < 18) break;
     await dispatchDragAction(
       runtime,
       [
@@ -408,6 +418,8 @@ async function dispatchTouchScroll(
       action.heldKeys,
       signal,
     );
+    remDx -= stepDx;
+    remDy -= stepDy;
   }
 }
 

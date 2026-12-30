@@ -118,7 +118,14 @@ async function resolveConnectDestination(
   const targetUrl = boundary.allowedOrigins.has(httpOrigin)
     ? `ws://${hostWithPort}/`
     : `https://${formatHostHeader(parsed.host, parsed.port, 443)}/`;
-  return await resolveAllowedLocalCdpDestination(targetUrl, false, boundary, resolveHost);
+  // In loopback-only mode, refuse tunnels to non-loopback hosts outside allowedOrigins
+  // so an HTTPS loopback app cannot redirect inside TLS to a public origin.
+  return await resolveAllowedLocalCdpDestination(
+    targetUrl,
+    !boundary.allowPublicTargets,
+    boundary,
+    resolveHost,
+  );
 }
 
 interface ProxyTrackers {

@@ -315,12 +315,11 @@ describeBrowser(
         expect(blockedPopup.url()).not.toContain("https://public.example");
         await blockedPopup.close().catch(() => {});
 
-        // In loopback-only mode, an HTTP 302 redirect to a public HTTPS host must be refused at the proxy.
-        const pubRedirect = await handle.page
-          .goto(`${baseUrl}redirect-public-https`)
-          .catch(() => null);
-        expect(pubRedirect === null || pubRedirect.status() === 403).toBe(true);
-        expect(handle.page.url()).not.toContain("https://public.example");
+        // In loopback-only mode, an HTTP 302 redirect to a public HTTPS host must be refused
+        // directly at the proxy with HTTP 403 on the redirect URL before any tunnel attempt.
+        const pubRedirect = await handle.page.goto(`${baseUrl}redirect-public-https`);
+        expect(pubRedirect?.status()).toBe(403);
+        expect(pubRedirect?.url()).toBe(`${baseUrl}redirect-public-https`);
         await handle.page.goto(baseUrl, { waitUntil: "domcontentloaded" });
 
         const [popupA] = await Promise.all([
@@ -385,6 +384,18 @@ describeBrowser("local CDP mobile emulation, touch stream and scaled viewport ca
       await handle.executor.execute({ kind: "click", x: 260, y: 280 });
       const after = await handle.executor.observe();
       expect(after.text).toContain("Saved: Mobile");
+
+      // Mobile scroll anchored on a nested scroller near y=450 scrolls the nested panel itself.
+      await handle.executor.execute({ kind: "scroll", x: 160, y: 450, dx: 0, dy: 500 });
+      const nestedTop = await handle.page.evaluate(
+        () =>
+          (
+            globalThis as unknown as {
+              document: { getElementById(id: string): { scrollTop: number } | null };
+            }
+          ).document.getElementById("nested-scroll")?.scrollTop ?? 0,
+      );
+      expect(nestedTop).toBeGreaterThan(0);
 
       // Mobile scroll from the top edge (y=0) shifts safely inward and scrolls without tapping.
       await handle.executor.execute({ kind: "scroll", x: 200, y: 0, dx: 0, dy: 300 });
