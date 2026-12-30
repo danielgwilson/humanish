@@ -342,6 +342,30 @@ export async function dispatchGlidePath(args: {
   }
 }
 
+/**
+ * Run `body` followed by `release`. Always runs `release`, preserves any primary error from
+ * `body`, and propagates a `release` failure when `body` succeeded so stuck input never hides.
+ */
+export async function runWithRelease(
+  body: () => Promise<void>,
+  release: () => Promise<void>,
+): Promise<void> {
+  let primaryError: unknown;
+  let hasPrimary = false;
+  try {
+    await body();
+  } catch (error) {
+    primaryError = error;
+    hasPrimary = true;
+  }
+  try {
+    await release();
+  } catch (releaseError) {
+    if (!hasPrimary) throw releaseError;
+  }
+  if (hasPrimary) throw primaryError;
+}
+
 function pacedKeyHoldMs(char: string, index: number): number {
   return 10 + ((char.charCodeAt(0) * 5 + index * 3) % 9);
 }
@@ -362,44 +386,36 @@ async function dispatchPacedCharacter(
       code: key,
       windowsVirtualKeyCode: vk,
     });
-    try {
-      if (isEnter) {
+    await runWithRelease(
+      async () => {
+        if (isEnter) {
+          await cdp.send("Input.dispatchKeyEvent", {
+            type: "char",
+            key,
+            code: key,
+            text: "\r",
+            unmodifiedText: "\r",
+            windowsVirtualKeyCode: vk,
+          });
+        }
+        await abortableSleep(holdMs, signal);
+      },
+      async () => {
         await cdp.send("Input.dispatchKeyEvent", {
-          type: "char",
-          key,
-          code: key,
-          text: "\r",
-          unmodifiedText: "\r",
-          windowsVirtualKeyCode: vk,
-        });
-      }
-      await abortableSleep(holdMs, signal);
-    } finally {
-      await cdp
-        .send("Input.dispatchKeyEvent", {
           type: "keyUp",
           key,
           code: key,
           windowsVirtualKeyCode: vk,
-        })
-        .catch(() => {});
-    }
+        });
+      },
+    );
     return;
   }
 
   if (ch.length === 1 && ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) <= 126) {
     const desc = describeAsciiKey(ch);
     const shifted = (desc.modifiers & 8) !== 0;
-    if (shifted) {
-      await cdp.send("Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
-        key: "Shift",
-        code: "ShiftLeft",
-        windowsVirtualKeyCode: 16,
-        modifiers: 8,
-      });
-    }
-    try {
+    const pressChar = async () => {
       await cdp.send("Input.dispatchKeyEvent", {
         type: "rawKeyDown",
         key: desc.key,
@@ -407,41 +423,50 @@ async function dispatchPacedCharacter(
         windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
         modifiers: desc.modifiers,
       });
-      try {
-        await cdp.send("Input.dispatchKeyEvent", {
-          type: "char",
-          key: desc.key,
-          ...(desc.code === undefined ? {} : { code: desc.code }),
-          text: ch,
-          unmodifiedText: ch,
-          windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
-          modifiers: desc.modifiers,
-        });
-        await abortableSleep(holdMs, signal);
-      } finally {
-        await cdp
-          .send("Input.dispatchKeyEvent", {
+      await runWithRelease(
+        async () => {
+          await cdp.send("Input.dispatchKeyEvent", {
+            type: "char",
+            key: desc.key,
+            ...(desc.code === undefined ? {} : { code: desc.code }),
+            text: ch,
+            unmodifiedText: ch,
+            windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
+            modifiers: desc.modifiers,
+          });
+          await abortableSleep(holdMs, signal);
+        },
+        async () => {
+          await cdp.send("Input.dispatchKeyEvent", {
             type: "keyUp",
             key: desc.key,
             ...(desc.code === undefined ? {} : { code: desc.code }),
             windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
             modifiers: desc.modifiers,
-          })
-          .catch(() => {});
-      }
-    } finally {
-      if (shifted) {
-        await cdp
-          .send("Input.dispatchKeyEvent", {
-            type: "keyUp",
-            key: "Shift",
-            code: "ShiftLeft",
-            windowsVirtualKeyCode: 16,
-            modifiers: 0,
-          })
-          .catch(() => {});
-      }
+          });
+        },
+      );
+    };
+    if (!shifted) {
+      await pressChar();
+      return;
     }
+    await cdp.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      key: "Shift",
+      code: "ShiftLeft",
+      windowsVirtualKeyCode: 16,
+      modifiers: 8,
+    });
+    await runWithRelease(pressChar, async () => {
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: "Shift",
+        code: "ShiftLeft",
+        windowsVirtualKeyCode: 16,
+        modifiers: 0,
+      });
+    });
     return;
   }
 

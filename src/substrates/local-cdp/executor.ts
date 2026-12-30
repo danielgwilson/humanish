@@ -33,6 +33,7 @@ import {
   mouseButtonMask,
   movePointerTo,
   normalizePlaywrightKey,
+  runWithRelease,
   type PointerPosition,
 } from "./pacing.js";
 import type { HostAddressResolver } from "./trust.js";
@@ -182,17 +183,18 @@ async function dispatchClickAction(
         touchPoints: [{ x: cx, y: cy }],
         modifiers,
       });
-      try {
-        if (runtime.paced) await abortableSleep(24, signal);
-      } finally {
-        await cdp
-          .send("Input.dispatchTouchEvent", {
+      await runWithRelease(
+        async () => {
+          if (runtime.paced) await abortableSleep(24, signal);
+        },
+        async () => {
+          await cdp.send("Input.dispatchTouchEvent", {
             type: "touchEnd",
             touchPoints: [],
             modifiers,
-          })
-          .catch(() => {});
-      }
+          });
+        },
+      );
     }
     return;
   }
@@ -221,11 +223,12 @@ async function dispatchClickAction(
       clickCount: i,
       modifiers,
     });
-    try {
-      if (runtime.paced) await abortableSleep(24, signal);
-    } finally {
-      await cdp
-        .send("Input.dispatchMouseEvent", {
+    await runWithRelease(
+      async () => {
+        if (runtime.paced) await abortableSleep(24, signal);
+      },
+      async () => {
+        await cdp.send("Input.dispatchMouseEvent", {
           type: "mouseReleased",
           x: cx,
           y: cy,
@@ -233,9 +236,9 @@ async function dispatchClickAction(
           buttons: runtime.state.pressedButtons,
           clickCount: i,
           modifiers,
-        })
-        .catch(() => {});
-    }
+        });
+      },
+    );
   }
 }
 
@@ -266,35 +269,36 @@ async function dispatchDragAction(
       modifiers,
     });
     let lastPos = start;
-    try {
-      const startedAt = performance.now();
-      for (let index = 0; index < steps.length; index += 1) {
-        signal?.throwIfAborted();
-        if (runtime.paced) {
-          const waitMs = Math.round(
-            startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
-          );
-          if (waitMs > 0) await abortableSleep(waitMs, signal);
+    await runWithRelease(
+      async () => {
+        const startedAt = performance.now();
+        for (let index = 0; index < steps.length; index += 1) {
           signal?.throwIfAborted();
+          if (runtime.paced) {
+            const waitMs = Math.round(
+              startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
+            );
+            if (waitMs > 0) await abortableSleep(waitMs, signal);
+            signal?.throwIfAborted();
+          }
+          const clamped = clampCss(steps[index]!);
+          lastPos = clamped;
+          await cdp.send("Input.dispatchTouchEvent", {
+            type: "touchMove",
+            touchPoints: [{ x: clamped.x, y: clamped.y }],
+            modifiers,
+          });
         }
-        const clamped = clampCss(steps[index]!);
-        lastPos = clamped;
+      },
+      async () => {
+        runtime.state.pointer = lastPos;
         await cdp.send("Input.dispatchTouchEvent", {
-          type: "touchMove",
-          touchPoints: [{ x: clamped.x, y: clamped.y }],
-          modifiers,
-        });
-      }
-    } finally {
-      await cdp
-        .send("Input.dispatchTouchEvent", {
           type: "touchEnd",
           touchPoints: [],
           modifiers,
-        })
-        .catch(() => {});
-      runtime.state.pointer = lastPos;
-    }
+        });
+      },
+    );
     return;
   }
   runtime.state.pointer = await movePointerTo({
@@ -321,30 +325,32 @@ async function dispatchDragAction(
     modifiers,
   });
   let lastPos = start;
-  try {
-    const startedAt = performance.now();
-    for (let index = 0; index < steps.length; index += 1) {
-      signal?.throwIfAborted();
-      if (runtime.paced) {
-        const waitMs = Math.round(
-          startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
-        );
-        if (waitMs > 0) await abortableSleep(waitMs, signal);
+  await runWithRelease(
+    async () => {
+      const startedAt = performance.now();
+      for (let index = 0; index < steps.length; index += 1) {
         signal?.throwIfAborted();
+        if (runtime.paced) {
+          const waitMs = Math.round(
+            startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
+          );
+          if (waitMs > 0) await abortableSleep(waitMs, signal);
+          signal?.throwIfAborted();
+        }
+        const clamped = clampCss(steps[index]!);
+        lastPos = clamped;
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: clamped.x,
+          y: clamped.y,
+          buttons: runtime.state.pressedButtons | 1,
+          modifiers,
+        });
       }
-      const clamped = clampCss(steps[index]!);
-      lastPos = clamped;
+    },
+    async () => {
+      runtime.state.pointer = lastPos;
       await cdp.send("Input.dispatchMouseEvent", {
-        type: "mouseMoved",
-        x: clamped.x,
-        y: clamped.y,
-        buttons: runtime.state.pressedButtons | 1,
-        modifiers,
-      });
-    }
-  } finally {
-    await cdp
-      .send("Input.dispatchMouseEvent", {
         type: "mouseReleased",
         x: lastPos.x,
         y: lastPos.y,
@@ -352,9 +358,56 @@ async function dispatchDragAction(
         buttons: runtime.state.pressedButtons,
         clickCount: 1,
         modifiers,
-      })
-      .catch(() => {});
-    runtime.state.pointer = lastPos;
+      });
+    },
+  );
+}
+
+/**
+ * Translate a scroll delta on a touch-enabled mobile page into one or more safe in-bounds touch
+ * swipes, shifting the start point away from viewport edges and skipping sub-threshold deltas so
+ * a scroll never collapses into an unintended tap.
+ */
+async function dispatchTouchScroll(
+  runtime: ActionRuntime,
+  action: { x: number; y: number; dx: number; dy: number; heldKeys?: readonly string[] },
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (Math.hypot(action.dx, action.dy) < 18) return;
+  const marginX = Math.min(40, Math.floor(runtime.width / 6));
+  const marginY = Math.min(48, Math.floor(runtime.height / 6));
+  const maxSpanX = Math.max(40, runtime.width - 2 * marginX);
+  const maxSpanY = Math.max(40, runtime.height - 2 * marginY);
+  const swipes = Math.max(
+    1,
+    Math.min(
+      6,
+      Math.ceil(Math.max(Math.abs(action.dx) / maxSpanX, Math.abs(action.dy) / maxSpanY)),
+    ),
+  );
+  const stepDx = action.dx / swipes;
+  const stepDy = action.dy / swipes;
+
+  for (let i = 0; i < swipes; i += 1) {
+    signal?.throwIfAborted();
+    const minStartX = marginX + Math.max(0, stepDx);
+    const maxStartX = runtime.width - marginX + Math.min(0, stepDx);
+    const minStartY = marginY + Math.max(0, stepDy);
+    const maxStartY = runtime.height - marginY + Math.min(0, stepDy);
+    const startX = Math.round(Math.max(minStartX, Math.min(maxStartX, action.x)));
+    const startY = Math.round(Math.max(minStartY, Math.min(maxStartY, action.y)));
+    const endX = Math.round(Math.max(marginX, Math.min(runtime.width - marginX, startX - stepDx)));
+    const endY = Math.round(Math.max(marginY, Math.min(runtime.height - marginY, startY - stepDy)));
+    if (Math.hypot(endX - startX, endY - startY) < 18) continue;
+    await dispatchDragAction(
+      runtime,
+      [
+        { x: startX, y: startY },
+        { x: endX, y: endY },
+      ],
+      action.heldKeys,
+      signal,
+    );
   }
 }
 
@@ -468,20 +521,7 @@ async function runCdpAction(
       return;
     case "scroll": {
       if (runtime.touchEnabled) {
-        // Swipe in the opposite direction of scroll deltas so mobile pages receive real touch events.
-        const startX = Math.max(0, Math.min(runtime.width - 1, Math.round(action.x)));
-        const startY = Math.max(0, Math.min(runtime.height - 1, Math.round(action.y)));
-        const endX = Math.max(0, Math.min(runtime.width - 1, Math.round(startX - action.dx)));
-        const endY = Math.max(0, Math.min(runtime.height - 1, Math.round(startY - action.dy)));
-        await dispatchDragAction(
-          runtime,
-          [
-            { x: startX, y: startY },
-            { x: endX, y: endY },
-          ],
-          action.heldKeys,
-          signal,
-        );
+        await dispatchTouchScroll(runtime, action, signal);
         return;
       }
       const { x: cx, y: cy } = mapPointToCss(runtime, action.x, action.y);

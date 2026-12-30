@@ -4,11 +4,8 @@
 // native stopWhen.textIncludes, scaled mobile screenshots, pre-navigation popup/redirect/worker
 // WebSocket/service-worker fencing, real process interrupt teardown, and full runStudy -> verify.
 
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PNG } from "pngjs";
@@ -24,150 +21,24 @@ import { STUDY_SCHEMA } from "../../../src/study/types.js";
 import { findLocalBrowser } from "../../../src/substrates/local-cdp/browser.js";
 import { createLocalCdpExecutor } from "../../../src/substrates/local-cdp/executor.js";
 import { verifyRun } from "../../../src/verify/verify.js";
+import { startSmokeFixtureServers, type SmokeFixtureServers } from "./smoke-fixture.js";
 
 const localBrowser = await findLocalBrowser();
 const browserRequired = process.env.CI === "true";
 const describeBrowser = localBrowser || browserRequired ? describe : describe.skip;
 
-const FIXTURE_HTML = [
-  "<!doctype html>",
-  '<html><head><meta charset="utf-8">',
-  '<meta name="viewport" content="width=device-width, initial-scale=1">',
-  "<title>Local CDP Fixture</title>",
-  "<style>",
-  "body { margin: 0; font-family: sans-serif; padding: 24px; }",
-  "#note-input { position: absolute; left: 40px; top: 60px; width: 240px; height: 36px; }",
-  "#multi-area { position: absolute; left: 40px; top: 180px; width: 240px; height: 60px; }",
-  "#save-btn { position: absolute; left: 220px; top: 260px; width: 120px; height: 40px; }",
-  "#status { position: absolute; left: 40px; top: 120px; font-size: 18px; }",
-  "</style></head><body>",
-  '<input id="note-input" type="text" placeholder="Type note">',
-  '<textarea id="multi-area"></textarea>',
-  '<button id="save-btn" type="button">Save</button>',
-  '<a id="pub-popup" target="_blank" href="https://public.example/" style="position:absolute;left:40px;top:320px">External</a>',
-  '<div id="status">Idle</div>',
-  '<div style="height:2400px"></div>',
-  "<script>",
-  "window.__events = { keydowns: [], keyups: [], keyTimestamps: [], mousemoves: [], touchEvents: [] };",
-  "const input = document.getElementById('note-input');",
-  "const btn = document.getElementById('save-btn');",
-  "const status = document.getElementById('status');",
-  "input.addEventListener('keydown', (e) => { window.__events.keydowns.push(e.key); window.__events.keyTimestamps.push(performance.now()); });",
-  "input.addEventListener('keyup', (e) => { window.__events.keyups.push(e.key); });",
-  "document.addEventListener('mousemove', (e) => { window.__events.mousemoves.push({ x: e.clientX, y: e.clientY, buttons: e.buttons }); });",
-  "for (const name of ['touchstart', 'touchmove', 'touchend']) { document.addEventListener(name, () => { window.__events.touchEvents.push(name); }); }",
-  "btn.addEventListener('click', () => { status.textContent = 'Saved: ' + input.value; });",
-  "</script></body></html>",
-].join("\n");
-
-const WIDE_MOBILE_HTML = [
-  "<!doctype html>",
-  '<html><head><meta charset="utf-8"><title>Wide Mobile</title></head>',
-  '<body style="margin:0;width:980px">',
-  '<div style="height:600px;background:#ffffff"></div>',
-  '<div style="display:flex;width:980px;height:2400px;position:relative">',
-  '<div style="width:490px;background:#ff0000"></div>',
-  '<div style="width:490px;background:#0000ff"></div>',
-  '<button id="wide-btn" style="position:absolute;left:700px;top:400px;width:160px;height:120px" onclick="window.__wideHit = true">Wide</button>',
-  "</div></body></html>",
-].join("\n");
-
-const LONG_PAGE_HTML = [
-  "<!doctype html>",
-  '<html><head><meta charset="utf-8"><title>Long Page</title></head><body>',
-  `<p>${"padding-block ".repeat(150_000)}</p>`,
-  "<p>TAIL_MARKER_REACHED</p>",
-  "</body></html>",
-].join("\n");
-
-let server: Server;
+let fixture: SmokeFixtureServers;
 let baseUrl: string;
-let blockedServer: Server;
 let blockedPort: number;
-let blockedHttpHits = 0;
-let blockedUpgradeHits = 0;
-let swScriptHits = 0;
-const upgradedSockets = new Set<import("node:stream").Duplex>();
 
 beforeAll(async () => {
-  blockedServer = createServer((_req, res) => {
-    blockedHttpHits += 1;
-    res.writeHead(200, { "content-type": "text/plain" });
-    res.end("secret");
-  });
-  blockedServer.on("upgrade", (_req, socket) => {
-    blockedUpgradeHits += 1;
-    socket.destroy();
-  });
-  await new Promise<void>((resolve) => {
-    blockedServer.listen(0, "127.0.0.1", () => resolve());
-  });
-  blockedPort = (blockedServer.address() as AddressInfo).port;
-
-  server = createServer((req, res) => {
-    if (req.url === "/redirect-blocked") {
-      res.writeHead(302, { location: `http://127.0.0.1:${blockedPort}/secret` });
-      res.end();
-      return;
-    }
-    if (req.url === "/sw.js") {
-      swScriptHits += 1;
-      res.writeHead(200, { "content-type": "application/javascript" });
-      res.end("self.addEventListener('install', () => {});");
-      return;
-    }
-    if (req.url === "/wide-mobile") {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(WIDE_MOBILE_HTML);
-      return;
-    }
-    if (req.url === "/long-page") {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(LONG_PAGE_HTML);
-      return;
-    }
-    if (req.url?.startsWith("/popup-")) {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><title>${req.url.slice(1)}</title><body>${req.url.slice(1)}</body>`);
-      return;
-    }
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end(FIXTURE_HTML);
-  });
-  // Minimal RFC 6455 handshake + greeting frame so smoke tests verify allowed native WebSockets.
-  server.on("upgrade", (req, socket) => {
-    upgradedSockets.add(socket);
-    socket.on("close", () => upgradedSockets.delete(socket));
-    const key = req.headers["sec-websocket-key"];
-    if (typeof key !== "string") {
-      socket.destroy();
-      return;
-    }
-    const accept = createHash("sha1")
-      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-      .digest("base64");
-    socket.write(
-      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
-    );
-    const msg = Buffer.from("hello-ws", "utf8");
-    socket.write(Buffer.concat([Buffer.from([0x81, msg.length]), msg]));
-  });
-  await new Promise<void>((resolve) => {
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-  const addr = server.address() as AddressInfo;
-  baseUrl = `http://127.0.0.1:${addr.port}/`;
+  fixture = await startSmokeFixtureServers();
+  baseUrl = fixture.baseUrl;
+  blockedPort = fixture.blockedPort;
 });
 
 afterAll(async () => {
-  for (const sock of upgradedSockets) sock.destroy();
-  upgradedSockets.clear();
-  server.closeAllConnections();
-  blockedServer.closeAllConnections();
-  await Promise.all([
-    new Promise<void>((resolve) => server.close(() => resolve())),
-    new Promise<void>((resolve) => blockedServer.close(() => resolve())),
-  ]);
+  await fixture.close();
 });
 
 describeBrowser("local CDP live browser smoke tests", () => {
@@ -326,9 +197,7 @@ describeBrowser(
   "local CDP proxy fencing for redirects, popups, worker WebSockets and service workers",
   () => {
     it("blocks disallowed popups, redirects, page and worker WebSockets, and service workers", async () => {
-      blockedHttpHits = 0;
-      blockedUpgradeHits = 0;
-      swScriptHits = 0;
+      fixture.resetCounts();
       const handle = await createLocalCdpExecutor(baseUrl, {
         width: 1024,
         height: 768,
@@ -387,7 +256,7 @@ describeBrowser(
           });
         }, blockedPort);
         expect(workerWs).not.toBe("open");
-        expect(blockedUpgradeHits).toBe(0);
+        expect(fixture.counts.blockedUpgradeHits).toBe(0);
 
         // Service worker registration is blocked with zero fetches.
         const swCheck = await handle.page.evaluate(async () => {
@@ -407,7 +276,7 @@ describeBrowser(
           return { registered: reg !== undefined, count: regs.length };
         });
         expect(swCheck).toEqual({ registered: false, count: 0 });
-        expect(swScriptHits).toBe(0);
+        expect(fixture.counts.swScriptHits).toBe(0);
 
         // Direct and redirected popups to disallowed origins must incur zero HTTP hits.
         await handle.page.evaluate((port) => {
@@ -416,12 +285,12 @@ describeBrowser(
           open("/redirect-blocked");
         }, blockedPort);
         await new Promise((resolve) => setTimeout(resolve, 400));
-        expect(blockedHttpHits).toBe(0);
+        expect(fixture.counts.blockedHttpHits).toBe(0);
 
         // Main-frame 302 redirect to disallowed loopback port is rejected at the proxy with zero hits.
         const redirectRes = await handle.page.goto(`${baseUrl}redirect-blocked`).catch(() => null);
         expect(redirectRes === null || redirectRes.status() === 403).toBe(true);
-        expect(blockedHttpHits).toBe(0);
+        expect(fixture.counts.blockedHttpHits).toBe(0);
       } finally {
         const closed = await handle.close();
         expect(closed).toEqual({ status: "released", userDataDirRemoved: true });
@@ -445,6 +314,14 @@ describeBrowser(
         await new Promise((resolve) => setTimeout(resolve, 250));
         expect(blockedPopup.url()).not.toContain("https://public.example");
         await blockedPopup.close().catch(() => {});
+
+        // In loopback-only mode, an HTTP 302 redirect to a public HTTPS host must be refused at the proxy.
+        const pubRedirect = await handle.page
+          .goto(`${baseUrl}redirect-public-https`)
+          .catch(() => null);
+        expect(pubRedirect === null || pubRedirect.status() === 403).toBe(true);
+        expect(handle.page.url()).not.toContain("https://public.example");
+        await handle.page.goto(baseUrl, { waitUntil: "domcontentloaded" });
 
         const [popupA] = await Promise.all([
           handle.page.context().waitForEvent("page"),
@@ -509,8 +386,8 @@ describeBrowser("local CDP mobile emulation, touch stream and scaled viewport ca
       const after = await handle.executor.observe();
       expect(after.text).toContain("Saved: Mobile");
 
-      // Mobile scroll dispatches real touch swipes and advances scrollY.
-      await handle.executor.execute({ kind: "scroll", x: 200, y: 600, dx: 0, dy: 300 });
+      // Mobile scroll from the top edge (y=0) shifts safely inward and scrolls without tapping.
+      await handle.executor.execute({ kind: "scroll", x: 200, y: 0, dx: 0, dy: 300 });
       const mobileScrollY = await handle.page.evaluate(
         () => (globalThis as unknown as { window: { scrollY: number } }).window.scrollY,
       );
@@ -584,8 +461,14 @@ describeBrowser("local CDP mobile emulation, touch stream and scaled viewport ca
 });
 
 describeBrowser("local CDP CLI signal teardown and full study run", () => {
-  it("routes CLI run-signals interrupt through shutdown cleanup and removes ephemeral profile", async () => {
+  it("routes CLI run-signals interrupt through shutdown cleanup and removes ephemeral profile before exit", async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "humanish-local-cdp-sig-"));
+    const listProfiles = async () =>
+      (await readdir(tmpdir())).filter((name) => name.startsWith("humanish-local-cdp-"));
+    const beforeProfiles = new Set(await listProfiles());
+    let createdProfiles: string[] = [];
+    let remainingAtExit: string[] = [];
+
     const listeners = new Map<string, Set<() => void>>();
     const signalTarget = {
       on(event: string, listener: () => void) {
@@ -601,14 +484,23 @@ describeBrowser("local CDP CLI signal teardown and full study run", () => {
     const exitPromise = new Promise<number>((resolve) => {
       resolveExit = resolve;
     });
-    let stderrText = "";
+    const stderrChunks: string[] = [];
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+
     const phase = beginRunSignalPhase(
+      { writeErr: (chunk: string) => stderrChunks.push(chunk) },
       {
-        writeErr: (chunk: string) => {
-          stderrText += chunk;
+        signalTarget,
+        exit: (code) => {
+          remainingAtExit = createdProfiles.filter((name) => existsSync(path.join(tmpdir(), name)));
+          resolveExit(code);
         },
+        deadlineMs: 5_000,
       },
-      { signalTarget, exit: (code) => resolveExit(code), deadlineMs: 5_000 },
     );
     try {
       const parsed = parseStudy({
@@ -657,12 +549,17 @@ describeBrowser("local CDP CLI signal teardown and full study run", () => {
       }).catch(() => undefined);
 
       await turnStarted;
+      createdProfiles = (await listProfiles()).filter((name) => !beforeProfiles.has(name));
+      expect(createdProfiles.length).toBeGreaterThanOrEqual(1);
+
       for (const listener of listeners.get("SIGINT") ?? []) listener();
       const exitCode = await exitPromise;
       await runPromise;
       expect(exitCode).toBe(130);
-      expect(stderrText).not.toContain("cleanup on interrupt is unconfirmed");
+      expect(remainingAtExit).toEqual([]);
+      expect(stderrChunks.join("")).not.toContain("cleanup on interrupt is unconfirmed");
     } finally {
+      process.stderr.write = origStderrWrite;
       phase.end();
       await rm(cwd, { recursive: true, force: true });
     }

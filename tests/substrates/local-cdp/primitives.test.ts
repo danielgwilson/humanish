@@ -31,6 +31,7 @@ import {
   movePointerTo,
   normalizePlaywrightKey,
   pacedCharDelayMs,
+  runWithRelease,
 } from "../../../src/substrates/local-cdp/pacing.js";
 import { startLocalCdpTrustProxy } from "../../../src/substrates/local-cdp/proxy.js";
 import {
@@ -163,6 +164,26 @@ describe("local CDP pacing primitives, drag interpolation and glide timing", () 
     const pending = abortableSleep(5_000, controller.signal);
     controller.abort(new Error("cancelled"));
     await expect(pending).rejects.toThrow("cancelled");
+
+    // runWithRelease propagates release errors when body succeeded, and keeps primary errors first.
+    await expect(
+      runWithRelease(
+        async () => {},
+        async () => {
+          throw new Error("release failed");
+        },
+      ),
+    ).rejects.toThrow("release failed");
+    await expect(
+      runWithRelease(
+        async () => {
+          throw new Error("primary failed");
+        },
+        async () => {
+          throw new Error("secondary failed");
+        },
+      ),
+    ).rejects.toThrow("primary failed");
   });
 
   it("normalizes Windows line endings to single Enter sequences in paced and instant mode", async () => {

@@ -39,6 +39,7 @@ export type LocalCdpRunOptions = InternalRunStudyOptions & {
 
 interface LocalCdpRunState {
   readonly sessions: LocalCdpExecutorHandle[];
+  readonly pendingCreates: Set<Promise<LocalCdpExecutorHandle>>;
   readonly inboxes: Array<{ close(): Promise<void> }>;
   cleanupUnconfirmed: boolean;
 }
@@ -197,6 +198,18 @@ function buildExecutorOptions(args: {
   };
 }
 
+async function trackPendingCreate(
+  state: LocalCdpRunState,
+  creating: Promise<LocalCdpExecutorHandle>,
+): Promise<LocalCdpExecutorHandle> {
+  state.pendingCreates.add(creating);
+  try {
+    return await creating;
+  } finally {
+    state.pendingCreates.delete(creating);
+  }
+}
+
 /** One participant's isolated local Chromium browser over CDP and optional captured inbox. */
 function createLocalCdpParticipantDesktop(
   context: LocalCdpParticipantContext,
@@ -260,16 +273,19 @@ function createLocalCdpParticipantDesktop(
       const targetUrl = run.planned.targetUrl ?? config.subject.appUrl!;
       const requestedBrowser = config.execution?.desktop?.browser;
       try {
-        session = await context.createExecutor(
-          targetUrl,
-          buildExecutorOptions({
-            context,
-            run,
-            requestedWidth,
-            requestedHeight,
-            mobileEmulation,
-            inboxUrl: inbox?.url,
-          }),
+        session = await trackPendingCreate(
+          state,
+          context.createExecutor(
+            targetUrl,
+            buildExecutorOptions({
+              context,
+              run,
+              requestedWidth,
+              requestedHeight,
+              mobileEmulation,
+              inboxUrl: inbox?.url,
+            }),
+          ),
         );
       } catch (error) {
         await releaseInbox();
@@ -364,7 +380,12 @@ export interface LocalCdpRun {
 export function prepareLocalCdpRun(options: LocalCdpRunOptions): LocalCdpRun {
   const unsupported = localCdpUnsupportedReason(options.config);
   if (unsupported) throw new Error(unsupported);
-  const state: LocalCdpRunState = { sessions: [], inboxes: [], cleanupUnconfirmed: false };
+  const state: LocalCdpRunState = {
+    sessions: [],
+    pendingCreates: new Set(),
+    inboxes: [],
+    cleanupUnconfirmed: false,
+  };
   const shutdownController = new AbortController();
   const combinedSignal = options.signal
     ? AbortSignal.any([options.signal, shutdownController.signal])
@@ -378,16 +399,31 @@ export function prepareLocalCdpRun(options: LocalCdpRunOptions): LocalCdpRun {
   };
 
   async function closeTrackedResources(reportUnconfirmed: boolean): Promise<void> {
+    // Wait for any in-flight Chromium startup/teardown before closing sessions so Ctrl-C
+    // during launch or initial navigation never exits before removing the ephemeral profile.
+    const createResults = await Promise.allSettled(state.pendingCreates);
+    const startupUnconfirmed = createResults.some(
+      (result) =>
+        result.status === "rejected" &&
+        result.reason instanceof LocalCdpStartupError &&
+        (result.reason.cleanup.status !== "released" || !result.reason.cleanup.userDataDirRemoved),
+    );
+    const sessionsToClose = new Set<LocalCdpExecutorHandle>(state.sessions);
+    for (const result of createResults) {
+      if (result.status === "fulfilled") sessionsToClose.add(result.value);
+    }
     const [sessionResults] = await Promise.all([
-      Promise.allSettled(state.sessions.map((session) => session.close())),
+      Promise.allSettled([...sessionsToClose].map((session) => session.close())),
       Promise.allSettled(state.inboxes.map((activeInbox) => activeInbox.close())),
     ]);
-    const unconfirmed = sessionResults.some(
-      (result) =>
-        result.status === "rejected" ||
-        result.value.status !== "released" ||
-        !result.value.userDataDirRemoved,
-    );
+    const unconfirmed =
+      startupUnconfirmed ||
+      sessionResults.some(
+        (result) =>
+          result.status === "rejected" ||
+          result.value.status !== "released" ||
+          !result.value.userDataDirRemoved,
+      );
     if (unconfirmed) {
       state.cleanupUnconfirmed = true;
       if (reportUnconfirmed) {

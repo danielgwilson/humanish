@@ -16,6 +16,7 @@ import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import {
   defaultHostResolver,
+  isLocalCdpRequestAllowed,
   resolveAllowedLocalCdpDestination,
   type HostAddressResolver,
   type LocalCdpTrustBoundary,
@@ -156,15 +157,38 @@ async function connectAcrossValidatedIps(
   throw lastError ?? new Error("Unable to connect to validated destination.");
 }
 
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+function isRedirectLocationAllowed(
+  statusCode: number | undefined,
+  location: string | string[] | undefined,
+  baseUrl: URL,
+  isNav: boolean,
+  boundary: LocalCdpTrustBoundary,
+): boolean {
+  if (statusCode === undefined || !REDIRECT_STATUS_CODES.has(statusCode)) return true;
+  const rawLocation = Array.isArray(location) ? location[0] : location;
+  if (!rawLocation) return true;
+  let resolved: string;
+  try {
+    resolved = new URL(rawLocation, baseUrl).toString();
+  } catch {
+    return false;
+  }
+  return isLocalCdpRequestAllowed(resolved, isNav, boundary);
+}
+
 async function forwardHttpViaValidatedSocket(args: {
   readonly req: IncomingMessage;
   readonly res: ServerResponse;
   readonly parsed: URL;
+  readonly isNav: boolean;
+  readonly boundary: LocalCdpTrustBoundary;
   readonly ips: readonly string[];
   readonly port: number;
   readonly trackers: ProxyTrackers;
 }): Promise<void> {
-  const { req, res, parsed, ips, port, trackers } = args;
+  const { req, res, parsed, isNav, boundary, ips, port, trackers } = args;
   let connected: Socket;
   try {
     connected = await connectAcrossValidatedIps(ips, port, trackers);
@@ -191,6 +215,22 @@ async function forwardHttpViaValidatedSocket(args: {
       createConnection: () => connected,
     },
     (upstreamRes) => {
+      // Inspect 3xx Location headers in plaintext before returning them to Chromium so a
+      // loopback app cannot redirect a main frame or popup to a disallowed public HTTPS URL.
+      if (
+        !isRedirectLocationAllowed(
+          upstreamRes.statusCode,
+          upstreamRes.headers.location,
+          parsed,
+          isNav,
+          boundary,
+        )
+      ) {
+        upstreamRes.destroy();
+        connected.destroy();
+        writeProxyForbidden(res, "redirect target blocked by local-cdp trust boundary");
+        return;
+      }
       if (!res.headersSent) {
         res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
       }
@@ -326,6 +366,8 @@ export async function startLocalCdpTrustProxy(
         req,
         res,
         parsed,
+        isNav,
+        boundary,
         ips: dest.ips,
         port: dest.port,
         trackers,

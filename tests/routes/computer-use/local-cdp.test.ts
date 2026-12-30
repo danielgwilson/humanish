@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ACTOR_TRACE_SCHEMA, type ActorTrace } from "../../../src/actors/contract.js";
 import type { CuaExecutor, CuaLoopResult } from "../../../src/actors/computer-use/loop.js";
+import { beginRunSignalPhase } from "../../../src/cli/commands/run-signals.js";
 import { planRemoteRun } from "../../../src/remote/plan.js";
 import { prepareLocalCdpRun } from "../../../src/routes/computer-use/local-cdp.js";
 import { participantRunsAndPlan } from "../../../src/routes/computer-use/participant-runs.js";
@@ -448,6 +449,81 @@ describe("prepareLocalCdpRun cleanup accounting", () => {
     expect(prepared.localDesktop.analysisRefusal()).toBe("AUTOMATIC_ANALYSIS_CLEANUP_UNCONFIRMED");
     expect(warnings).toContain("Local CDP browser cleanup is unconfirmed.");
     await prepared.close();
+  });
+});
+
+describe("prepareLocalCdpRun startup interrupt teardown", () => {
+  let cwd: string;
+  beforeEach(async () => {
+    cwd = await mkdtemp(path.join(tmpdir(), "humanish-local-cdp-start-sig-"));
+  });
+  afterEach(async () => {
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it("awaits in-flight browser startup teardown before CLI signal shutdown exits", async () => {
+    const config = parseLocalCdp();
+    let startupTeardownFinished = false;
+    let notifyCreateStarted!: () => void;
+    const createStarted = new Promise<void>((resolve) => {
+      notifyCreateStarted = resolve;
+    });
+    const createExecutor = vi.fn(
+      async (_url: string, options: LocalCdpExecutorOptions): Promise<LocalCdpExecutorHandle> => {
+        notifyCreateStarted();
+        await new Promise<void>((resolve) => {
+          options.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        startupTeardownFinished = true;
+        throw new Error("aborted during launch");
+      },
+    );
+
+    const listeners = new Map<string, Set<() => void>>();
+    const signalTarget = {
+      on(event: string, listener: () => void) {
+        const set = listeners.get(event) ?? new Set<() => void>();
+        set.add(listener);
+        listeners.set(event, set);
+      },
+      removeListener(event: string, listener: () => void) {
+        listeners.get(event)?.delete(listener);
+      },
+    };
+    let exitedAfterTeardown = false;
+    let resolveExit!: (code: number) => void;
+    const exitPromise = new Promise<number>((resolve) => {
+      resolveExit = resolve;
+    });
+    const phase = beginRunSignalPhase(
+      { writeErr: () => {} },
+      {
+        signalTarget,
+        exit: (code) => {
+          exitedAfterTeardown = startupTeardownFinished;
+          resolveExit(code);
+        },
+        deadlineMs: 3_000,
+      },
+    );
+    const prepared = prepareLocalCdpRun({ cwd, config, dryRun: false, createExecutor });
+    try {
+      const desktop = prepared.localDesktop.desktop(
+        plannedRuns(config)[0]!,
+        [],
+        {} as PreparedOutputRoot,
+      );
+      const prepPromise = desktop.prepare().catch(() => undefined);
+      await createStarted;
+      for (const listener of listeners.get("SIGINT") ?? []) listener();
+      expect(await exitPromise).toBe(130);
+      expect(exitedAfterTeardown).toBe(true);
+      await prepPromise;
+    } finally {
+      phase.end();
+      await prepared.close();
+    }
   });
 });
 
