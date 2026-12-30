@@ -490,6 +490,8 @@ export interface E2BDesktopDeps {
   /** The study's resolution directory: relative paths in the config (a camera .y4m) resolve here. */
   studyCwd: string;
   scrubKnownValues: (text: string) => string;
+  /** Registers runtime-provisioned secret tokens in RunSecrets so they are always scrubbed. */
+  registerSecrets?: (values: readonly string[]) => void;
   receiving?: CommsReceivingRun;
   /** Adopter-hosted comms plane: present on the app-url route when comms.email.external is
    *  declared. Carries the parsed comms block (recipients drive the per-participant inbox instruction)

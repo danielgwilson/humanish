@@ -20,6 +20,7 @@ import {
   keepParticipantScreenOn,
   openParticipantSurface,
   recordsSound,
+  startParticipantFastDaemon,
   startParticipantRecording,
   startParticipantSpeech,
   startParticipantStream,
@@ -129,7 +130,10 @@ export function createE2BParticipantDesktop(
         "The participant desktop must be prepared and may only be opened once, before the desktop is released.",
       );
     opened = true;
-    await startParticipantStream(ctx, state, desktop);
+    await settleInOrder([
+      startParticipantStream(ctx, state, desktop),
+      startParticipantFastDaemon(ctx, state, desktop),
+    ]);
     const inbox = participantInbox({
       spec,
       deps,
@@ -146,6 +150,12 @@ export function createE2BParticipantDesktop(
       : undefined;
     const executor = createE2BDesktopExecutor(desktop, {
       ...(readExternalHandoffs === undefined ? {} : { readExternalHandoffs }),
+      ...(state.fastDaemon === undefined
+        ? {}
+        : {
+            fastDaemon: state.fastDaemon,
+            pointerMotion: spec.planned.limits.pointer ?? "glide",
+          }),
       ...(state.launchedBrowserFamily === "chromium"
         ? {
             observeBrowserState: participantBrowserStateObserver({

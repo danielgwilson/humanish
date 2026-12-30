@@ -42,6 +42,20 @@ The Unreleased section holds the full notes for the next version until it is tag
   (`imageFormat: "jpeg"` default, keeping `"png"` fallback) for lower per-turn latency. Direct
   library calls to `createOpenAiResponsesProvider` default to `"http"` and can opt into
   `transport: "websocket"` with `await provider.close?.()`.
+- Computer-use and shared-world runs on E2B desktops now start a zero-dependency Python 3 input and
+  screen capture daemon inside the sandbox (`src/substrates/e2b/fast-daemon.ts`) using direct
+  `libX11`/`libXtst` input and synchronous X11 shared-memory root-window capture (with `XGetImage`
+  fallback and optional XFixes cursor compositing) over HTTP/1.1 keep-alive (with RFC 6455
+  WebSocket support), keeping lossless PNG evidence parity while lowering click and screenshot
+  latency on live E2B desktops. Human-paced input stays the default (char-by-char XTest typing at
+  75 ms/char with jitter and press-to-release dwell, approach glides via one daemon `/glide` call
+  matching trace `pointerApproach`, and smooth drag pacing under `execution.pointer: glide`). Each
+  session mints a fresh 256-bit hex bearer token registered in `RunSecrets` before sandbox calls,
+  staged via a `0600` file unlinked on boot, and confirmed over an ephemeral port before HTTPS
+  transmission; non-ASCII text, active keyboard modifiers, keypad keys and punctuation chords
+  delegate via marked HTTP 422 to stock UTF-8 `xdotool`, while post-dispatch errors degrade to
+  stock commands and report mutating actions as `outcome_uncertain` without replay. Set
+  `HUMANISH_E2B_FAST_DAEMON=0` to disable the daemon (forwarded on remote runs too).
 
 ## 0.162.0: Every command reads a run's state the same way, and a remote run reports like a local one (2026-12-13)
 

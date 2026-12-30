@@ -322,6 +322,7 @@ const SHARED_KEYS = [
   "participantCount",
   "prepareDesktop",
   "redactScreenshots",
+  "registerSecrets",
   "reportSubjectPhase",
   "requestTimeoutMs",
   "residual",

@@ -1,3 +1,4 @@
+import { isComputerUseExecutorError } from "../executor-error.js";
 import { planPointerGlide, POINTER_GLIDE_STEP_MS, type PointerPoint } from "../pointer-motion.js";
 import { CuaAbortError, CuaDeadlineError, raceSessionDeadline, requestScope } from "./race.js";
 import type { LoopSession } from "./session.js";
@@ -71,9 +72,15 @@ export async function glideBefore(
   seed: string,
 ): Promise<PointerPoint[] | undefined> {
   const from = session.pointerPosition;
-  const target = movedThrough(action)?.[0];
+  const path = movedThrough(action);
+  const target = path?.[0];
   const glide = session.executor.glide;
-  if (session.pointerMotion !== "glide" || !glide || !from || !target) return undefined;
+  if (session.pointerMotion !== "glide" || !glide || !from || !path || !target) return undefined;
+  // Never move the pointer before an action whose path or scroll delta will be rejected.
+  if (path.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y)))
+    return undefined;
+  if (action.kind === "scroll" && (!Number.isFinite(action.dx) || !Number.isFinite(action.dy)))
+    return undefined;
   const points = glidePoints(from, target, seed);
   if (points.length === 0) return undefined;
   const scope = requestScope(session.signal);
@@ -84,7 +91,12 @@ export async function glideBefore(
       session.signal,
     );
   } catch (error) {
-    if (error instanceof CuaAbortError || error instanceof CuaDeadlineError) throw error;
+    if (
+      error instanceof CuaAbortError ||
+      error instanceof CuaDeadlineError ||
+      (isComputerUseExecutorError(error) && error.disposition === "outcome_uncertain")
+    )
+      throw error;
     session.trace.record("notice", () =>
       notice(
         "warn",

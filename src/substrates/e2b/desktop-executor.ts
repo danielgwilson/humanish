@@ -1,8 +1,14 @@
 import { shellQuote } from "../shell.js";
 import { perceptualSignature } from "../../evidence/frame-signature.js";
 import { commandFailureInfo } from "../command-failure.js";
+import { toErrorMessage } from "../../evidence/redaction.js";
 
-import type { CuaExecutor, CuaObservation } from "../../actors/computer-use/loop.js";
+import type {
+  CuaAction,
+  CuaActionResult,
+  CuaExecutor,
+  CuaObservation,
+} from "../../actors/computer-use/loop.js";
 import { ComputerUseExecutorError } from "../../actors/computer-use/executor-error.js";
 import type { ExternalHandoff } from "../../actors/computer-use/external-handoff.js";
 import {
@@ -12,7 +18,20 @@ import {
   type X11TextChannel,
   type X11Transport,
 } from "../x11/desktop.js";
-import { HOSTED_X11_DIALECT, type X11Dialect } from "../x11/translator.js";
+import {
+  HOSTED_X11_DIALECT,
+  planX11Action,
+  planX11Glide,
+  type X11Dialect,
+  type X11Plan,
+  type X11Point,
+} from "../x11/translator.js";
+import { xdotoolChord } from "../x11/keys.js";
+import {
+  E2BFastDaemonRequestError,
+  E2BFastDaemonUnsupportedError,
+  type E2BFastDaemon,
+} from "./fast-daemon.js";
 
 // The desktop side of the computer-use loop for a hosted sandbox: a CuaExecutor over any sandbox
 // shaped like @e2b/desktop's (an E2B sandbox, or a Modal sandbox's handle in
@@ -79,6 +98,18 @@ export interface E2BDesktopExecutorOptions {
    * leaves its links for the next one.
    */
   readExternalHandoffs?: () => Promise<readonly ExternalHandoff[]>;
+  /**
+   * Optional in-sandbox fast daemon handle. When present and healthy, input and capture run over
+   * HTTP/1.1 keep-alive to the daemon and fall back automatically to stock xdotool and screenshot
+   * commands if the daemon cannot handle an input or degrades mid-session.
+   */
+  fastDaemon?: E2BFastDaemon;
+  /**
+   * Pointer motion setting (`execution.pointer`). Approach glides run through `executor.glide()`
+   * as one daemon `/glide` call; this setting controls whether in-sandbox drags pace smoothly
+   * along their polyline (`glide`, default) or jump straight to waypoints (`jump`).
+   */
+  pointerMotion?: "glide" | "jump";
 }
 
 const TYPE_COMMAND_TIMEOUT_MS = 15_000;
@@ -143,7 +174,11 @@ const TYPE_DIRECTORY = /^\/tmp\/humanish-type-[A-Za-z0-9]+$/;
  * same way partway through. Either would leave a prefix typed, so there is one attempt and no
  * retry. close removes the directory and never fails.
  */
-async function prepareTypedText(desktop: E2BDesktopLike, text: string): Promise<X11TextChannel> {
+async function prepareTypedText(
+  desktop: E2BDesktopLike,
+  text: string,
+  options: { clearModifiers?: boolean } = {},
+): Promise<X11TextChannel> {
   const { commands, files } = desktop;
   const quick = { requestTimeoutMs: TYPE_COMMAND_TIMEOUT_MS, timeoutMs: TYPE_COMMAND_TIMEOUT_MS };
   let directory: string | undefined;
@@ -169,6 +204,7 @@ async function prepareTypedText(desktop: E2BDesktopLike, text: string): Promise<
     await close();
     throw new ComputerUseTypeError("text-tempfile");
   }
+  const modifierFlag = options.clearModifiers === true ? "--clearmodifiers " : "";
   return {
     async paste() {
       // xdotool waits the delay after every character, so a long text needs a longer budget.
@@ -176,7 +212,7 @@ async function prepareTypedText(desktop: E2BDesktopLike, text: string): Promise<
       let result: { exitCode?: number } | undefined;
       try {
         result = await commands.run(
-          `DISPLAY="\${DISPLAY:-:0}" LC_ALL=C.UTF-8 xdotool type --delay ${XDOTOOL_TYPE_DELAY_MS} --file ${shellQuote(file)}`,
+          `DISPLAY="\${DISPLAY:-:0}" LC_ALL=C.UTF-8 xdotool type ${modifierFlag}--delay ${XDOTOOL_TYPE_DELAY_MS} --file ${shellQuote(file)}`,
           { requestTimeoutMs: timeoutMs, timeoutMs },
         );
       } catch (error) {
@@ -225,16 +261,205 @@ function sandboxTransport(desktop: E2BDesktopLike): X11Transport {
   };
 }
 
+const BUTTON_NUMBERS = { left: 1, middle: 2, right: 3 } as const;
+// Only pure read actions are safe to replay after an ambiguous failure; pointer motion (`move` /
+// `glide`) can still be running inside the daemon and race with a subsequent mouse_down.
+const READ_ONLY_ACTIONS: ReadonlySet<CuaAction["kind"]> = new Set([
+  "read_pointer",
+  "screenshot",
+  "zoom",
+]);
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+function assertSafePlanWords(plan: X11Plan): void {
+  for (const step of plan.steps) {
+    if (step.kind === "xdotool" && !step.args.every((word) => XDOTOOL_WORD.test(word))) {
+      throw new ComputerUseExecutorError("action_rejected", "not_dispatched");
+    }
+  }
+}
+
+function assertFinitePoint(x: number, y: number): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new ComputerUseExecutorError("action_rejected", "not_dispatched");
+  }
+}
+
+function assertFiniteActionCoords(action: CuaAction): void {
+  switch (action.kind) {
+    case "move":
+    case "click":
+    case "double_click":
+    case "triple_click":
+      assertFinitePoint(action.x, action.y);
+      break;
+    case "scroll":
+      assertFinitePoint(action.x, action.y);
+      if (!Number.isFinite(action.dx) || !Number.isFinite(action.dy)) {
+        throw new ComputerUseExecutorError("action_rejected", "not_dispatched");
+      }
+      break;
+    case "mouse_down":
+    case "mouse_up":
+      if (action.x !== undefined || action.y !== undefined) {
+        if (action.x === undefined || action.y === undefined)
+          throw new ComputerUseExecutorError("action_rejected", "not_dispatched");
+        assertFinitePoint(action.x, action.y);
+      }
+      break;
+    case "drag":
+      for (const point of action.path) assertFinitePoint(point.x, point.y);
+      break;
+    default:
+      break;
+  }
+}
+
+function captureWithFallback(
+  fastDaemon: E2BFastDaemon | undefined,
+  transport: X11Transport,
+  signal: AbortSignal,
+): Promise<Buffer> {
+  if (fastDaemon === undefined || fastDaemon.degraded) return transport.capture(signal);
+  return fastDaemon.capturePng({ fresh: true, signal }).catch((error: unknown) => {
+    if (isAbortError(error) || signal.aborted) throw error;
+    fastDaemon.markDegraded(toErrorMessage(error));
+    return transport.capture(signal);
+  });
+}
+
+async function runDirectFastAction(args: {
+  action: CuaAction;
+  fastDaemon: E2BFastDaemon;
+  scrollAmountPerTick: number;
+  pointerMotion: "glide" | "jump";
+  signal: AbortSignal;
+}): Promise<{ handled: true; result: CuaActionResult | undefined } | { handled: false }> {
+  const { action, fastDaemon, scrollAmountPerTick, pointerMotion, signal } = args;
+  // Approach glides are planned and recorded by the actor loop via executor.glide() (so trace
+  // pointerApproach matches actual motion on every turn); direct action endpoints move straight
+  // to the destination, while drag paces smoothly along its requested polyline under glide mode.
+  switch (action.kind) {
+    case "move":
+      await fastDaemon.move(action.x, action.y, { glide: false, signal });
+      return { handled: true, result: undefined };
+    case "click":
+      await fastDaemon.click({
+        x: action.x,
+        y: action.y,
+        button: BUTTON_NUMBERS[action.button ?? "left"],
+        count: 1,
+        glide: false,
+        signal,
+      });
+      return { handled: true, result: undefined };
+    case "double_click":
+      await fastDaemon.click({
+        x: action.x,
+        y: action.y,
+        button: 1,
+        count: 2,
+        delayMs: 100,
+        glide: false,
+        signal,
+      });
+      return { handled: true, result: undefined };
+    case "triple_click":
+      await fastDaemon.click({
+        x: action.x,
+        y: action.y,
+        button: 1,
+        count: 3,
+        delayMs: 100,
+        glide: false,
+        signal,
+      });
+      return { handled: true, result: undefined };
+    case "mouse_down":
+    case "mouse_up":
+      await fastDaemon.button({
+        action: action.kind === "mouse_down" ? "down" : "up",
+        button: BUTTON_NUMBERS[action.button ?? "left"],
+        ...(action.x === undefined ? {} : { x: action.x }),
+        ...(action.y === undefined ? {} : { y: action.y }),
+        glide: false,
+        signal,
+      });
+      return { handled: true, result: undefined };
+    case "scroll": {
+      if (action.dy === 0) return { handled: true, result: undefined };
+      const steps = Math.max(1, Math.round(Math.abs(action.dy) / scrollAmountPerTick));
+      await fastDaemon.scroll({
+        x: action.x,
+        y: action.y,
+        button: action.dy > 0 ? 5 : 4,
+        repeat: steps,
+        glide: false,
+        signal,
+      });
+      return { handled: true, result: undefined };
+    }
+    case "drag": {
+      if (action.path.length < 2) return { handled: true, result: undefined };
+      await fastDaemon.drag({
+        points: action.path,
+        approachGlide: false,
+        dragGlide: pointerMotion === "glide",
+        signal,
+      });
+      return { handled: true, result: undefined };
+    }
+    case "type":
+      await fastDaemon.typeText(action.text, { signal });
+      return { handled: true, result: undefined };
+    case "keypress":
+      await fastDaemon.key({
+        chord: xdotoolChord(action.keys),
+        mode: "press",
+        clearModifiers: true,
+        signal,
+      });
+      return { handled: true, result: undefined };
+    case "read_pointer": {
+      const point = await fastDaemon.readPointer(signal);
+      if (
+        !Number.isSafeInteger(point.x) ||
+        !Number.isSafeInteger(point.y) ||
+        point.x < 0 ||
+        point.y < 0
+      )
+        throw new ComputerUseExecutorError("invalid_response", "not_dispatched");
+      return { handled: true, result: { kind: "pointer", x: point.x, y: point.y } };
+    }
+    case "screenshot": {
+      const screenshot = await fastDaemon.capturePng({ fresh: true, signal });
+      return { handled: true, result: { kind: "frame", screenshot } };
+    }
+    case "zoom":
+    case "wait":
+    case "hold_keys":
+    case "speak":
+      return { handled: false };
+  }
+}
+
 /**
  * Create a CuaExecutor backed by a hosted desktop sandbox (or any structural E2BDesktopLike,
  * e.g. a CI fake). observe() captures a frame and computes its perceptual signature; execute()
- * runs one CuaAction through the shared X11 translator. No screenshot or action is ever logged.
+ * runs one CuaAction through the shared X11 translator (or the optional in-sandbox fast daemon
+ * with automatic fallback). No screenshot or action is ever logged.
  */
 export function createE2BDesktopExecutor(
   desktop: E2BDesktopLike,
   options: E2BDesktopExecutorOptions = {},
 ): CuaExecutor {
   const transport = sandboxTransport(desktop);
+  const { fastDaemon } = options;
+  const pointerMotion = options.pointerMotion ?? "glide";
+  const scrollAmountPerTick = options.scrollAmountPerTick ?? 100;
   const dialect: X11Dialect =
     options.scrollAmountPerTick === undefined
       ? HOSTED_X11_DIALECT
@@ -242,6 +467,14 @@ export function createE2BDesktopExecutor(
           ...HOSTED_X11_DIALECT,
           scroll: { kind: "vertical-repeat", pixelsPerStep: options.scrollAmountPerTick },
         };
+  const captureTransport: X11Transport =
+    fastDaemon === undefined
+      ? transport
+      : {
+          ...transport,
+          capture: (signal) => captureWithFallback(fastDaemon, transport, signal),
+        };
+
   return {
     async observe(): Promise<CuaObservation> {
       // Probe browser state before the screenshot so a deterministic stopWhen match
@@ -249,7 +482,7 @@ export function createE2BDesktopExecutor(
       // desktop substrate allows.
       const handoffs = options.readExternalHandoffs?.().catch(() => []);
       const browserState = await options.observeBrowserState?.().catch(() => undefined);
-      const screenshot = await transport.capture(NEVER_ABORTED);
+      const screenshot = await captureWithFallback(fastDaemon, transport, NEVER_ABORTED);
       const externalHandoffs = (await handoffs) ?? [];
       return {
         ...(externalHandoffs.length === 0 ? {} : { externalHandoffs }),
@@ -261,10 +494,104 @@ export function createE2BDesktopExecutor(
         ...(browserState?.scrollY === undefined ? {} : { scrollY: browserState.scrollY }),
       };
     },
-    execute: (action, signal) =>
-      executeX11Action(action, { transport, dialect }, signal ?? NEVER_ABORTED),
-    glide: (path, stepMs, signal) =>
-      glideX11Pointer(path, stepMs, { transport, dialect }, signal ?? NEVER_ABORTED),
+    async execute(action, signal): Promise<CuaActionResult | undefined> {
+      const effectiveSignal = signal ?? NEVER_ABORTED;
+      effectiveSignal.throwIfAborted();
+      assertFiniteActionCoords(action);
+      if (fastDaemon === undefined || fastDaemon.degraded) {
+        return executeX11Action(action, { transport, dialect }, effectiveSignal);
+      }
+      const plan = planX11Action(action, dialect);
+      assertSafePlanWords(plan);
+      if (plan.steps.length === 0) return undefined;
+      if (plan.held !== undefined) {
+        return executeX11Action(action, { transport: captureTransport, dialect }, effectiveSignal);
+      }
+      const isReadOnly = READ_ONLY_ACTIONS.has(action.kind);
+      let direct: { handled: true; result: CuaActionResult | undefined } | { handled: false };
+      try {
+        direct = await runDirectFastAction({
+          action,
+          fastDaemon,
+          scrollAmountPerTick,
+          pointerMotion,
+          signal: effectiveSignal,
+        });
+      } catch (error) {
+        if (isAbortError(error) || effectiveSignal.aborted) throw error;
+        if (error instanceof ComputerUseExecutorError) throw error;
+        if (error instanceof E2BFastDaemonUnsupportedError) {
+          // Daemon declined before sending any event (for example non-ASCII text, active Caps
+          // Lock or a parameter outside daemon bounds); keep the daemon active and delegate only
+          // this action to stock xdotool (clearing modifiers when keyboard state caused rejection).
+          const delegatedTransport: X11Transport =
+            action.kind === "type" && error.reason === "non_default_keyboard_state"
+              ? {
+                  ...transport,
+                  prepareText: (text) => prepareTypedText(desktop, text, { clearModifiers: true }),
+                }
+              : transport;
+          return executeX11Action(
+            action,
+            { transport: delegatedTransport, dialect },
+            effectiveSignal,
+          );
+        }
+        const preDispatch = error instanceof E2BFastDaemonRequestError && !error.dispatched;
+        if (isReadOnly || preDispatch) {
+          fastDaemon.markDegraded(
+            action.kind === "type" ? "type request failed" : toErrorMessage(error),
+          );
+          return executeX11Action(action, { transport, dialect }, effectiveSignal);
+        }
+        void fastDaemon.cancel();
+        fastDaemon.markDegraded(
+          action.kind === "type" ? "type request failed" : toErrorMessage(error),
+        );
+        // Post-dispatch failure on any mutating or motion action: never replay it and never report
+        // it as skipped so the loop stops dependent actions and in-flight motion cannot race them.
+        throw new ComputerUseExecutorError("execution_failed", "outcome_uncertain");
+      }
+      if (direct.handled) return direct.result;
+      // Actions not handled directly by the daemon (wait, speak, zoom) run outside the daemon
+      // catch block so stock-path errors are never blamed on or retried by the daemon.
+      return executeX11Action(action, { transport: captureTransport, dialect }, effectiveSignal);
+    },
+    async glide(path: readonly X11Point[], stepMs: number, signal?: AbortSignal): Promise<void> {
+      const effectiveSignal = signal ?? NEVER_ABORTED;
+      effectiveSignal.throwIfAborted();
+      if (fastDaemon === undefined || fastDaemon.degraded) {
+        await glideX11Pointer(path, stepMs, { transport, dialect }, effectiveSignal);
+        return;
+      }
+      // Validate path and stepMs through the shared translator, and clamp coordinates identically
+      // so curves bowing slightly past the top/left screen edge never fail daemon bounds checks.
+      planX11Glide(path, stepMs, dialect);
+      const clampedPath = path.map((point) => ({
+        x: Math.max(0, Math.round(point.x)),
+        y: Math.max(0, Math.round(point.y)),
+      }));
+      try {
+        await fastDaemon.glide(clampedPath, stepMs, effectiveSignal);
+      } catch (error) {
+        if (isAbortError(error) || effectiveSignal.aborted) throw error;
+        if (error instanceof E2BFastDaemonUnsupportedError) {
+          await glideX11Pointer(path, stepMs, { transport, dialect }, effectiveSignal);
+          return;
+        }
+        const preDispatch = error instanceof E2BFastDaemonRequestError && !error.dispatched;
+        if (preDispatch) {
+          fastDaemon.markDegraded(toErrorMessage(error));
+          await glideX11Pointer(path, stepMs, { transport, dialect }, effectiveSignal);
+          return;
+        }
+        // Post-dispatch glide failure: cancel best-effort and report outcome_uncertain so the
+        // actor loop never dispatches a subsequent click or drag while the daemon is still moving.
+        void fastDaemon.cancel();
+        fastDaemon.markDegraded(toErrorMessage(error));
+        throw new ComputerUseExecutorError("execution_failed", "outcome_uncertain");
+      }
+    },
   };
 }
 

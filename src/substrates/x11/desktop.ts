@@ -103,6 +103,7 @@ async function runSteps(
       case "text": {
         const channel = await transport.prepareText(step.text, signal);
         try {
+          signal.throwIfAborted();
           await channel.paste();
         } finally {
           await channel.close();
