@@ -1,6 +1,6 @@
 // Paced human input primitives for local CDP sessions: abortable timers, deterministic
 // per-character keystroke cadence, character-by-character CDP Input.dispatchKeyEvent typing,
-// and Fitts's-law pointer glide over CDP Input.dispatchMouseEvent.
+// and monotonic Fitts's-law pointer glides over CDP Input.dispatchMouseEvent.
 
 import type { CDPSession } from "playwright-core";
 import {
@@ -104,6 +104,13 @@ export function cdpModifiers(heldKeys: readonly string[] | undefined): number {
   return mask;
 }
 
+/** Map a mouse button name to its W3C/CDP `buttons` bitmask flag. */
+export function mouseButtonMask(button: "left" | "right" | "middle" | undefined): number {
+  if (button === "right") return 2;
+  if (button === "middle") return 4;
+  return 1;
+}
+
 interface AsciiKeyDescriptor {
   readonly key: string;
   readonly code?: string;
@@ -180,24 +187,27 @@ function describeAsciiKey(ch: string): AsciiKeyDescriptor {
 
 /**
  * Move the pointer from `current` to `(tx, ty)`. In glide mode with pacing enabled, follows a
- * Fitts's-law curve over `Input.dispatchMouseEvent("mouseMoved")` so hover states and session
- * replay see realistic hand motion. In jump or instant mode, moves in one step.
+ * Fitts's-law curve scheduled against monotonic deadlines so CDP dispatch latency does not
+ * compound on top of planned duration. Preserves any held `buttons` mask across moves.
  */
 export async function movePointerTo(args: {
-  readonly cdp: CDPSession;
+  readonly cdp: Pick<CDPSession, "send">;
   readonly current: PointerPosition;
   readonly target: PointerPosition;
   readonly viewport: { readonly width: number; readonly height: number };
   readonly modifiers: number;
+  readonly buttons?: number | undefined;
   readonly glide: boolean;
   readonly seed: string;
   readonly signal?: AbortSignal | undefined;
   readonly onGlideMove: () => void;
 }): Promise<PointerPosition> {
-  const { cdp, current, target, viewport, modifiers, glide, seed, signal, onGlideMove } = args;
+  const { cdp, current, target, viewport, modifiers, buttons, glide, seed, signal, onGlideMove } =
+    args;
   const tx = Math.max(0, Math.min(viewport.width - 1, Math.round(target.x)));
   const ty = Math.max(0, Math.min(viewport.height - 1, Math.round(target.y)));
   const distance = Math.hypot(tx - current.x, ty - current.y);
+  const buttonField = buttons && buttons > 0 ? { buttons } : {};
   if (!glide || distance < 18) {
     signal?.throwIfAborted();
     await cdp.send("Input.dispatchMouseEvent", {
@@ -205,12 +215,15 @@ export async function movePointerTo(args: {
       x: tx,
       y: ty,
       modifiers,
+      ...buttonField,
     });
     return { x: tx, y: ty };
   }
 
   const curve = planPointerGlide(current, { x: tx, y: ty }, seed);
   const steps = Math.max(3, Math.round(curve.durationMs / POINTER_GLIDE_STEP_MS));
+  const stepIntervalMs = curve.durationMs / steps;
+  const startedAt = performance.now();
   let pos = current;
   for (let step = 1; step <= steps; step += 1) {
     signal?.throwIfAborted();
@@ -224,23 +237,30 @@ export async function movePointerTo(args: {
       x: nx,
       y: ny,
       modifiers,
+      ...buttonField,
     });
-    if (step < steps) await abortableSleep(POINTER_GLIDE_STEP_MS, signal);
+    if (step < steps) {
+      const remaining = Math.round(startedAt + step * stepIntervalMs - performance.now());
+      if (remaining > 0) await abortableSleep(remaining, signal);
+    }
   }
   return pos;
 }
 
-/** Dispatch a precomputed glide path from the CUA loop's `executor.glide` hook. */
+/** Dispatch a precomputed glide path against monotonic deadlines, preserving pressed buttons. */
 export async function dispatchGlidePath(args: {
-  readonly cdp: CDPSession;
+  readonly cdp: Pick<CDPSession, "send">;
   readonly pathPoints: readonly PointerPosition[];
   readonly stepMs: number;
   readonly viewport: { readonly width: number; readonly height: number };
+  readonly buttons?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onGlideMove: (pos: PointerPosition) => void;
 }): Promise<void> {
-  const { cdp, pathPoints, stepMs, viewport, signal, onGlideMove } = args;
+  const { cdp, pathPoints, stepMs, viewport, buttons, signal, onGlideMove } = args;
   const delay = Math.max(10, stepMs);
+  const buttonField = buttons && buttons > 0 ? { buttons } : {};
+  const startedAt = performance.now();
   for (let index = 0; index < pathPoints.length; index += 1) {
     signal?.throwIfAborted();
     const pt = pathPoints[index]!;
@@ -251,21 +271,23 @@ export async function dispatchGlidePath(args: {
       type: "mouseMoved",
       x,
       y,
+      ...buttonField,
     });
     if (index < pathPoints.length - 1) {
-      await abortableSleep(delay, signal);
+      const remaining = Math.round(startedAt + (index + 1) * delay - performance.now());
+      if (remaining > 0) await abortableSleep(remaining, signal);
     }
   }
 }
 
 /**
- * Type text into the active element. Paced mode (default) dispatches real character-by-character
- * `rawKeyDown`, `char` and `keyUp` CDP key events with realistic inter-key delays so DOM keyboard
- * listeners, debounced inputs and analytics observe genuine keystrokes. Instant mode uses one
+ * Type text into the active element. Normalizes `\r\n` and `\r` line endings to single newlines so
+ * Windows text never triggers duplicate Enter submissions. Paced mode (default) dispatches real
+ * character-by-character `rawKeyDown`, `char` and `keyUp` CDP key events; instant mode uses one
  * `Input.insertText` call.
  */
 export async function dispatchPacedText(args: {
-  readonly cdp: CDPSession;
+  readonly cdp: Pick<CDPSession, "send">;
   readonly text: string;
   readonly paced: boolean;
   readonly signal?: AbortSignal | undefined;
@@ -273,15 +295,16 @@ export async function dispatchPacedText(args: {
 }): Promise<void> {
   const { cdp, text, paced, signal, onKeystroke } = args;
   signal?.throwIfAborted();
+  const normalized = text.replace(/\r\n?/g, "\n");
   if (!paced) {
-    await cdp.send("Input.insertText", { text });
+    await cdp.send("Input.insertText", { text: normalized });
     return;
   }
-  const chars = Array.from(text);
+  const chars = Array.from(normalized);
   for (let index = 0; index < chars.length; index += 1) {
     signal?.throwIfAborted();
     const ch = chars[index]!;
-    if (ch === "\n" || ch === "\r") {
+    if (ch === "\n") {
       await cdp.send("Input.dispatchKeyEvent", {
         type: "rawKeyDown",
         key: "Enter",

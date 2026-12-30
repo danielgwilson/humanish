@@ -14,17 +14,28 @@ import type {
 import { POINTER_GLIDE_STEP_MS } from "../../actors/computer-use/pointer-motion.js";
 import { perceptualSignature } from "../../evidence/frame-signature.js";
 import type { MobileEmulationRequest } from "../../study/mobile-emulation.js";
+import type { StudyDesktopBrowser } from "../../study/types.js";
 import type { LocalBrowserBinary } from "./browser.js";
-import { launchLocalCdpBrowser, type LocalCdpCloseResult } from "./launch.js";
+import { launchLocalCdpBrowser, LocalCdpStartupError, type LocalCdpCloseResult } from "./launch.js";
+import {
+  captureViewportPng,
+  readLiveGeometry,
+  readNativeDomState,
+  type LocalCdpGeometryRead,
+} from "./observe.js";
 import {
   abortableSleep,
   cdpModifiers,
   dispatchGlidePath,
   dispatchPacedText,
+  mouseButtonMask,
   movePointerTo,
   normalizePlaywrightKey,
   type PointerPosition,
 } from "./pacing.js";
+import type { HostAddressResolver } from "./trust.js";
+
+export type { LocalCdpGeometryRead } from "./observe.js";
 
 export interface LocalCdpExecutorOptions {
   /** Viewport and screen width in CSS pixels. Default 1440. */
@@ -37,6 +48,8 @@ export interface LocalCdpExecutorOptions {
   readonly paced?: boolean;
   /** How the pointer reaches each target (`glide` default; `jump` moves in one step). */
   readonly pointer?: "glide" | "jump";
+  /** Requested browser family from `execution.desktop.browser` (`default`, `chrome`, `chromium`). */
+  readonly browser?: StudyDesktopBrowser;
   /** Explicit Chrome/Chromium binary path. */
   readonly executablePath?: string;
   /** Environment for browser discovery (`HUMANISH_BROWSER_COMMAND`, `PATH`). */
@@ -47,7 +60,7 @@ export interface LocalCdpExecutorOptions {
   readonly allowedOrigins?: readonly string[];
   /** Opt-in mobile emulation overrides (viewport, DPR, touch, userAgent). */
   readonly mobileEmulation?: MobileEmulationRequest;
-  /** tz database time zone id for the browser context. */
+  /** tz database time zone id for the browser context (default UTC). */
   readonly timeZone?: string;
   /** Initial settle wait after navigation in milliseconds. Default 250. */
   readonly initialWaitMs?: number;
@@ -55,6 +68,8 @@ export interface LocalCdpExecutorOptions {
   readonly navigationTimeoutMs?: number;
   /** Aborts launch, waits, typing, gliding and triggers browser teardown. */
   readonly signal?: AbortSignal;
+  /** Optional host resolver seam for deterministic DNS boundary tests. */
+  readonly resolveHost?: HostAddressResolver;
 }
 
 export interface LocalCdpTelemetry {
@@ -66,29 +81,6 @@ export interface LocalCdpTelemetry {
   readonly glideMoves: number;
   readonly userDataDir: string;
   readonly browser: LocalBrowserBinary;
-}
-
-export interface LocalCdpGeometryRead {
-  readonly viewport?: {
-    readonly width: number;
-    readonly height: number;
-    readonly deviceScaleFactor: number;
-  };
-  readonly browserWindow?: {
-    readonly x: number;
-    readonly y: number;
-    readonly width: number;
-    readonly height: number;
-  };
-  readonly fidelity?: {
-    readonly userAgent: string;
-    readonly devicePixelRatio: number;
-    readonly innerWidth: number;
-    readonly innerHeight: number;
-    readonly maxTouchPoints: number;
-    readonly coarsePointer: boolean;
-  };
-  readonly appliedMethods: readonly string[];
 }
 
 export interface LocalCdpExecutorHandle {
@@ -129,6 +121,7 @@ function cropPng(
 
 interface ActionState {
   pointer: PointerPosition;
+  pressedButtons: number;
   totalActions: number;
   charKeystrokes: number;
   glideMoves: number;
@@ -139,6 +132,7 @@ interface ActionRuntime {
   readonly height: number;
   readonly paced: boolean;
   readonly glideEnabled: boolean;
+  readonly touchEnabled: boolean;
   readonly state: ActionState;
   activeTarget(): { page: Page; cdp: CDPSession };
   capturePng(signal?: AbortSignal): Promise<Buffer>;
@@ -157,12 +151,33 @@ async function dispatchClickAction(
   const cx = Math.max(0, Math.min(runtime.width - 1, Math.round(x)));
   const cy = Math.max(0, Math.min(runtime.height - 1, Math.round(y)));
   const modifiers = cdpModifiers(heldKeys);
+  // Mobile touch emulation enables setEmitTouchEventsForMouse; send direct CDP touch taps
+  // for primary clicks so headless Chromium does not stall translating mouse clicks to touch.
+  if (runtime.touchEnabled && button === "left") {
+    runtime.state.pointer = { x: cx, y: cy };
+    for (let i = 0; i < clickCount; i += 1) {
+      signal?.throwIfAborted();
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x: cx, y: cy }],
+        modifiers,
+      });
+      if (runtime.paced) await abortableSleep(24, signal);
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        touchPoints: [],
+        modifiers,
+      });
+    }
+    return;
+  }
   runtime.state.pointer = await movePointerTo({
     cdp,
     current: runtime.state.pointer,
     target: { x: cx, y: cy },
     viewport: { width: runtime.width, height: runtime.height },
     modifiers,
+    buttons: runtime.state.pressedButtons,
     glide: runtime.glideEnabled,
     seed: `local-cdp-${runtime.state.totalActions}-${cx}-${cy}`,
     signal,
@@ -177,6 +192,7 @@ async function dispatchClickAction(
       x: cx,
       y: cy,
       button,
+      buttons: runtime.state.pressedButtons | mouseButtonMask(button),
       clickCount: i,
       modifiers,
     });
@@ -186,6 +202,7 @@ async function dispatchClickAction(
       x: cx,
       y: cy,
       button,
+      buttons: runtime.state.pressedButtons,
       clickCount: i,
       modifiers,
     });
@@ -209,12 +226,44 @@ async function dispatchDragAction(
   });
   const start = clamp(first);
   const end = clamp(last);
+  if (runtime.touchEnabled) {
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x: start.x, y: start.y }],
+      modifiers,
+    });
+    const startedAt = performance.now();
+    const steps = pathPoints.slice(1);
+    for (let index = 0; index < steps.length; index += 1) {
+      signal?.throwIfAborted();
+      const clamped = clamp(steps[index]!);
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ x: clamped.x, y: clamped.y }],
+        modifiers,
+      });
+      if (runtime.paced && index < steps.length - 1) {
+        const remaining = Math.round(
+          startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
+        );
+        if (remaining > 0) await abortableSleep(remaining, signal);
+      }
+    }
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+      modifiers,
+    });
+    runtime.state.pointer = end;
+    return;
+  }
   runtime.state.pointer = await movePointerTo({
     cdp,
     current: runtime.state.pointer,
     target: start,
     viewport: { width: runtime.width, height: runtime.height },
     modifiers,
+    buttons: runtime.state.pressedButtons,
     glide: runtime.glideEnabled,
     seed: `local-cdp-drag-${runtime.state.totalActions}-${start.x}-${start.y}`,
     signal,
@@ -227,26 +276,35 @@ async function dispatchDragAction(
     x: start.x,
     y: start.y,
     button: "left",
+    buttons: runtime.state.pressedButtons | 1,
     clickCount: 1,
     modifiers,
   });
-  for (const pt of pathPoints.slice(1)) {
+  const startedAt = performance.now();
+  const steps = pathPoints.slice(1);
+  for (let index = 0; index < steps.length; index += 1) {
     signal?.throwIfAborted();
-    const clamped = clamp(pt);
+    const clamped = clamp(steps[index]!);
     await cdp.send("Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: clamped.x,
       y: clamped.y,
-      buttons: 1,
+      buttons: runtime.state.pressedButtons | 1,
       modifiers,
     });
-    if (runtime.paced) await abortableSleep(POINTER_GLIDE_STEP_MS, signal);
+    if (runtime.paced && index < steps.length - 1) {
+      const remaining = Math.round(
+        startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
+      );
+      if (remaining > 0) await abortableSleep(remaining, signal);
+    }
   }
   await cdp.send("Input.dispatchMouseEvent", {
     type: "mouseReleased",
     x: end.x,
     y: end.y,
     button: "left",
+    buttons: runtime.state.pressedButtons,
     clickCount: 1,
     modifiers,
   });
@@ -267,12 +325,24 @@ async function dispatchPointerButton(
     action.y !== undefined
       ? Math.max(0, Math.min(runtime.height - 1, Math.round(action.y)))
       : runtime.state.pointer.y;
+  const button = action.button ?? "left";
+  const bit = mouseButtonMask(button);
+  if (type === "mousePressed") runtime.state.pressedButtons |= bit;
+  else runtime.state.pressedButtons &= ~bit;
   runtime.state.pointer = { x: cx, y: cy };
+  if (runtime.touchEnabled && button === "left") {
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: type === "mousePressed" ? "touchStart" : "touchEnd",
+      touchPoints: type === "mousePressed" ? [{ x: cx, y: cy }] : [],
+    });
+    return;
+  }
   await cdp.send("Input.dispatchMouseEvent", {
     type,
     x: cx,
     y: cy,
-    button: action.button ?? "left",
+    button,
+    buttons: runtime.state.pressedButtons,
     clickCount: 1,
   });
 }
@@ -328,6 +398,7 @@ async function runCdpAction(
         target: { x: action.x, y: action.y },
         viewport: { width: runtime.width, height: runtime.height },
         modifiers: cdpModifiers(action.heldKeys),
+        buttons: runtime.state.pressedButtons,
         glide: runtime.glideEnabled,
         seed: `local-cdp-move-${runtime.state.totalActions}-${action.x}-${action.y}`,
         signal,
@@ -402,111 +473,6 @@ async function runCdpAction(
   }
 }
 
-async function readNativeDomState(page: Page): Promise<{
-  url: string;
-  title: string;
-  scrollY: number;
-  text: string;
-}> {
-  const fallbackUrl = page.url();
-  try {
-    return await page.evaluate(() => {
-      const g = globalThis as unknown as {
-        location?: { href?: string };
-        document?: { title?: string; body?: { innerText?: string } };
-        window?: { scrollY?: number };
-      };
-      return {
-        url: g.location?.href || "",
-        title: g.document?.title || "",
-        scrollY: Math.round(g.window?.scrollY || 0),
-        text: (g.document?.body?.innerText || "").slice(0, 20_000),
-      };
-    });
-  } catch {
-    return { url: fallbackUrl, title: "", scrollY: 0, text: "" };
-  }
-}
-
-async function readLiveGeometry(
-  page: Page,
-  appliedMethods: readonly string[],
-  includeFidelity: boolean,
-): Promise<LocalCdpGeometryRead> {
-  try {
-    const raw = await page.evaluate((withFidelity) => {
-      const g = globalThis as unknown as {
-        navigator: { userAgent: string; maxTouchPoints?: number };
-        window: {
-          innerWidth: number;
-          innerHeight: number;
-          outerWidth: number;
-          outerHeight: number;
-          screenX: number;
-          screenY: number;
-          devicePixelRatio: number;
-          matchMedia?: (query: string) => { matches: boolean };
-        };
-      };
-      const w = g.window;
-      return {
-        innerWidth: w.innerWidth,
-        innerHeight: w.innerHeight,
-        outerWidth: w.outerWidth,
-        outerHeight: w.outerHeight,
-        screenX: w.screenX,
-        screenY: w.screenY,
-        devicePixelRatio: w.devicePixelRatio || 1,
-        ...(withFidelity
-          ? {
-              userAgent: g.navigator.userAgent,
-              maxTouchPoints: g.navigator.maxTouchPoints || 0,
-              coarsePointer: Boolean(w.matchMedia?.("(pointer: coarse)").matches),
-            }
-          : {}),
-      };
-    }, includeFidelity);
-
-    const viewport =
-      raw.innerWidth > 0 && raw.innerHeight > 0 && raw.devicePixelRatio > 0
-        ? {
-            width: raw.innerWidth,
-            height: raw.innerHeight,
-            deviceScaleFactor: raw.devicePixelRatio,
-          }
-        : undefined;
-    const browserWindow =
-      raw.outerWidth > 0 && raw.outerHeight > 0
-        ? {
-            x: raw.screenX,
-            y: raw.screenY,
-            width: raw.outerWidth,
-            height: raw.outerHeight,
-          }
-        : undefined;
-    const fidelity =
-      includeFidelity && typeof raw.userAgent === "string"
-        ? {
-            userAgent: raw.userAgent,
-            devicePixelRatio: raw.devicePixelRatio,
-            innerWidth: raw.innerWidth,
-            innerHeight: raw.innerHeight,
-            maxTouchPoints: raw.maxTouchPoints ?? 0,
-            coarsePointer: raw.coarsePointer ?? false,
-          }
-        : undefined;
-
-    return {
-      ...(viewport === undefined ? {} : { viewport }),
-      ...(browserWindow === undefined ? {} : { browserWindow }),
-      ...(fidelity === undefined ? {} : { fidelity }),
-      appliedMethods,
-    };
-  } catch {
-    return { appliedMethods };
-  }
-}
-
 /**
  * Launch an isolated local Chrome or Chromium context driven over CDP, with paced human input
  * (Fitts's-law glide and char-by-char typing) on by default and fresh ephemeral profile cleanup.
@@ -521,12 +487,18 @@ export async function createLocalCdpExecutor(
   const paced = options.paced !== false;
   const pointer = options.pointer ?? "glide";
   const glideEnabled = paced && pointer === "glide";
+  const touchEnabled = options.mobileEmulation?.touch === true;
   const settleMs = paced ? 80 : 15;
+  const dpr =
+    options.mobileEmulation?.deviceScaleFactor && options.mobileEmulation.deviceScaleFactor > 0
+      ? options.mobileEmulation.deviceScaleFactor
+      : 1;
 
   const launched = await launchLocalCdpBrowser(appUrl, {
     width,
     height,
     headless,
+    browser: options.browser,
     executablePath: options.executablePath,
     env: options.env,
     allowPublicTargets: options.allowPublicTargets === true,
@@ -536,27 +508,45 @@ export async function createLocalCdpExecutor(
     initialWaitMs: options.initialWaitMs ?? 250,
     navigationTimeoutMs: options.navigationTimeoutMs ?? 25_000,
     signal: options.signal,
+    resolveHost: options.resolveHost,
   });
+
+  // Guard post-launch initialization so a page that closed itself during startup never leaks Chromium.
+  let initial: { page: Page; cdp: CDPSession };
+  try {
+    initial = launched.activeTarget();
+  } catch (error) {
+    const cleanup = await launched.close();
+    const detail = error instanceof Error ? error.message : String(error);
+    if (cleanup.status !== "released" || !cleanup.userDataDirRemoved) {
+      throw new LocalCdpStartupError(detail, cleanup, error);
+    }
+    throw error;
+  }
 
   const state: ActionState = {
     pointer: { x: Math.round(width / 2), y: Math.round(height / 2) },
+    pressedButtons: 0,
     totalActions: 0,
     charKeystrokes: 0,
     glideMoves: 0,
   };
 
-  async function capturePng(signal?: AbortSignal): Promise<Buffer> {
-    signal?.throwIfAborted();
-    const { cdp } = launched.activeTarget();
-    const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
-    return Buffer.from(data, "base64");
-  }
+  const capturePng = (signal?: AbortSignal): Promise<Buffer> =>
+    captureViewportPng({
+      cdp: launched.activeTarget().cdp,
+      width,
+      height,
+      deviceScaleFactor: dpr,
+      signal,
+    });
 
   const runtime: ActionRuntime = {
     width,
     height,
     paced,
     glideEnabled,
+    touchEnabled,
     state,
     activeTarget: () => launched.activeTarget(),
     capturePng,
@@ -601,6 +591,7 @@ export async function createLocalCdpExecutor(
               pathPoints,
               stepMs,
               viewport: { width, height },
+              buttons: state.pressedButtons,
               signal: combined,
               onGlideMove: (pos) => {
                 state.pointer = pos;
@@ -612,7 +603,6 @@ export async function createLocalCdpExecutor(
       : {}),
   };
 
-  const initial = launched.activeTarget();
   return {
     executor,
     page: initial.page,

@@ -18,6 +18,7 @@ import { planStudy } from "../../../src/study/plan.js";
 import { normalizeRunStudyOptions } from "../../../src/study/run-study-options.js";
 import { STUDY_SCHEMA, type StudyConfig } from "../../../src/study/types.js";
 import { concurrentSandboxes, sandboxCeiling } from "../../../src/substrates/e2b/lifetime.js";
+import { LocalCdpStartupError } from "../../../src/substrates/local-cdp/launch.js";
 import type {
   LocalCdpExecutorHandle,
   LocalCdpExecutorOptions,
@@ -207,15 +208,18 @@ describe("execution.target: local-cdp parsing, planning and preflight", () => {
     expect(withPrepareDesktop.ok).toBe(false);
   });
 
-  it("refuses live preflight when no local Chrome or Chromium binary exists", async () => {
+  it("refuses live preflight when no local Chrome or Chromium binary exists and forwards browser family", async () => {
+    const findBrowser = vi.fn(async () => null);
     const rejection = await liveCuaRejection({
       caps: {},
       brain: { kind: "provider-key", vendor: "openai", model: "gpt-6.1-sol" },
       env: { OPENAI_API_KEY: "sk-synthetic" },
       requirements: [{ kind: "host-browser" }, { kind: "key", name: "OPENAI_API_KEY" }],
       externalCommsConfig: undefined,
-      findBrowser: async () => null,
+      requestedBrowser: "chromium",
+      findBrowser,
     });
+    expect(findBrowser).toHaveBeenCalledWith({ OPENAI_API_KEY: "sk-synthetic" }, "chromium");
     expect(rejection?.code).toBe("HUMANISH_COMPUTER_USE_LOCAL_BROWSER_MISSING");
     expect(rejection?.message).toContain("HUMANISH_BROWSER_COMMAND");
   });
@@ -311,7 +315,7 @@ describe("prepareLocalCdpRun participant desktop adapter", () => {
 
     const phoneEvidence = desktops[0]!.snapshot();
     expect(phoneEvidence.released).toBe(true);
-    expect(phoneEvidence.desktopBrowser).toEqual({ requested: "chromium", resolved: "chrome" });
+    expect(phoneEvidence.desktopBrowser).toEqual({ requested: "default", resolved: "chrome" });
     expect(phoneEvidence.desktopGeometry?.viewport).toEqual({
       width: 414,
       height: 896,
@@ -320,6 +324,81 @@ describe("prepareLocalCdpRun participant desktop adapter", () => {
     });
     expect(phoneEvidence.desktopGeometry?.fidelity?.resolved?.maxTouchPoints).toBe(5);
     expect(prepared.localDesktop.analysisRefusal()).toBeUndefined();
+  });
+
+  it("forwards explicit desktop.browser and bounds hung geometry reads during finalize", async () => {
+    const receivedOptions: LocalCdpExecutorOptions[] = [];
+    const closeSpy = vi.fn(async () => ({ status: "released" as const, userDataDirRemoved: true }));
+    let readCount = 0;
+    const createExecutor = vi.fn(async (_url: string, options: LocalCdpExecutorOptions) => {
+      receivedOptions.push(options);
+      return fakeHandle({
+        browser: { executablePath: "/usr/bin/chromium", source: "system", familyLabel: "chromium" },
+        readGeometry: async () => {
+          readCount += 1;
+          if (readCount === 1) {
+            return {
+              viewport: { width: 1440, height: 950, deviceScaleFactor: 1 },
+              appliedMethods: [],
+            };
+          }
+          // Simulate a wedged page during finalize; finalize must time out and still close Chromium.
+          return await new Promise<never>(() => {});
+        },
+        close: closeSpy,
+      });
+    });
+
+    const config = parseLocalCdp({
+      execution: { target: "local-cdp", desktop: { browser: "chromium" } },
+    });
+    const prepared = prepareLocalCdpRun({ cwd, config, dryRun: false, createExecutor });
+    const run = plannedRuns(config)[0]!;
+    const warnings: string[] = [];
+    const desktop = prepared.localDesktop.desktop(run, warnings, {} as PreparedOutputRoot);
+    await desktop.prepare();
+    expect(receivedOptions[0]?.browser).toBe("chromium");
+    expect(desktop.snapshot().desktopBrowser).toEqual({
+      requested: "chromium",
+      resolved: "chromium",
+    });
+
+    const started = performance.now();
+    await desktop.finalize({ failed: false });
+    expect(performance.now() - started).toBeLessThan(3_500);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(desktop.snapshot().released).toBe(true);
+    expect(desktop.snapshot().desktopGeometry?.viewport?.width).toBe(1440);
+    await prepared.close();
+  });
+});
+
+describe("prepareLocalCdpRun cleanup accounting", () => {
+  let cwd: string;
+  beforeEach(async () => {
+    cwd = await mkdtemp(path.join(tmpdir(), "humanish-local-cdp-cleanup-"));
+  });
+  afterEach(async () => {
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it("blocks automatic analysis when startup fails with unconfirmed browser cleanup", async () => {
+    const config = parseLocalCdp();
+    const createExecutor = vi.fn(async () => {
+      throw new LocalCdpStartupError("navigation aborted", {
+        status: "failed",
+        userDataDirRemoved: false,
+      });
+    });
+    const prepared = prepareLocalCdpRun({ cwd, config, dryRun: false, createExecutor });
+    const warnings: string[] = [];
+    const run = plannedRuns(config)[0]!;
+    const desktop = prepared.localDesktop.desktop(run, warnings, {} as PreparedOutputRoot);
+    await expect(desktop.prepare()).rejects.toThrow("navigation aborted");
+    expect(desktop.snapshot().sandboxRelease?.state).toBe("unconfirmed");
+    expect(prepared.localDesktop.analysisRefusal()).toBe("AUTOMATIC_ANALYSIS_CLEANUP_UNCONFIRMED");
+    expect(warnings).toContain("Local CDP browser cleanup after startup failure is unconfirmed.");
+    await prepared.close();
   });
 
   it("blocks automatic analysis when browser or userDataDir cleanup is unconfirmed", async () => {

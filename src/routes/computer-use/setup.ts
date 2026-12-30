@@ -266,6 +266,7 @@ export async function admitCuaRun(
       env,
       requirements: plan.requirements,
       externalCommsConfig,
+      requestedBrowser: plan.residual.execution?.desktop?.browser,
     });
     if (rejection) return refuse(rejection.code, rejection.message, descriptor.id);
     const shortfall = await localCapacityShortfall(input.localVm, participantPlan.concurrency);

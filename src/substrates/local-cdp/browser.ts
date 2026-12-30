@@ -3,11 +3,11 @@
 // Windows, and finally Playwright's own cached Chromium binary.
 
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
-import { shellQuote } from "../shell.js";
+import type { StudyDesktopBrowser } from "../../study/types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -25,43 +25,65 @@ interface Candidate {
   readonly source: LocalBrowserBinary["source"];
 }
 
-async function resolveFromPath(command: string): Promise<string | null> {
-  if (process.platform === "win32") {
-    try {
-      const { stdout } = await execFileAsync("where", [command], {
-        timeout: 3_000,
-        maxBuffer: 128 * 1024,
-      });
-      const first = stdout.trim().split(/\r?\n/)[0]?.trim();
-      return first ? first : null;
-    } catch {
-      return null;
-    }
-  }
+function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
+  if (!existsSync(candidate)) return false;
+  if (platform === "win32") return true;
   try {
-    const { stdout } = await execFileAsync("sh", ["-lc", `command -v ${shellQuote(command)}`], {
-      timeout: 3_000,
-      maxBuffer: 128 * 1024,
-    });
-    const first = stdout.trim().split(/\r?\n/)[0]?.trim();
-    return first ? first : null;
+    accessSync(candidate, constants.X_OK);
+    return true;
   } catch {
-    return null;
+    return false;
   }
 }
 
-async function resolveEnvOverride(
+/** Resolve a command name directly against the supplied environment's `PATH`. */
+export function resolveCommandInEnvPath(
+  command: string,
   env: Readonly<Record<string, string | undefined>>,
-): Promise<Candidate | null> {
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const pathValue = env.PATH ?? env.Path ?? "";
+  if (pathValue.trim() === "") return null;
+  const delimiter = platform === "win32" ? ";" : ":";
+  const extensions =
+    platform === "win32"
+      ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+          .split(";")
+          .map((ext) => ext.trim())
+          .filter((ext) => ext.length > 0)
+      : [""];
+  const hasExt = platform === "win32" && path.extname(command) !== "";
+
+  for (const rawDir of pathValue.split(delimiter)) {
+    const dir = rawDir.trim().replace(/^"|"$/g, "");
+    if (dir === "") continue;
+    if (hasExt || platform !== "win32") {
+      const full = path.join(dir, command);
+      if (isExecutableFile(full, platform)) return full;
+      continue;
+    }
+    for (const ext of extensions) {
+      const full = path.join(dir, `${command}${ext}`);
+      if (isExecutableFile(full, platform)) return full;
+    }
+  }
+  return null;
+}
+
+function resolveEnvOverride(
+  env: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform,
+): Candidate | null {
   const value = env.HUMANISH_BROWSER_COMMAND?.trim();
   if (!value) return null;
-  const resolved = path.isAbsolute(value) ? value : await resolveFromPath(value);
+  const resolved = path.isAbsolute(value) ? value : resolveCommandInEnvPath(value, env, platform);
   return resolved ? { executablePath: resolved, source: "env" } : null;
 }
 
-async function systemCandidates(
+function systemCandidates(
   env: Readonly<Record<string, string | undefined>>,
-): Promise<Candidate[]> {
+  platform: NodeJS.Platform,
+): Candidate[] {
   const found: Candidate[] = [];
   const push = (executablePath: string | null | undefined) => {
     if (executablePath && executablePath.trim() !== "") {
@@ -69,7 +91,7 @@ async function systemCandidates(
     }
   };
 
-  if (process.platform === "darwin") {
+  if (platform === "darwin") {
     for (const appPath of [
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
       "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -78,13 +100,14 @@ async function systemCandidates(
     ]) {
       if (existsSync(appPath)) push(appPath);
     }
-  } else if (process.platform === "win32") {
+  } else if (platform === "win32") {
     const roots = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA].filter(
       (dir): dir is string => Boolean(dir),
     );
     for (const root of roots) {
       for (const rel of [
         path.join("Google", "Chrome", "Application", "chrome.exe"),
+        path.join("Chromium", "Application", "chrome.exe"),
         path.join("Microsoft", "Edge", "Application", "msedge.exe"),
         path.join("BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
       ]) {
@@ -95,7 +118,7 @@ async function systemCandidates(
   }
 
   for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"]) {
-    push(await resolveFromPath(name));
+    push(resolveCommandInEnvPath(name, env, platform));
   }
 
   return found;
@@ -113,7 +136,7 @@ function playwrightCachedCandidate(): Candidate | null {
   return null;
 }
 
-/** Parse the Chrome or Chromium major milestone from `--version` stdout, if present. */
+/** Parse the Chrome or Chromium major milestone from version output, if present. */
 export function parseChromeMajorVersion(versionOutput: string): number | undefined {
   const match = /\b(\d{2,3})\.\d+\.\d+\.\d+\b/.exec(versionOutput);
   if (!match) return undefined;
@@ -125,21 +148,67 @@ function familyLabelOf(
   executablePath: string,
   versionOutput: string,
 ): LocalBrowserBinary["familyLabel"] {
-  const combined = `${path.basename(executablePath)} ${versionOutput}`.toLowerCase();
+  const combined = `${executablePath} ${versionOutput}`.toLowerCase();
   if (combined.includes("edge") || combined.includes("msedge")) return "edge";
   if (combined.includes("brave")) return "brave";
   if (combined.includes("chromium")) return "chromium";
   return "chrome";
 }
 
-/** Probe an executable with `--version` and return its parsed version metadata, or null. */
+function matchesRequestedBrowser(
+  binary: LocalBrowserBinary,
+  requested: StudyDesktopBrowser | undefined,
+): boolean {
+  if (requested === undefined || requested === "default") return true;
+  if (requested === "chrome") return binary.familyLabel === "chrome";
+  if (requested === "chromium") return binary.familyLabel === "chromium";
+  return false;
+}
+
+async function readWindowsProductVersion(
+  executablePath: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<string> {
+  // Windows Chrome can spawn a normal desktop window for `--version`; read file version metadata instead.
+  try {
+    const script =
+      "$p = $env:HUMANISH_PROBE_EXE; (Get-Item -LiteralPath $p).VersionInfo.ProductVersion";
+    const { stdout } = await execFileAsync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      {
+        env: { ...env, HUMANISH_PROBE_EXE: executablePath },
+        timeout: 4_000,
+        maxBuffer: 64 * 1024,
+      },
+    );
+    return stdout.trim();
+  } catch {
+    return "";
+  }
+}
+
+/** Probe a browser executable without launching a GUI session and parse version metadata. */
 export async function probeLocalBrowser(
   executablePath: string,
   source: LocalBrowserBinary["source"] = "env",
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<LocalBrowserBinary | null> {
-  if (!existsSync(executablePath)) return null;
+  if (!isExecutableFile(executablePath, platform)) return null;
+  if (platform === "win32") {
+    const version = await readWindowsProductVersion(executablePath, env);
+    const majorVersion = parseChromeMajorVersion(version);
+    return {
+      executablePath,
+      source,
+      familyLabel: familyLabelOf(executablePath, version),
+      ...(majorVersion === undefined ? {} : { majorVersion }),
+    };
+  }
   try {
     const { stdout } = await execFileAsync(executablePath, ["--version"], {
+      env,
       timeout: 5_000,
       maxBuffer: 256 * 1024,
     });
@@ -180,14 +249,20 @@ export function defaultChromeUserAgent(
   ].join(" ");
 }
 
-/** Locate a runnable local Chrome or Chromium binary with zero extra downloads when possible. */
+/**
+ * Locate a runnable local Chrome or Chromium binary matching `requestedBrowser` (`default`
+ * accepts any Chromium-family binary; `chrome` or `chromium` enforces that family).
+ */
 export async function findLocalBrowser(
   env: Readonly<Record<string, string | undefined>> = process.env,
+  requestedBrowser?: StudyDesktopBrowser,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<LocalBrowserBinary | null> {
+  if (requestedBrowser === "firefox") return null;
   const candidates: Candidate[] = [];
-  const envCandidate = await resolveEnvOverride(env);
+  const envCandidate = resolveEnvOverride(env, platform);
   if (envCandidate) candidates.push(envCandidate);
-  candidates.push(...(await systemCandidates(env)));
+  candidates.push(...systemCandidates(env, platform));
   const pwCandidate = playwrightCachedCandidate();
   if (pwCandidate) candidates.push(pwCandidate);
 
@@ -195,8 +270,13 @@ export async function findLocalBrowser(
   for (const candidate of candidates) {
     if (seen.has(candidate.executablePath)) continue;
     seen.add(candidate.executablePath);
-    const probed = await probeLocalBrowser(candidate.executablePath, candidate.source);
-    if (probed !== null) {
+    const probed = await probeLocalBrowser(
+      candidate.executablePath,
+      candidate.source,
+      env,
+      platform,
+    );
+    if (probed !== null && matchesRequestedBrowser(probed, requestedBrowser)) {
       return probed;
     }
   }

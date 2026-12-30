@@ -17,6 +17,7 @@ import {
   type LocalCdpExecutorOptions,
   type LocalCdpGeometryRead,
 } from "../../substrates/local-cdp/executor.js";
+import { LocalCdpStartupError, withClearedTimeout } from "../../substrates/local-cdp/launch.js";
 import { startLocalCapturedInbox } from "../../substrates/local/captured-inbox.js";
 import {
   inboxRecipientFor,
@@ -164,22 +165,42 @@ function createLocalCdpParticipantDesktop(
       const pointer = run.planned.limits.pointer ?? "glide";
       const timeZone = run.planned.limits.timeZone;
       const allowPublicTargets = config.policies?.allowPublicTargets === true;
-      session = await context.createExecutor(targetUrl, {
-        width: requestedWidth,
-        height: requestedHeight,
-        headless: true,
-        paced: true,
-        pointer,
-        allowPublicTargets,
-        ...(inbox ? { allowedOrigins: [inbox.url] } : {}),
-        ...(mobileEmulation === undefined ? {} : { mobileEmulation }),
-        ...(timeZone === undefined ? {} : { timeZone }),
-        ...(context.env === undefined ? {} : { env: context.env }),
-        ...(context.signal === undefined ? {} : { signal: context.signal }),
-      });
+      const requestedBrowser = config.execution?.desktop?.browser;
+      try {
+        session = await context.createExecutor(targetUrl, {
+          width: requestedWidth,
+          height: requestedHeight,
+          headless: true,
+          paced: true,
+          pointer,
+          ...(requestedBrowser === undefined ? {} : { browser: requestedBrowser }),
+          allowPublicTargets,
+          ...(inbox ? { allowedOrigins: [inbox.url] } : {}),
+          ...(mobileEmulation === undefined ? {} : { mobileEmulation }),
+          ...(timeZone === undefined ? {} : { timeZone }),
+          ...(context.env === undefined ? {} : { env: context.env }),
+          ...(context.signal === undefined ? {} : { signal: context.signal }),
+        });
+      } catch (error) {
+        if (
+          error instanceof LocalCdpStartupError &&
+          (error.cleanup.status !== "released" || !error.cleanup.userDataDirRemoved)
+        ) {
+          state.cleanupUnconfirmed = true;
+          const warning = "Local CDP browser cleanup after startup failure is unconfirmed.";
+          warnings.push(warning);
+          evidence.sandboxRelease = {
+            state: "unconfirmed",
+            warning,
+            recovery:
+              "Check for any lingering Chromium process or temporary humanish-local-cdp profile directory.",
+          };
+        }
+        throw error;
+      }
       state.sessions.push(session);
       evidence.desktopBrowser = {
-        requested: config.execution?.desktop?.browser ?? "chromium",
+        requested: requestedBrowser ?? "default",
         resolved: session.browser.familyLabel,
       };
       const geometryRead = await session.readGeometry();
@@ -209,7 +230,11 @@ function createLocalCdpParticipantDesktop(
         }
         if (!session) return;
         try {
-          const finalRead = await session.readGeometry();
+          const finalRead = await withClearedTimeout(
+            session.readGeometry(),
+            2_000,
+            "Final local CDP geometry read timed out.",
+          );
           if (finalRead.viewport !== undefined || finalRead.browserWindow !== undefined) {
             evidence.desktopGeometry = buildGeometryEvidence(
               run,
@@ -221,7 +246,7 @@ function createLocalCdpParticipantDesktop(
             );
           }
         } catch {
-          // Keep launch-time geometry when the browser closed early.
+          // Keep launch-time geometry when the browser closed early or timed out.
         }
         try {
           const closed = await session.close();

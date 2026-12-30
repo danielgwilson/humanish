@@ -1,8 +1,8 @@
-// Ephemeral Chromium launch, browser-trust URL boundary, mobile emulation, active-tab tracking
-// and leak-proof process plus userDataDir teardown for the local CDP substrate.
+// Ephemeral Chromium launch, sandboxed context lifecycle, per-hop CDP Fetch and WebSocket
+// trust fencing, mobile emulation, active-tab tracking, and identity-verified teardown.
 
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { chromium, type BrowserContext, type CDPSession, type Page } from "playwright-core";
@@ -15,7 +15,7 @@ import {
   mobileEmulationLaunchFlags,
   type MobileEmulationRequest,
 } from "../../study/mobile-emulation.js";
-import { isHttpUrl, isLoopbackUrl } from "../../study/parse/subject.js";
+import type { StudyDesktopBrowser } from "../../study/types.js";
 import {
   defaultChromeUserAgent,
   findLocalBrowser,
@@ -23,18 +23,19 @@ import {
   type LocalBrowserBinary,
 } from "./browser.js";
 import { abortableSleep } from "./pacing.js";
-
-export interface LocalCdpTrustBoundary {
-  readonly allowPublicTargets: boolean;
-  readonly appOrigin: string;
-  readonly appIsLoopback: boolean;
-  readonly allowedOrigins: ReadonlySet<string>;
-}
+import {
+  defaultHostResolver,
+  isLocalCdpRequestAllowedAsync,
+  validateLocalCdpEntryUrlAsync,
+  type HostAddressResolver,
+  type LocalCdpTrustBoundary,
+} from "./trust.js";
 
 export interface LocalCdpLaunchOptions {
   readonly width: number;
   readonly height: number;
   readonly headless: boolean;
+  readonly browser?: StudyDesktopBrowser | undefined;
   readonly executablePath?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly allowPublicTargets: boolean;
@@ -44,11 +45,24 @@ export interface LocalCdpLaunchOptions {
   readonly initialWaitMs: number;
   readonly navigationTimeoutMs: number;
   readonly signal?: AbortSignal | undefined;
+  /** Optional host resolver seam for deterministic DNS boundary tests. */
+  readonly resolveHost?: HostAddressResolver | undefined;
 }
 
 export interface LocalCdpCloseResult {
   readonly status: "released" | "failed";
   readonly userDataDirRemoved: boolean;
+}
+
+/** Startup error carrying the teardown result so callers never drop unconfirmed cleanup. */
+export class LocalCdpStartupError extends Error {
+  readonly cleanup: LocalCdpCloseResult;
+
+  constructor(message: string, cleanup: LocalCdpCloseResult, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "LocalCdpStartupError";
+    this.cleanup = cleanup;
+  }
 }
 
 export interface LaunchedLocalCdpBrowser {
@@ -61,144 +75,51 @@ export interface LaunchedLocalCdpBrowser {
   close(): Promise<LocalCdpCloseResult>;
 }
 
-function normalizeHost(hostname: string): string {
-  return hostname.replace(/^\[|\]$/g, "").toLowerCase();
+interface ProfileIdentity {
+  readonly dev: number | bigint;
+  readonly ino: number | bigint;
 }
 
-/** True when `hostname` is a link-local address (including cloud metadata 169.254.169.254). */
-function isLinkLocalHost(hostname: string): boolean {
-  const host = normalizeHost(hostname);
-  if (host.startsWith("fe80:") || host.startsWith("::ffff:169.254.")) return true;
-  if (host === "metadata.google.internal") return true;
-  const parts = host.split(".").map(Number);
-  return (
-    parts.length === 4 &&
-    parts.every((part) => Number.isInteger(part) && part >= 0 && part <= 255) &&
-    parts[0] === 169 &&
-    parts[1] === 254
-  );
-}
+const TEARDOWN_BUDGET_MS = 5_000;
 
-/** True when `hostname` is a loopback, link-local, or private network address on the host. */
-export function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const host = normalizeHost(hostname);
-  if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host === "::1" ||
-    host === "::" ||
-    host.startsWith("fc") ||
-    host.startsWith("fd") ||
-    isLinkLocalHost(host)
-  ) {
-    return true;
+/** Race a promise against a deadline and always clear the timer on settlement. */
+export async function withClearedTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  message: string,
+): Promise<T> {
+  if (timeoutMs <= 0) {
+    void promise.catch(() => {});
+    throw new Error(message);
   }
-  const v4 = host.startsWith("::ffff:") ? host.slice("::ffff:".length) : host;
-  const parts = v4.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255))
-    return false;
-  const [a, b] = parts as [number, number, number, number];
-  return (
-    a === 0 ||
-    a === 127 ||
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 169 && b === 254)
-  );
-}
-
-/** Validate the entry URL before creating a profile directory or launching Chromium. */
-export function validateLocalCdpEntryUrl(
-  appUrl: string,
-  allowPublicTargets: boolean,
-  extraAllowedOrigins: readonly string[] = [],
-): LocalCdpTrustBoundary {
-  if (!isHttpUrl(appUrl)) {
-    throw new Error("Local CDP target URL must be a valid http(s) URL without credentials.");
-  }
-  const parsed = new URL(appUrl);
-  if (parsed.username !== "" || parsed.password !== "") {
-    throw new Error("Local CDP target URL must not contain embedded credentials.");
-  }
-  const appIsLoopback = isLoopbackUrl(appUrl);
-  if (!allowPublicTargets && !appIsLoopback) {
-    throw new Error(
-      "Local CDP targets must be loopback (localhost, 127.0.0.1 or ::1) unless policies.allowPublicTargets is enabled.",
-    );
-  }
-  if (!appIsLoopback && isPrivateOrLoopbackHost(parsed.hostname)) {
-    throw new Error(
-      "Local CDP public targets may not point at private network or link-local addresses.",
-    );
-  }
-  const allowedOrigins = new Set<string>([parsed.origin]);
-  for (const candidate of extraAllowedOrigins) {
-    if (!isHttpUrl(candidate)) continue;
-    const originUrl = new URL(candidate);
-    if (originUrl.username === "" && originUrl.password === "") {
-      allowedOrigins.add(originUrl.origin);
-    }
-  }
-  return {
-    allowPublicTargets,
-    appOrigin: parsed.origin,
-    appIsLoopback,
-    allowedOrigins,
-  };
-}
-
-/**
- * Browser-trust request policy for local CDP runs:
- * - Blocks non-HTTP(S) schemes such as file://, chrome://, devtools:// and ftp://.
- * - Blocks embedded credentials and cloud metadata / link-local hosts.
- * - In loopback-only mode, restricts document navigations to loopback and declared allowed origins.
- * - Against a public target, blocks requests from reaching the developer's host loopback or
- *   private network unless explicitly listed in allowedOrigins (such as a local captured inbox).
- */
-export function isLocalCdpRequestAllowed(
-  reqUrl: string,
-  isNavigation: boolean,
-  boundary: LocalCdpTrustBoundary,
-): boolean {
-  if (reqUrl === "about:blank") return true;
-  if (!isNavigation && (reqUrl.startsWith("data:") || reqUrl.startsWith("blob:"))) {
-    return true;
-  }
-  let parsed: URL;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    parsed = new URL(reqUrl);
-  } catch {
-    return false;
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-  if (parsed.username !== "" || parsed.password !== "") return false;
-  if (boundary.allowedOrigins.has(parsed.origin)) return true;
-  if (isLinkLocalHost(parsed.hostname)) return false;
-
-  if (!boundary.allowPublicTargets) {
-    if (isNavigation) return isLoopbackUrl(reqUrl);
-    return isLoopbackUrl(reqUrl) || !isPrivateOrLoopbackHost(parsed.hostname);
-  }
-  if (!boundary.appIsLoopback && isPrivateOrLoopbackHost(parsed.hostname)) {
-    return false;
-  }
-  return true;
 }
 
 async function resolveLaunchBinary(options: LocalCdpLaunchOptions): Promise<LocalBrowserBinary> {
+  const env = options.env ?? process.env;
   if (options.executablePath) {
-    const probed = await probeLocalBrowser(options.executablePath, "env");
+    const probed = await probeLocalBrowser(options.executablePath, "env", env);
     if (probed) return probed;
     throw new Error(
       `Configured Chrome or Chromium executable could not be run: ${options.executablePath}`,
     );
   }
-  const found = await findLocalBrowser(options.env);
+  const found = await findLocalBrowser(env, options.browser);
   if (found) return found;
+  const requested =
+    options.browser && options.browser !== "default" ? options.browser : "Chrome or Chromium";
   throw new Error(
-    "No local Chrome or Chromium binary was found for execution.target: local-cdp. Install Chrome or Chromium, run `npx playwright-core install chromium`, or set HUMANISH_BROWSER_COMMAND.",
+    `No local ${requested} binary was found for execution.target: local-cdp. Install ${requested}, run \`npx playwright-core install chromium\`, or set HUMANISH_BROWSER_COMMAND.`,
   );
 }
 
@@ -228,14 +149,71 @@ async function applyEmulationToSession(
   return applied;
 }
 
-async function removeUserDataDir(userDataDir: string): Promise<boolean> {
+/**
+ * Install per-hop CDP Fetch request fencing on one page session. Unlike Playwright's
+ * `context.route`, CDP Fetch fires before every HTTP redirect hop as well as initial requests.
+ */
+async function attachFetchBoundary(
+  cdp: CDPSession,
+  boundary: LocalCdpTrustBoundary,
+  resolveHost: HostAddressResolver,
+): Promise<void> {
+  await cdp.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
+  await cdp.send("Fetch.enable", {
+    patterns: [{ urlPattern: "*", requestStage: "Request" }],
+  });
+  cdp.on("Fetch.requestPaused", (event) => {
+    void (async () => {
+      const isNavigation = event.resourceType === "Document";
+      const allowed = await isLocalCdpRequestAllowedAsync(
+        event.request.url,
+        isNavigation,
+        boundary,
+        resolveHost,
+      ).catch(() => false);
+      if (allowed) {
+        await cdp.send("Fetch.continueRequest", { requestId: event.requestId }).catch(() => {});
+      } else {
+        await cdp
+          .send("Fetch.failRequest", {
+            requestId: event.requestId,
+            errorReason: "BlockedByClient",
+          })
+          .catch(() => {});
+      }
+    })();
+  });
+}
+
+/** Remove `userDataDir` only after confirming its filesystem identity still matches creation. */
+export async function removeOwnedUserDataDir(
+  userDataDir: string,
+  expected: ProfileIdentity,
+  deadlineMs: number,
+): Promise<boolean> {
   for (let attempt = 0; attempt < 4; attempt += 1) {
+    let current;
+    try {
+      current = await lstat(userDataDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      return false;
+    }
+    if (
+      current.isSymbolicLink() ||
+      !current.isDirectory() ||
+      current.dev !== expected.dev ||
+      current.ino !== expected.ino
+    ) {
+      return false;
+    }
     try {
       await rm(userDataDir, { recursive: true, force: true });
     } catch {
       // Retry briefly while Chromium releases profile lock files.
     }
     if (!existsSync(userDataDir)) return true;
+    if (Date.now() >= deadlineMs) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return !existsSync(userDataDir);
@@ -248,7 +226,6 @@ function buildChromeArgs(options: LocalCdpLaunchOptions): string[] {
     ...CHROMIUM_EVIDENCE_HYGIENE_FLAGS,
     ...mobileEmulationLaunchFlags(options.mobileEmulation),
     "--disable-dev-shm-usage",
-    ...(process.platform === "linux" ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
   ];
 }
 
@@ -282,95 +259,207 @@ async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Prom
   });
 }
 
-function trackContextPages(
-  context: BrowserContext,
-  sessions: Map<Page, CDPSession>,
-  mobileEmulation: MobileEmulationRequest | undefined,
-  onActive: (page: Page, cdp: CDPSession) => void,
-): void {
+interface ActiveTargetTracker {
+  readonly context: BrowserContext;
+  readonly sessions: Map<Page, CDPSession>;
+  currentPage: Page | undefined;
+  currentCdp: CDPSession | undefined;
+}
+
+function bindPageLifecycle(tracker: ActiveTargetTracker, page: Page, cdp: CDPSession): void {
+  tracker.sessions.set(page, cdp);
+  tracker.currentPage = page;
+  tracker.currentCdp = cdp;
+  page.on("close", () => {
+    tracker.sessions.delete(page);
+    // Preserve the active tab when a background popup closes.
+    if (tracker.currentPage !== page) return;
+    const fallback = tracker.context.pages().find((candidate) => !candidate.isClosed());
+    tracker.currentPage = fallback;
+    tracker.currentCdp = fallback ? tracker.sessions.get(fallback) : undefined;
+  });
+}
+
+async function wireContextBoundaries(args: {
+  readonly context: BrowserContext;
+  readonly sessions: Map<Page, CDPSession>;
+  readonly boundary: LocalCdpTrustBoundary;
+  readonly resolveHost: HostAddressResolver;
+  readonly mobileEmulation: MobileEmulationRequest | undefined;
+}): Promise<{
+  readonly page: Page;
+  readonly mobileAppliedMethods: readonly string[];
+  readonly tracker: ActiveTargetTracker;
+}> {
+  const { context, sessions, boundary, resolveHost, mobileEmulation } = args;
+  await context.routeWebSocket("**/*", async (ws) => {
+    const allowed = await isLocalCdpRequestAllowedAsync(
+      ws.url(),
+      false,
+      boundary,
+      resolveHost,
+    ).catch(() => false);
+    if (allowed) {
+      ws.connectToServer();
+    } else {
+      await ws.close({ code: 1008, reason: "blocked by local-cdp trust boundary" }).catch(() => {});
+    }
+  });
+
+  const tracker: ActiveTargetTracker = {
+    context,
+    sessions,
+    currentPage: undefined,
+    currentCdp: undefined,
+  };
+  const page = context.pages()[0] ?? (await context.newPage());
+  const cdp = await context.newCDPSession(page);
+  await attachFetchBoundary(cdp, boundary, resolveHost);
+  const mobileAppliedMethods = await applyEmulationToSession(cdp, mobileEmulation);
+  bindPageLifecycle(tracker, page, cdp);
+
   context.on("page", (newPage) => {
     void (async () => {
       try {
         const newCdp = await context.newCDPSession(newPage);
-        sessions.set(newPage, newCdp);
+        await attachFetchBoundary(newCdp, boundary, resolveHost);
         await applyEmulationToSession(newCdp, mobileEmulation);
-        onActive(newPage, newCdp);
-        newPage.on("close", () => {
-          sessions.delete(newPage);
-          const fallback = context.pages().find((candidate) => !candidate.isClosed());
-          const fallbackCdp = fallback ? sessions.get(fallback) : undefined;
-          if (fallback && fallbackCdp) onActive(fallback, fallbackCdp);
-        });
+        bindPageLifecycle(tracker, newPage, newCdp);
+        const initialUrl = newPage.url();
+        if (initialUrl && initialUrl !== "about:blank") {
+          const allowed = await isLocalCdpRequestAllowedAsync(
+            initialUrl,
+            true,
+            boundary,
+            resolveHost,
+          ).catch(() => false);
+          if (!allowed && !newPage.isClosed()) {
+            await newPage.close().catch(() => {});
+          }
+        }
       } catch {
         // Ignore teardown races on short-lived popups.
       }
     })();
   });
+
+  return { page, mobileAppliedMethods, tracker };
+}
+
+interface TeardownState {
+  context: BrowserContext | undefined;
+  launchPromise: Promise<BrowserContext> | undefined;
+  closeRequested: boolean;
+  readonly sessions: Map<Page, CDPSession>;
+  readonly userDataDir: string;
+  readonly profileIdentity: ProfileIdentity;
+  readonly signal: AbortSignal | undefined;
+  readonly onSignalAbort: () => void;
+}
+
+async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseResult> {
+  state.closeRequested = true;
+  state.signal?.removeEventListener("abort", state.onSignalAbort);
+  const deadline = Date.now() + TEARDOWN_BUDGET_MS;
+  const remaining = () => Math.max(0, deadline - Date.now());
+
+  if (!state.context && state.launchPromise) {
+    try {
+      state.context = await withClearedTimeout(
+        state.launchPromise,
+        remaining(),
+        "Timed out waiting for Chromium launch to settle during teardown.",
+      );
+    } catch {
+      // Launch rejected or outlived the teardown deadline; late resolution closes itself below.
+    }
+  }
+
+  let browserClosed = state.context !== undefined || state.launchPromise === undefined;
+  if (state.sessions.size > 0) {
+    const detachAll = Promise.allSettled(
+      [...state.sessions.values()].map((session) => session.detach().catch(() => {})),
+    );
+    await withClearedTimeout(detachAll, remaining(), "CDP session detach timed out.").catch(
+      () => {},
+    );
+    state.sessions.clear();
+  }
+
+  if (state.context) {
+    const browser = state.context.browser();
+    try {
+      await withClearedTimeout(
+        state.context.close(),
+        remaining(),
+        "Local CDP browser close timed out.",
+      );
+      browserClosed = !(browser?.isConnected() ?? false);
+    } catch {
+      browserClosed = false;
+    }
+    if (browser?.isConnected()) {
+      await withClearedTimeout(
+        browser.close(),
+        remaining(),
+        "Local CDP fallback browser close timed out.",
+      ).catch(() => {});
+      browserClosed = !browser.isConnected();
+    }
+  }
+
+  const userDataDirRemoved = await removeOwnedUserDataDir(
+    state.userDataDir,
+    state.profileIdentity,
+    deadline,
+  );
+  return {
+    status: browserClosed && userDataDirRemoved ? "released" : "failed",
+    userDataDirRemoved,
+  };
 }
 
 /**
- * Launch an isolated local Chrome or Chromium context with an ephemeral userDataDir,
- * non-webdriver flags, matching viewport and screen geometry, optional mobile emulation,
- * and idempotent cleanup wired to AbortSignal.
+ * Launch an isolated sandboxed local Chrome or Chromium context with an ephemeral userDataDir,
+ * non-webdriver flags, matching viewport and screen geometry, per-hop CDP Fetch and WebSocket
+ * trust fencing, optional mobile emulation, and bounded idempotent teardown wired to AbortSignal.
  */
 export async function launchLocalCdpBrowser(
   appUrl: string,
   options: LocalCdpLaunchOptions,
 ): Promise<LaunchedLocalCdpBrowser> {
   options.signal?.throwIfAborted();
-  const boundary = validateLocalCdpEntryUrl(
+  const resolveHost = options.resolveHost ?? defaultHostResolver;
+  const boundary = await validateLocalCdpEntryUrlAsync(
     appUrl,
     options.allowPublicTargets,
     options.allowedOrigins,
+    resolveHost,
   );
   const binary = await resolveLaunchBinary(options);
   options.signal?.throwIfAborted();
 
   const bootStart = performance.now();
   const userDataDir = await mkdtemp(path.join(tmpdir(), "humanish-local-cdp-"));
-  let context: BrowserContext | undefined;
-  const sessions = new Map<Page, CDPSession>();
-  let currentPage: Page | undefined;
-  let currentCdp: CDPSession | undefined;
+  const stat = await lstat(userDataDir);
   let closing: Promise<LocalCdpCloseResult> | undefined;
 
   const onSignalAbort = () => {
     void close();
   };
+  const teardownState: TeardownState = {
+    context: undefined,
+    launchPromise: undefined,
+    closeRequested: false,
+    sessions: new Map<Page, CDPSession>(),
+    userDataDir,
+    profileIdentity: { dev: stat.dev, ino: stat.ino },
+    signal: options.signal,
+    onSignalAbort,
+  };
 
-  async function close(): Promise<LocalCdpCloseResult> {
-    if (closing) return closing;
-    closing = (async () => {
-      options.signal?.removeEventListener("abort", onSignalAbort);
-      const detachAll = [...sessions.values()].map((session) => session.detach().catch(() => {}));
-      await Promise.allSettled(detachAll);
-      sessions.clear();
-      let browserClosed = true;
-      if (context) {
-        const browser = context.browser();
-        try {
-          await Promise.race([
-            context.close(),
-            new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error("Local CDP browser close timed out.")), 5_000),
-            ),
-          ]);
-        } catch {
-          browserClosed = false;
-          await browser?.close().catch(() => {});
-        }
-        if (browser?.isConnected()) {
-          await browser.close().catch(() => {});
-          browserClosed = !browser.isConnected();
-        }
-      }
-      const userDataDirRemoved = await removeUserDataDir(userDataDir);
-      return {
-        status: browserClosed && userDataDirRemoved ? "released" : "failed",
-        userDataDirRemoved,
-      };
-    })();
-    return closing;
+  function close(): Promise<LocalCdpCloseResult> {
+    return (closing ??= runBoundedTeardown(teardownState));
   }
 
   try {
@@ -379,43 +468,51 @@ export async function launchLocalCdpBrowser(
 
     const userAgent =
       options.mobileEmulation?.userAgent ?? defaultChromeUserAgent(binary.majorVersion);
-    context = await raceWithAbort(
-      chromium.launchPersistentContext(userDataDir, {
-        headless: options.headless,
-        executablePath: binary.executablePath,
-        ignoreDefaultArgs: ["--enable-automation"],
-        args: buildChromeArgs(options),
-        viewport: { width: options.width, height: options.height },
-        screen: { width: options.width, height: options.height },
-        deviceScaleFactor: options.mobileEmulation?.deviceScaleFactor ?? 1,
-        isMobile: options.mobileEmulation !== undefined,
-        hasTouch: options.mobileEmulation?.touch === true,
-        userAgent,
-        ...(options.timeZone === undefined ? {} : { timezoneId: options.timeZone }),
-      }),
-      options.signal,
+    const launchPromise = chromium.launchPersistentContext(userDataDir, {
+      headless: options.headless,
+      executablePath: binary.executablePath,
+      chromiumSandbox: true,
+      serviceWorkers: "block",
+      ignoreDefaultArgs: ["--enable-automation"],
+      args: buildChromeArgs(options),
+      viewport: { width: options.width, height: options.height },
+      screen: { width: options.width, height: options.height },
+      deviceScaleFactor: options.mobileEmulation?.deviceScaleFactor ?? 1,
+      isMobile: options.mobileEmulation !== undefined,
+      hasTouch: options.mobileEmulation?.touch === true,
+      userAgent,
+      timezoneId: options.timeZone ?? "UTC",
+    });
+    teardownState.launchPromise = launchPromise;
+    // Close any late-resolving context if abort/teardown won the race before launch finished.
+    void launchPromise.then(
+      (lateContext) => {
+        if (teardownState.closeRequested && teardownState.context !== lateContext) {
+          void lateContext
+            .close()
+            .catch(() => {})
+            .finally(() => {
+              void removeOwnedUserDataDir(
+                userDataDir,
+                teardownState.profileIdentity,
+                Date.now() + 2_000,
+              ).catch(() => {});
+            });
+        }
+      },
+      () => {},
     );
+
+    const context = await raceWithAbort(launchPromise, options.signal);
+    teardownState.context = context;
     options.signal?.addEventListener("abort", onSignalAbort, { once: true });
 
-    await context.route("**/*", async (route) => {
-      const request = route.request();
-      if (isLocalCdpRequestAllowed(request.url(), request.isNavigationRequest(), boundary)) {
-        await route.continue();
-      } else {
-        await route.abort("blockedbyclient");
-      }
-    });
-
-    const page = context.pages()[0] ?? (await context.newPage());
-    const cdp = await context.newCDPSession(page);
-    sessions.set(page, cdp);
-    currentPage = page;
-    currentCdp = cdp;
-
-    const mobileAppliedMethods = await applyEmulationToSession(cdp, options.mobileEmulation);
-    trackContextPages(context, sessions, options.mobileEmulation, (nextPage, nextCdp) => {
-      currentPage = nextPage;
-      currentCdp = nextCdp;
+    const { page, mobileAppliedMethods, tracker } = await wireContextBoundaries({
+      context,
+      sessions: teardownState.sessions,
+      boundary,
+      resolveHost,
+      mobileEmulation: options.mobileEmulation,
     });
 
     await raceWithAbort(
@@ -437,21 +534,25 @@ export async function launchLocalCdpBrowser(
       bootMs,
       mobileAppliedMethods,
       activeTarget() {
-        if (!currentPage || !currentCdp || currentPage.isClosed()) {
-          const fallback = context?.pages().find((candidate) => !candidate.isClosed());
-          const fallbackCdp = fallback ? sessions.get(fallback) : undefined;
+        if (!tracker.currentPage || !tracker.currentCdp || tracker.currentPage.isClosed()) {
+          const fallback = context.pages().find((candidate) => !candidate.isClosed());
+          const fallbackCdp = fallback ? teardownState.sessions.get(fallback) : undefined;
           if (!fallback || !fallbackCdp) {
             throw new Error("Local CDP browser has no open page.");
           }
-          currentPage = fallback;
-          currentCdp = fallbackCdp;
+          tracker.currentPage = fallback;
+          tracker.currentCdp = fallbackCdp;
         }
-        return { page: currentPage, cdp: currentCdp };
+        return { page: tracker.currentPage, cdp: tracker.currentCdp };
       },
       close,
     };
   } catch (error) {
-    await close();
+    const cleanup = await close();
+    const detail = error instanceof Error ? error.message : String(error);
+    if (cleanup.status !== "released" || !cleanup.userDataDirRemoved) {
+      throw new LocalCdpStartupError(detail, cleanup, error);
+    }
     throw error;
   }
 }

@@ -403,9 +403,11 @@ async function localCdpBrowserChecks(
   args: StudySetupCheckArgs,
 ): Promise<{ checks: Check[]; next?: string }> {
   const checks: Check[] = [];
-  const binary = await findLocalBrowser(args.env);
-  const missingMessage =
-    "No local Chrome or Chromium binary was found. Install Chrome or Chromium, run `npx playwright-core install chromium`, or set HUMANISH_BROWSER_COMMAND.";
+  const requestedBrowser = config.execution?.desktop?.browser;
+  const binary = await findLocalBrowser(args.env, requestedBrowser);
+  const label =
+    requestedBrowser && requestedBrowser !== "default" ? requestedBrowser : "Chrome or Chromium";
+  const missingMessage = `No local ${label} binary was found. Install ${label}, run \`npx playwright-core install chromium\`, or set HUMANISH_BROWSER_COMMAND.`;
   checks.push({
     name: "local CDP browser",
     ok: binary !== null,

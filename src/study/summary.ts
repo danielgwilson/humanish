@@ -26,7 +26,7 @@ import {
 } from "../actors/computer-use/openai-provider.js";
 import { inspectStudyManifest } from "./discover.js";
 import { computerUseParticipantCount, isComputerUseComposition } from "./routing.js";
-import type { StudyConfig } from "./types.js";
+import type { StudyConfig, StudyDesktopBrowser } from "./types.js";
 import type { StudyRoute } from "./routing.js";
 import { actorParticipantModel } from "../actors/computer-use/models.js";
 import { probeKeySources, type KeyResolutionDeps } from "../keys/key-resolution.js";
@@ -226,7 +226,7 @@ export async function readStudySummary(
             inspected.config.execution?.desktop?.recording !== undefined,
         })
       : options.checkKeys === true && isLocalCdpStudy(inspected.config)
-        ? await localCdpSummaryRuntime(options.env)
+        ? await localCdpSummaryRuntime(options.env, inspected.config.execution?.desktop?.browser)
         : undefined;
   const participantReadiness =
     options.checkKeys === true &&
@@ -280,14 +280,16 @@ function defaultModelOf(actor: StudyConfig["actor"], route: StudyRoute | undefin
 
 async function localCdpSummaryRuntime(
   env: NodeJS.ProcessEnv | undefined,
+  requestedBrowser: StudyDesktopBrowser | undefined,
 ): Promise<Pick<LocalRuntimeStatus, "ok" | "installed" | "message">> {
-  const binary = await findLocalBrowser(env ?? process.env);
+  const binary = await findLocalBrowser(env ?? process.env, requestedBrowser);
   if (binary === null) {
+    const label =
+      requestedBrowser && requestedBrowser !== "default" ? requestedBrowser : "Chrome or Chromium";
     return {
       ok: false,
       installed: false,
-      message:
-        "No local Chrome or Chromium binary was found. Install Chrome or Chromium or set HUMANISH_BROWSER_COMMAND.",
+      message: `No local ${label} binary was found. Install ${label} or set HUMANISH_BROWSER_COMMAND.`,
     };
   }
   return {
