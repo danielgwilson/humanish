@@ -554,6 +554,7 @@ export function applyLiveServerMessage(
     if (parsed.turnComplete) {
       state.currentTurnCompleted = true;
       ctx.flushTranscript(atMs);
+      ctx.onActivity();
       const notify = state.turnCompleteNotify;
       state.turnCompleteNotify = null;
       notify?.();

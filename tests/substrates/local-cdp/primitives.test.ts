@@ -151,6 +151,15 @@ describe("local CDP pacing primitives, drag interpolation and glide timing", () 
     expect(first).toBe(pacedCharDelayMs("a", 0));
     expect(first).toBeGreaterThanOrEqual(75);
     expect(first).toBeLessThanOrEqual(125);
+    const letterDelays = Array.from({ length: 37 }, (_, i) => pacedCharDelayMs("a", i));
+    expect(Math.min(...letterDelays)).toBe(75);
+    expect(Math.max(...letterDelays)).toBe(110);
+    expect(new Set(letterDelays.slice(0, 10)).size).toBeGreaterThan(5);
+    const spaceDelays = Array.from({ length: 37 }, (_, i) => pacedCharDelayMs(" ", i));
+    expect(Math.min(...spaceDelays)).toBe(90);
+    expect(Math.max(...spaceDelays)).toBe(125);
+    const newlineDelays = Array.from({ length: 37 }, (_, i) => pacedCharDelayMs("\n", i));
+    expect(Math.max(...newlineDelays)).toBe(125);
     expect(normalizePlaywrightKey("ctrl")).toBe("Control");
     expect(normalizePlaywrightKey("cmd")).toBe("Meta");
     expect(normalizePlaywrightKey("esc")).toBe("Escape");

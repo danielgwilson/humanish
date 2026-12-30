@@ -40,10 +40,10 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
-/** Deterministic per-character typing cadence in ms (roughly 95 to 130 words per minute). */
+/** Deterministic per-character typing cadence in ms (75 to 125 ms per keystroke). */
 export function pacedCharDelayMs(char: string, index: number): number {
   const base = char === " " ? 108 : char === "\n" ? 118 : 92;
-  const jitter = ((char.charCodeAt(0) * 13 + index * 7) % 35) - 17;
+  const jitter = ((char.charCodeAt(0) * 13 + index * 7) % 37) - 18;
   return Math.max(75, Math.min(125, base + jitter));
 }
 

@@ -1925,6 +1925,13 @@ usage is known or bounded:
   request is sent again only when the estimate with that charge stays within
   `maxUsd` and the study budget. Otherwise the session ends `budget_reached`
   with the crossed threshold, and the reason counts the booked worst case.
+- A streaming provider (`gemini-live-1`) may execute up to 12 consecutive
+  chained tool-call batches marked `providerRequestPending` inside one open
+  server turn before combined `usageMetadata` arrives. Spend thresholds are
+  evaluated as soon as that combined usage lands, so one open chain of up to
+  12 batches can run before the next spend check; the 13th pending batch
+  without usage fails closed with `stopCause: usage_unreported`, and closing
+  mid-chain marks `interactionUsageIncomplete: true`.
 - Without `maxOutputTokens` a lost request has no bound, so it is not sent
   again: the session stops with `stopCause: usage_unreported`.
 
