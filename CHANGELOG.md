@@ -9,10 +9,11 @@ The Unreleased section holds the full notes for the next version until it is tag
 ## Unreleased
 
 - The Codex app-server protocol check now intersects sibling `anyOf` and `oneOf` schemas,
-  enforces `additionalProperties` across schema intersections, checks `oneOf` exclusivity on sent
-  requests and replies, and scopes nested sent-field checks to matching union branches. Codex CLI
-  0.180.0's union `item/tool/call` reply schema now passes launch checks while newly required
-  fields, split branches and conflicting `oneOf` schemas are still refused.
+  enforces `additionalProperties` across schema intersections, scopes nested sent-field checks to
+  matching union branches, and validates sent payload witnesses directly against the raw schema for
+  deep branch splits and `oneOf` conflicts. Codex CLI 0.180.0's union `item/tool/call` reply schema
+  now passes launch checks while newly required fields, split branches and conflicting `oneOf`
+  schemas are still refused.
 - The closing-line directive for computer-use and shared-world participants now defines
   `REACHED THE GOAL.` (clean completion without a blocking defect or workaround where the
   participant would keep using the app), `DID NOT REACH THE GOAL.` (a defect, lost work or repeated

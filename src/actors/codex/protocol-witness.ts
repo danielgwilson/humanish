@@ -138,7 +138,7 @@ function evalOwnSchema(
     if (own.items === undefined) return { possible: true, certain: !hasUnmodeled, conflict: false };
     let certain = !hasUnmodeled;
     for (const item of witness.items) {
-      const state = evalSchema(schema, own.items as Schema, item, seen);
+      const state = evalSchema(schema, own.items as Schema, item, new Set());
       if (!state.possible) return state;
       certain = certain && state.certain;
     }
@@ -151,13 +151,13 @@ function evalOwnSchema(
   const props = record(own.properties);
   for (const [name, value] of witness.props) {
     if (Object.hasOwn(props, name)) {
-      const state = evalSchema(schema, props[name] as Schema, value, seen);
+      const state = evalSchema(schema, props[name] as Schema, value, new Set());
       if (!state.possible) return state;
       certain = certain && state.certain;
     } else if (own.additionalProperties === false) {
       return NO_MATCH;
     } else if (typeof own.additionalProperties === "object" && own.additionalProperties !== null) {
-      const state = evalSchema(schema, own.additionalProperties as Schema, value, seen);
+      const state = evalSchema(schema, own.additionalProperties as Schema, value, new Set());
       if (!state.possible) return state;
       certain = certain && state.certain;
     }
@@ -184,7 +184,46 @@ function evalSchema(
   delete own.anyOf;
   delete own.oneOf;
   const ownState = evalOwnSchema(schema, own, witness, seen);
-  return combineEvaluations(ownState, node, (branch) => evalSchema(schema, branch, witness, seen));
+  const combined = combineEvaluations(ownState, node, (branch) =>
+    evalSchema(schema, branch, witness, seen),
+  );
+  // If an unpinned scalar witness only matches finite const/enum branches of a oneOf, verify at
+  // least one concrete value in their union satisfies the oneOf uniquely.
+  if (
+    combined.possible &&
+    witness.kind === "any" &&
+    witness.type !== "any" &&
+    list(node.oneOf).length > 1
+  ) {
+    const branches = list(node.oneOf);
+    const finiteLists = branches.map((branch) => {
+      const alts = alternatives(schema, branch as Schema, seen);
+      if (alts.length === 0) return undefined;
+      const values: ProtocolValue[] = [];
+      for (const alt of alts) {
+        if (typeof alt !== "object") return undefined;
+        const fixed = fixedValues(alt);
+        if (fixed === undefined) return undefined;
+        for (const item of fixed)
+          if (typeof item === "string" || typeof item === "boolean" || item === null)
+            values.push(item);
+      }
+      return values;
+    });
+    if (finiteLists.every((values) => values !== undefined)) {
+      const candidates = [...new Set(finiteLists.flat())].filter((item) =>
+        accepts(new Set([witness.type as ProtocolPrimitive]), kindOf(item) as ProtocolPrimitive),
+      );
+      if (
+        candidates.length > 0 &&
+        !candidates.some(
+          (value) => evalSchema(schema, node, { kind: "concrete", value }, seen).possible,
+        )
+      )
+        return CONFLICT;
+    }
+  }
+  return combined;
 }
 
 function scalarWitnesses(rule: ProtocolSentField): Witness[] {
@@ -210,8 +249,9 @@ function cartesian<T>(lists: readonly (readonly T[])[]): T[][] {
     for (const prefix of acc) {
       for (const choice of choices) {
         next.push([...prefix, choice]);
-        if (next.length >= MAX_WITNESSES) return next;
+        if (next.length >= MAX_WITNESSES) break;
       }
+      if (next.length >= MAX_WITNESSES) break;
     }
     acc = next;
   }
@@ -225,6 +265,17 @@ function buildWitnesses(
   fixedProps?: ReadonlyMap<string, ProtocolValue>,
 ): Witness[] {
   const self = rules.find((rule) => rule.path === prefix);
+  const nonContainerVariants = (container: "array" | "object"): Witness[] => {
+    if (self === undefined) return [];
+    const others = self.sends.filter((type) => type !== container);
+    const otherExpects = (self.expects ?? []).filter((value) => kindOf(value) !== container);
+    if (others.length === 0 && otherExpects.length === 0) return [];
+    return scalarWitnesses({
+      path: self.path,
+      sends: others,
+      ...(otherExpects.length > 0 ? { expects: otherExpects } : {}),
+    });
+  };
   const arrayPrefix = `${prefix}[]`;
   const hasArrayChildren = rules.some(
     (rule) => rule.path === arrayPrefix || rule.path.startsWith(`${arrayPrefix}.`),
@@ -238,17 +289,18 @@ function buildWitnesses(
       const match = branchRegex.exec(rule.path);
       if (match) branches.set(`${match[1]}=${match[2]}`, [match[1]!, match[2]!]);
     }
-    if (branches.size > 0) {
-      const itemGroups = [...branches.values()].map(([disc, val]) =>
-        buildWitnesses(`${arrayPrefix}.{${disc}=${val}}`, rules, new Map([[disc, val]])),
-      );
-      return cartesian(itemGroups).map((items) => ({ kind: "array", items }));
-    }
-    const itemVariants = buildWitnesses(arrayPrefix, rules);
-    return itemVariants.map((item) => ({ kind: "array", items: [item] }));
+    const arrayWitnesses: Witness[] =
+      branches.size > 0
+        ? cartesian(
+            [...branches.values()].map(([disc, val]) =>
+              buildWitnesses(`${arrayPrefix}.{${disc}=${val}}`, rules, new Map([[disc, val]])),
+            ),
+          ).map((items) => ({ kind: "array", items }))
+        : buildWitnesses(arrayPrefix, rules).map((item) => ({ kind: "array", items: [item] }));
+    return [...arrayWitnesses, ...nonContainerVariants("array")];
   }
   if (self?.fields !== undefined) {
-    const fieldNames = self.fields;
+    const fieldNames = [...new Set([...self.fields, ...(fixedProps?.keys() ?? [])])];
     const fieldVariants = fieldNames.map((field): Witness[] => {
       if (fixedProps?.has(field)) return [{ kind: "concrete", value: fixedProps.get(field)! }];
       const childPath = prefix === "" ? field : `${prefix}.${field}`;
@@ -260,10 +312,11 @@ function buildWitnesses(
       );
       return hasChild ? buildWitnesses(childPath, rules) : [{ kind: "any", type: "any" }];
     });
-    return cartesian(fieldVariants).map((values) => ({
+    const objectWitnesses: Witness[] = cartesian(fieldVariants).map((values) => ({
       kind: "object",
       props: new Map(fieldNames.map((name, index) => [name, values[index]!])),
     }));
+    return [...objectWitnesses, ...nonContainerVariants("object")];
   }
   if (self !== undefined) return scalarWitnesses(self);
   return [{ kind: "any", type: "any" }];

@@ -218,7 +218,11 @@ function intersect(a: Schema, b: Schema): Schema {
     for (const name of new Set([...Object.keys(aProps ?? {}), ...Object.keys(bProps ?? {})])) {
       const inA = aProps !== undefined && Object.hasOwn(aProps, name);
       const inB = bProps !== undefined && Object.hasOwn(bProps, name);
-      if (inA && inB) merged[name] = { allOf: [aProps[name], bProps[name]] };
+      if (inA && inB)
+        merged[name] =
+          aProps[name] === false || bProps[name] === false
+            ? false
+            : { allOf: [aProps[name], bProps[name]] };
       else if (inA) merged[name] = restrictByAdditional(aProps[name], right.additionalProperties);
       else merged[name] = restrictByAdditional(bProps![name], left.additionalProperties);
     }

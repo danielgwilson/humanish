@@ -4,6 +4,7 @@
 import type {
   ProtocolContract,
   ProtocolFieldRule,
+  ProtocolPrimitive,
   ProtocolSentField,
   ProtocolValue,
 } from "./protocol-contract.js";
@@ -12,6 +13,7 @@ import {
   allows,
   alternatives,
   fixedValues,
+  kindOf,
   list,
   loadProtocolSchema,
   property,
@@ -142,7 +144,14 @@ function sentScenarios(descendants: readonly DescendantRule[]): DescendantRule[]
       scenarios = scenarios.flatMap((prefix) =>
         expects.map((value) => [
           ...prefix,
-          { ...entry, rule: { ...entry.rule, expects: [value] } },
+          {
+            ...entry,
+            rule: {
+              ...entry.rule,
+              sends: [kindOf(value) as ProtocolPrimitive],
+              expects: [value],
+            },
+          },
         ]),
       );
     } else if (
