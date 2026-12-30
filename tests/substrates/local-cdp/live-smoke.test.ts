@@ -62,16 +62,17 @@ const WIDE_MOBILE_HTML = [
   '<html><head><meta charset="utf-8"><title>Wide Mobile</title></head>',
   '<body style="margin:0;width:980px">',
   '<div style="height:600px;background:#ffffff"></div>',
-  '<div style="display:flex;width:980px;height:2400px">',
+  '<div style="display:flex;width:980px;height:2400px;position:relative">',
   '<div style="width:490px;background:#ff0000"></div>',
   '<div style="width:490px;background:#0000ff"></div>',
+  '<button id="wide-btn" style="position:absolute;left:700px;top:400px;width:160px;height:120px" onclick="window.__wideHit = true">Wide</button>',
   "</div></body></html>",
 ].join("\n");
 
 const LONG_PAGE_HTML = [
   "<!doctype html>",
   '<html><head><meta charset="utf-8"><title>Long Page</title></head><body>',
-  `<p>${"padding-block ".repeat(1_800)}</p>`,
+  `<p>${"padding-block ".repeat(150_000)}</p>`,
   "<p>TAIL_MARKER_REACHED</p>",
   "</body></html>",
 ].join("\n");
@@ -151,6 +152,7 @@ describeBrowser("local CDP live browser smoke tests", () => {
     const handle = await createLocalCdpExecutor(baseUrl, {
       width: 1440,
       height: 900,
+      textStopNeedles: ["TAIL_MARKER_REACHED"],
       initialWaitMs: 50,
     });
     const profileDir = handle.userDataDir;
@@ -244,10 +246,10 @@ describeBrowser("local CDP live browser smoke tests", () => {
       );
       expect(matched?.id).toBe("saved");
 
-      // Verify long pages (>20,000 chars) still satisfy stopWhen.textIncludes at the bottom.
+      // Verify pages well past 2,000,000 chars still satisfy stopWhen.textIncludes at the bottom.
       await handle.page.goto(`${baseUrl}long-page`, { waitUntil: "domcontentloaded" });
       const longObs = await handle.executor.observe();
-      expect(longObs.text?.length).toBeGreaterThan(22_000);
+      expect(longObs.text?.length).toBeGreaterThan(2_000_000);
       expect(
         evaluateStopWhen({ any: [{ id: "tail", textIncludes: "TAIL_MARKER_REACHED" }] }, longObs)
           ?.id,
@@ -473,6 +475,14 @@ describeBrowser("local CDP mobile emulation, touch stream and scaled viewport ca
       };
       expect(rgbAt(50, 100)).toEqual([255, 0, 0]);
       expect(rgbAt(png.width - 50, 100)).toEqual([0, 0, 255]);
+
+      // Tapping screenshot coordinates (330, 68) on the zoomed 980px page must map to CSS (781, 161)
+      // relative to scrollY=900 (document y=1061) and hit #wide-btn at CSS left=700..860, top=1000..1120.
+      await handle.executor.execute({ kind: "click", x: 330, y: 68 });
+      const wideHit = await handle.page.evaluate(
+        () => (globalThis as unknown as { __wideHit?: boolean }).__wideHit === true,
+      );
+      expect(wideHit).toBe(true);
     } finally {
       const closed = await handle.close();
       expect(closed.status).toBe("released");

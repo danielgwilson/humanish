@@ -353,7 +353,7 @@ describe("local CDP async DNS trust, loopback proxy and teardown ownership", () 
         boundary,
         async () => ["93.184.216.34"],
       ),
-    ).toEqual({ allowed: true, host: "app.example", ip: "93.184.216.34", port: 443 });
+    ).toEqual({ allowed: true, host: "app.example", ips: ["93.184.216.34"], port: 443 });
     expect(
       await isLocalCdpRequestAllowedAsync(
         "https://app.example/dashboard",
@@ -404,6 +404,104 @@ describe("local CDP async DNS trust, loopback proxy and teardown ownership", () 
       await proxy.close();
       secretServer.closeAllConnections();
       await new Promise<void>((resolve) => secretServer.close(() => resolve()));
+    }
+  });
+});
+
+describe("local CDP proxy fallback, streaming teardown and ownership", () => {
+  it("falls back across validated localhost IPs and terminates streaming or interrupted HTTP upstreams", async () => {
+    let streamClosedOnServer = false;
+    const appServer = createServer((req, res) => {
+      if (req.url === "/ok") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("hello");
+        return;
+      }
+      if (req.url === "/stream") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write("data: open\n\n");
+        res.on("close", () => {
+          streamClosedOnServer = true;
+        });
+        return;
+      }
+      res.writeHead(200, { "content-length": "100" });
+      res.write("partial");
+      res.socket?.destroy();
+    });
+    await new Promise<void>((resolve) => appServer.listen(0, "127.0.0.1", resolve));
+    const port = (appServer.address() as AddressInfo).port;
+    const boundary = validateLocalCdpEntryUrl(`http://localhost:${port}/`, false);
+    const proxy = await startLocalCdpTrustProxy(boundary, async () => ["::1", "127.0.0.1"]);
+    try {
+      // First IP (::1) refuses connection; proxy falls back to validated 127.0.0.1.
+      const okBody = await new Promise<string>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: proxy.port,
+            method: "GET",
+            path: `http://localhost:${port}/ok`,
+            headers: { host: `localhost:${port}` },
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (chunk: Buffer) => {
+              data += chunk.toString("utf8");
+            });
+            res.on("end", () => resolve(data));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(okBody).toBe("hello");
+
+      // Interrupted upstream response terminates downstream instead of hanging.
+      const interrupted = await new Promise<string>((resolve) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: proxy.port,
+            method: "GET",
+            path: `http://localhost:${port}/cut`,
+            headers: { host: `localhost:${port}` },
+          },
+          (res) => {
+            res.on("error", () => resolve("error"));
+            res.on("close", () => resolve("closed"));
+            res.resume();
+          },
+        );
+        req.on("error", () => resolve("req-error"));
+        req.end();
+      });
+      expect(["error", "closed", "req-error"]).toContain(interrupted);
+
+      // Open streaming HTTP response is aborted when proxy closes.
+      const streamReq = httpRequest({
+        host: "127.0.0.1",
+        port: proxy.port,
+        method: "GET",
+        path: `http://localhost:${port}/stream`,
+        headers: { host: `localhost:${port}` },
+      });
+      await new Promise<void>((resolve, reject) => {
+        streamReq.once("response", (res) => {
+          res.once("data", () => resolve());
+          res.on("error", () => {});
+        });
+        streamReq.on("error", reject);
+        streamReq.end();
+      });
+      streamReq.on("error", () => {});
+      await proxy.close();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(streamClosedOnServer).toBe(true);
+    } finally {
+      await proxy.close();
+      appServer.closeAllConnections();
+      await new Promise<void>((resolve) => appServer.close(() => resolve()));
     }
   });
 

@@ -407,6 +407,24 @@ async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseRe
   }
 
   if (!browserClosed) {
+    // Unref the proxy so an unresponsive Chromium cannot pin Node's event loop forever, and
+    // clean up the proxy and profile automatically if Chromium disconnects later.
+    state.trustProxy?.unref();
+    const browser = state.context?.browser();
+    if (browser?.isConnected()) {
+      browser.once("disconnected", () => {
+        void (async () => {
+          const proxy = state.trustProxy;
+          state.trustProxy = undefined;
+          await proxy?.close().catch(() => {});
+          await removeOwnedUserDataDir(
+            state.userDataDir,
+            state.profileIdentity,
+            Date.now() + 2_000,
+          ).catch(() => {});
+        })();
+      });
+    }
     return { status: "failed", userDataDirRemoved: false };
   }
 
@@ -439,37 +457,58 @@ function attachLateLaunchCleanup(
     (lateContext) => {
       if (!state.closeRequested) return;
       state.context = lateContext;
-      void lateContext
-        .close()
-        .catch(() => {})
-        .finally(() => {
-          const proxyClose = state.trustProxy
-            ? state.trustProxy.close().catch(() => {})
-            : Promise.resolve();
-          state.trustProxy = undefined;
-          void proxyClose.finally(() => {
-            void removeOwnedUserDataDir(
-              state.userDataDir,
-              state.profileIdentity,
-              Date.now() + 2_000,
-            ).catch(() => {});
+      void (async () => {
+        const browser = lateContext.browser();
+        let closed = false;
+        try {
+          await lateContext.close();
+          closed = !(browser?.isConnected() ?? false);
+        } catch {
+          closed = false;
+        }
+        if (!closed && browser?.isConnected()) {
+          await browser.close().catch(() => {});
+          closed = !browser.isConnected();
+        }
+        if (!closed) {
+          state.trustProxy?.unref();
+          browser?.once("disconnected", () => {
+            void (async () => {
+              const proxy = state.trustProxy;
+              state.trustProxy = undefined;
+              await proxy?.close().catch(() => {});
+              await removeOwnedUserDataDir(
+                state.userDataDir,
+                state.profileIdentity,
+                Date.now() + 2_000,
+              ).catch(() => {});
+            })();
           });
-        });
-    },
-    () => {
-      state.launchRejected = true;
-      if (!state.closeRequested) return;
-      const proxyClose = state.trustProxy
-        ? state.trustProxy.close().catch(() => {})
-        : Promise.resolve();
-      state.trustProxy = undefined;
-      void proxyClose.finally(() => {
-        void removeOwnedUserDataDir(
+          return;
+        }
+        const proxy = state.trustProxy;
+        state.trustProxy = undefined;
+        await proxy?.close().catch(() => {});
+        await removeOwnedUserDataDir(
           state.userDataDir,
           state.profileIdentity,
           Date.now() + 2_000,
         ).catch(() => {});
-      });
+      })();
+    },
+    () => {
+      state.launchRejected = true;
+      if (!state.closeRequested) return;
+      void (async () => {
+        const proxy = state.trustProxy;
+        state.trustProxy = undefined;
+        await proxy?.close().catch(() => {});
+        await removeOwnedUserDataDir(
+          state.userDataDir,
+          state.profileIdentity,
+          Date.now() + 2_000,
+        ).catch(() => {});
+      })();
     },
   );
 }

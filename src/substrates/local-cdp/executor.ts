@@ -22,6 +22,7 @@ import {
   readLiveGeometry,
   readNativeDomState,
   type LocalCdpGeometryRead,
+  type ViewportCoordinateMap,
 } from "./observe.js";
 import {
   abortableSleep,
@@ -71,6 +72,8 @@ export interface LocalCdpExecutorOptions {
   readonly signal?: AbortSignal;
   /** Optional host resolver seam for deterministic DNS boundary tests. */
   readonly resolveHost?: HostAddressResolver;
+  /** Optional `textIncludes` stop-condition needles checked against full DOM text before bounding. */
+  readonly textStopNeedles?: readonly string[];
 }
 
 export interface LocalCdpTelemetry {
@@ -122,6 +125,7 @@ function cropPng(
 
 interface ActionState {
   pointer: PointerPosition;
+  coords: ViewportCoordinateMap;
   pressedButtons: number;
   totalActions: number;
   charKeystrokes: number;
@@ -139,6 +143,22 @@ interface ActionRuntime {
   capturePng(signal?: AbortSignal): Promise<Buffer>;
 }
 
+/** Map screenshot pixel coordinates into active visual-viewport CSS coordinates for CDP input. */
+function mapPointToCss(runtime: ActionRuntime, x: number, y: number): PointerPosition {
+  const { scaleX, scaleY, cssWidth, cssHeight } = runtime.state.coords;
+  return {
+    x: Math.max(0, Math.min(cssWidth - 1, Math.round(x * scaleX))),
+    y: Math.max(0, Math.min(cssHeight - 1, Math.round(y * scaleY))),
+  };
+}
+
+function cssViewportOf(runtime: ActionRuntime): {
+  readonly width: number;
+  readonly height: number;
+} {
+  return { width: runtime.state.coords.cssWidth, height: runtime.state.coords.cssHeight };
+}
+
 async function dispatchClickAction(
   runtime: ActionRuntime,
   x: number,
@@ -149,8 +169,7 @@ async function dispatchClickAction(
   signal: AbortSignal | undefined,
 ): Promise<void> {
   const { cdp } = runtime.activeTarget();
-  const cx = Math.max(0, Math.min(runtime.width - 1, Math.round(x)));
-  const cy = Math.max(0, Math.min(runtime.height - 1, Math.round(y)));
+  const { x: cx, y: cy } = mapPointToCss(runtime, x, y);
   const modifiers = cdpModifiers(heldKeys);
   // Mobile touch emulation enables setEmitTouchEventsForMouse; send direct CDP touch taps
   // for primary clicks so headless Chromium does not stall translating mouse clicks to touch.
@@ -176,7 +195,7 @@ async function dispatchClickAction(
     cdp,
     current: runtime.state.pointer,
     target: { x: cx, y: cy },
-    viewport: { width: runtime.width, height: runtime.height },
+    viewport: cssViewportOf(runtime),
     modifiers,
     buttons: runtime.state.pressedButtons,
     glide: runtime.glideEnabled,
@@ -219,17 +238,17 @@ async function dispatchDragAction(
   if (rawPathPoints.length < 2) return;
   const { cdp } = runtime.activeTarget();
   const modifiers = cdpModifiers(heldKeys);
-  const clamp = (pt: PointerPosition): PointerPosition => ({
-    x: Math.max(0, Math.min(runtime.width - 1, Math.round(pt.x))),
-    y: Math.max(0, Math.min(runtime.height - 1, Math.round(pt.y))),
+  const clampCss = (pt: PointerPosition): PointerPosition => ({
+    x: Math.max(0, Math.min(runtime.state.coords.cssWidth - 1, Math.round(pt.x))),
+    y: Math.max(0, Math.min(runtime.state.coords.cssHeight - 1, Math.round(pt.y))),
   });
   const pathPoints = expandDragPath(
-    rawPathPoints.map(clamp),
+    rawPathPoints.map((pt) => mapPointToCss(runtime, pt.x, pt.y)),
     `local-cdp-drag-${runtime.state.totalActions}`,
     runtime.paced,
   );
-  const start = clamp(pathPoints[0]!);
-  const end = clamp(pathPoints.at(-1)!);
+  const start = clampCss(pathPoints[0]!);
+  const end = clampCss(pathPoints.at(-1)!);
   const steps = pathPoints.slice(1);
   if (runtime.touchEnabled) {
     await cdp.send("Input.dispatchTouchEvent", {
@@ -247,7 +266,7 @@ async function dispatchDragAction(
         if (waitMs > 0) await abortableSleep(waitMs, signal);
         signal?.throwIfAborted();
       }
-      const clamped = clamp(steps[index]!);
+      const clamped = clampCss(steps[index]!);
       await cdp.send("Input.dispatchTouchEvent", {
         type: "touchMove",
         touchPoints: [{ x: clamped.x, y: clamped.y }],
@@ -266,7 +285,7 @@ async function dispatchDragAction(
     cdp,
     current: runtime.state.pointer,
     target: start,
-    viewport: { width: runtime.width, height: runtime.height },
+    viewport: cssViewportOf(runtime),
     modifiers,
     buttons: runtime.state.pressedButtons,
     glide: runtime.glideEnabled,
@@ -295,7 +314,7 @@ async function dispatchDragAction(
       if (waitMs > 0) await abortableSleep(waitMs, signal);
       signal?.throwIfAborted();
     }
-    const clamped = clamp(steps[index]!);
+    const clamped = clampCss(steps[index]!);
     await cdp.send("Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: clamped.x,
@@ -322,14 +341,16 @@ async function dispatchPointerButton(
   action: { x?: number; y?: number; button?: "left" | "right" | "middle" },
 ): Promise<void> {
   const { cdp } = runtime.activeTarget();
-  const cx =
-    action.x !== undefined
-      ? Math.max(0, Math.min(runtime.width - 1, Math.round(action.x)))
-      : runtime.state.pointer.x;
-  const cy =
-    action.y !== undefined
-      ? Math.max(0, Math.min(runtime.height - 1, Math.round(action.y)))
-      : runtime.state.pointer.y;
+  const mapped =
+    action.x !== undefined || action.y !== undefined
+      ? mapPointToCss(
+          runtime,
+          action.x ?? Math.round(runtime.state.pointer.x / runtime.state.coords.scaleX),
+          action.y ?? Math.round(runtime.state.pointer.y / runtime.state.coords.scaleY),
+        )
+      : runtime.state.pointer;
+  const cx = mapped.x;
+  const cy = mapped.y;
   const button = action.button ?? "left";
   const bit = mouseButtonMask(button);
   if (type === "mousePressed") runtime.state.pressedButtons |= bit;
@@ -398,16 +419,17 @@ async function runCdpAction(
       return;
     case "move": {
       const touchContact = runtime.touchEnabled && (runtime.state.pressedButtons & 1) !== 0;
+      const target = mapPointToCss(runtime, action.x, action.y);
       runtime.state.pointer = await movePointerTo({
         cdp,
         current: runtime.state.pointer,
-        target: { x: action.x, y: action.y },
-        viewport: { width: runtime.width, height: runtime.height },
+        target,
+        viewport: cssViewportOf(runtime),
         modifiers: cdpModifiers(action.heldKeys),
         buttons: runtime.state.pressedButtons,
         touchContact,
         glide: runtime.glideEnabled || (touchContact && runtime.paced),
-        seed: `local-cdp-move-${runtime.state.totalActions}-${action.x}-${action.y}`,
+        seed: `local-cdp-move-${runtime.state.totalActions}-${target.x}-${target.y}`,
         signal,
         onGlideMove: () => {
           runtime.state.glideMoves += 1;
@@ -422,8 +444,7 @@ async function runCdpAction(
       await dispatchPointerButton(runtime, "mouseReleased", action);
       return;
     case "scroll": {
-      const cx = Math.max(0, Math.min(runtime.width - 1, Math.round(action.x)));
-      const cy = Math.max(0, Math.min(runtime.height - 1, Math.round(action.y)));
+      const { x: cx, y: cy } = mapPointToCss(runtime, action.x, action.y);
       runtime.state.pointer = { x: cx, y: cy };
       await cdp.send("Input.dispatchMouseEvent", {
         type: "mouseWheel",
@@ -468,7 +489,11 @@ async function runCdpAction(
       await abortableSleep(Math.min(action.ms ?? 350, 30_000), signal);
       return;
     case "read_pointer":
-      return { kind: "pointer", x: runtime.state.pointer.x, y: runtime.state.pointer.y };
+      return {
+        kind: "pointer",
+        x: Math.round(runtime.state.pointer.x / runtime.state.coords.scaleX),
+        y: Math.round(runtime.state.pointer.y / runtime.state.coords.scaleY),
+      };
     case "screenshot":
       return { kind: "frame", screenshot: await runtime.capturePng(signal) };
     case "zoom": {
@@ -533,20 +558,24 @@ export async function createLocalCdpExecutor(
 
   const state: ActionState = {
     pointer: { x: Math.round(width / 2), y: Math.round(height / 2) },
+    coords: { scaleX: 1, scaleY: 1, cssWidth: width, cssHeight: height },
     pressedButtons: 0,
     totalActions: 0,
     charKeystrokes: 0,
     glideMoves: 0,
   };
 
-  const capturePng = (signal?: AbortSignal): Promise<Buffer> =>
-    captureViewportPng({
+  const capturePng = async (signal?: AbortSignal): Promise<Buffer> => {
+    const frame = await captureViewportPng({
       cdp: launched.activeTarget().cdp,
       width,
       height,
       deviceScaleFactor: dpr,
       signal,
     });
+    state.coords = frame.coords;
+    return frame.png;
+  };
 
   const runtime: ActionRuntime = {
     width,
@@ -564,7 +593,7 @@ export async function createLocalCdpExecutor(
       options.signal?.throwIfAborted();
       const { page } = launched.activeTarget();
       const screenshot = await capturePng(options.signal);
-      const meta = await readNativeDomState(page);
+      const meta = await readNativeDomState(page, options.textStopNeedles);
       const url = meta.url || page.url();
       const sig = perceptualSignature(screenshot);
       return {
@@ -593,11 +622,12 @@ export async function createLocalCdpExecutor(
           async glide(pathPoints, stepMs, signal) {
             const combined = combineSignals(options.signal, signal);
             const { cdp } = launched.activeTarget();
+            const mappedPoints = pathPoints.map((pt) => mapPointToCss(runtime, pt.x, pt.y));
             await dispatchGlidePath({
               cdp,
-              pathPoints,
+              pathPoints: mappedPoints,
               stepMs,
-              viewport: { width, height },
+              viewport: cssViewportOf(runtime),
               buttons: state.pressedButtons,
               touchContact: touchEnabled && (state.pressedButtons & 1) !== 0,
               signal: combined,

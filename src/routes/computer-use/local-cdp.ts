@@ -129,6 +129,26 @@ function buildGeometryEvidence(
   };
 }
 
+function collectStudyTextNeedles(
+  config: StudyConfig,
+  run: DesktopParticipantRun,
+): readonly string[] {
+  const needles = new Set<string>();
+  const addRules = (rules: readonly { textIncludes?: string }[] | undefined) => {
+    for (const rule of rules ?? []) {
+      if (rule.textIncludes) needles.add(rule.textIncludes);
+    }
+  };
+  addRules(config.actor?.stopWhen?.any);
+  addRules(config.actor?.dwell?.when?.any);
+  addRules(run.planned.limits.stopWhen?.any);
+  addRules(run.planned.limits.dwell?.when?.any);
+  for (const task of config.actor?.tasks ?? []) {
+    addRules(task.success?.any);
+  }
+  return [...needles];
+}
+
 function markCleanupUnconfirmed(
   state: LocalCdpRunState,
   evidence: ParticipantDesktopEvidence,
@@ -142,6 +162,36 @@ function markCleanupUnconfirmed(
     warning,
     recovery:
       "Check for any lingering Chromium process or temporary humanish-local-cdp profile directory.",
+  };
+}
+
+function buildExecutorOptions(args: {
+  readonly context: LocalCdpParticipantContext;
+  readonly run: DesktopParticipantRun;
+  readonly requestedWidth: number;
+  readonly requestedHeight: number;
+  readonly mobileEmulation: MobileEmulationRequest | undefined;
+  readonly inboxUrl: string | undefined;
+}): LocalCdpExecutorOptions {
+  const { context, run, requestedWidth, requestedHeight, mobileEmulation, inboxUrl } = args;
+  const { config } = context;
+  const requestedBrowser = config.execution?.desktop?.browser;
+  const timeZone = run.planned.limits.timeZone;
+  const textStopNeedles = collectStudyTextNeedles(config, run);
+  return {
+    width: requestedWidth,
+    height: requestedHeight,
+    headless: true,
+    paced: true,
+    pointer: run.planned.limits.pointer ?? "glide",
+    ...(requestedBrowser === undefined ? {} : { browser: requestedBrowser }),
+    allowPublicTargets: config.policies?.allowPublicTargets === true,
+    ...(inboxUrl === undefined ? {} : { allowedOrigins: [inboxUrl] }),
+    ...(mobileEmulation === undefined ? {} : { mobileEmulation }),
+    ...(timeZone === undefined ? {} : { timeZone }),
+    ...(textStopNeedles.length === 0 ? {} : { textStopNeedles }),
+    ...(context.env === undefined ? {} : { env: context.env }),
+    ...(context.signal === undefined ? {} : { signal: context.signal }),
   };
 }
 
@@ -205,25 +255,19 @@ function createLocalCdpParticipantDesktop(
         inbox = await startLocalCapturedInbox(email.external, address);
       }
       const targetUrl = run.planned.targetUrl ?? config.subject.appUrl!;
-      const pointer = run.planned.limits.pointer ?? "glide";
-      const timeZone = run.planned.limits.timeZone;
-      const allowPublicTargets = config.policies?.allowPublicTargets === true;
       const requestedBrowser = config.execution?.desktop?.browser;
       try {
-        session = await context.createExecutor(targetUrl, {
-          width: requestedWidth,
-          height: requestedHeight,
-          headless: true,
-          paced: true,
-          pointer,
-          ...(requestedBrowser === undefined ? {} : { browser: requestedBrowser }),
-          allowPublicTargets,
-          ...(inbox ? { allowedOrigins: [inbox.url] } : {}),
-          ...(mobileEmulation === undefined ? {} : { mobileEmulation }),
-          ...(timeZone === undefined ? {} : { timeZone }),
-          ...(context.env === undefined ? {} : { env: context.env }),
-          ...(context.signal === undefined ? {} : { signal: context.signal }),
-        });
+        session = await context.createExecutor(
+          targetUrl,
+          buildExecutorOptions({
+            context,
+            run,
+            requestedWidth,
+            requestedHeight,
+            mobileEmulation,
+            inboxUrl: inbox?.url,
+          }),
+        );
       } catch (error) {
         await releaseInbox();
         if (

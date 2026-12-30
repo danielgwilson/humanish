@@ -19,7 +19,7 @@ export type ResolvedLocalCdpDestination =
   | {
       readonly allowed: true;
       readonly host: string;
-      readonly ip: string;
+      readonly ips: readonly string[];
       readonly port: number;
     }
   | {
@@ -372,13 +372,13 @@ export async function resolveAllowedLocalCdpDestination(
   if (isIP(host) !== 0) {
     if (loopbackAllowed) {
       return isLoopbackIp(host)
-        ? { allowed: true, host, ip: host, port }
+        ? { allowed: true, host, ips: [host], port }
         : { allowed: false, reason: "non-loopback IP on loopback check" };
     }
     if (isPrivateOrLoopbackIp(host)) {
       return { allowed: false, reason: "private or loopback IP destination" };
     }
-    return { allowed: true, host, ip: host, port };
+    return { allowed: true, host, ips: [host], port };
   }
 
   let addresses: readonly string[];
@@ -390,16 +390,17 @@ export async function resolveAllowedLocalCdpDestination(
   if (addresses.length === 0) {
     return { allowed: false, reason: "DNS returned no addresses" };
   }
+  const normalizedIps = [...new Set(addresses.map((ip) => normalizeHost(ip)))];
   if (loopbackAllowed) {
-    if (!addresses.every((ip) => isLoopbackIp(ip))) {
+    if (!normalizedIps.every((ip) => isLoopbackIp(ip))) {
       return { allowed: false, reason: "loopback host resolved to non-loopback address" };
     }
-    return { allowed: true, host, ip: normalizeHost(addresses[0]!), port };
+    return { allowed: true, host, ips: normalizedIps, port };
   }
-  if (addresses.some((ip) => isPrivateOrLoopbackIp(ip))) {
+  if (normalizedIps.some((ip) => isPrivateOrLoopbackIp(ip))) {
     return { allowed: false, reason: "public host resolved to private or loopback IP" };
   }
-  return { allowed: true, host, ip: normalizeHost(addresses[0]!), port };
+  return { allowed: true, host, ips: normalizedIps, port };
 }
 
 /**

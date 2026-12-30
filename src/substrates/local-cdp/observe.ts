@@ -1,5 +1,5 @@
-// Viewport screenshot capture (1:1 CSS pixels even under high device pixel ratio and zoomed
-// mobile viewports), full-page DOM text/title/scroll probes, and CDP geometry read-back.
+// Viewport screenshot capture (1:1 CSS pixels plus visual-viewport coordinate mapping for
+// zoomed mobile layouts), complete-DOM stop-condition text probes, and CDP geometry read-back.
 
 import type { CDPSession, Page } from "playwright-core";
 
@@ -28,10 +28,22 @@ export interface LocalCdpGeometryRead {
   readonly appliedMethods: readonly string[];
 }
 
+export interface ViewportCoordinateMap {
+  readonly scaleX: number;
+  readonly scaleY: number;
+  readonly cssWidth: number;
+  readonly cssHeight: number;
+}
+
+export interface CapturedViewportFrame {
+  readonly png: Buffer;
+  readonly coords: ViewportCoordinateMap;
+}
+
 /**
- * Capture the active visual viewport as a PNG sized to the declared CSS viewport, accounting for
- * both device pixel ratio and mobile visual-viewport zoom (such as wide pages without a viewport
- * meta tag) so captured frames match what the participant sees and align with pointer coordinates.
+ * Capture the active visual viewport as a PNG sized to the declared CSS viewport and return the
+ * matching screenshot-to-CSS coordinate scale (1.0 on responsive pages, >1.0 when a wide page
+ * without a viewport meta tag is zoomed out to fit a narrow mobile screen).
  */
 export async function captureViewportPng(args: {
   readonly cdp: CDPSession;
@@ -39,12 +51,15 @@ export async function captureViewportPng(args: {
   readonly height: number;
   readonly deviceScaleFactor: number;
   readonly signal?: AbortSignal | undefined;
-}): Promise<Buffer> {
+}): Promise<CapturedViewportFrame> {
   const { cdp, width, height, deviceScaleFactor, signal } = args;
   signal?.throwIfAborted();
   if (deviceScaleFactor === 1) {
     const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
-    return Buffer.from(data, "base64");
+    return {
+      png: Buffer.from(data, "base64"),
+      coords: { scaleX: 1, scaleY: 1, cssWidth: width, cssHeight: height },
+    };
   }
   const metrics = await cdp.send("Page.getLayoutMetrics");
   const vp = metrics.cssVisualViewport;
@@ -61,11 +76,27 @@ export async function captureViewportPng(args: {
       scale,
     },
   });
-  return Buffer.from(data, "base64");
+  return {
+    png: Buffer.from(data, "base64"),
+    coords: {
+      scaleX: clipWidth / width,
+      scaleY: clipHeight / height,
+      cssWidth: Math.max(1, Math.round(clipWidth)),
+      cssHeight: Math.max(1, Math.round(clipHeight)),
+    },
+  };
 }
 
-/** Read current URL, document title, scroll offset, and rendered DOM text for stop conditions. */
-export async function readNativeDomState(page: Page): Promise<{
+/**
+ * Read current URL, document title, scroll offset, and rendered DOM text. Any configured
+ * `requiredTexts` needles (from `stopWhen.textIncludes` and task criteria) are evaluated against
+ * the complete rendered text inside the page before bounding retained text, so arbitrarily long
+ * pages still satisfy text stop conditions.
+ */
+export async function readNativeDomState(
+  page: Page,
+  requiredTexts: readonly string[] = [],
+): Promise<{
   url: string;
   title: string;
   scrollY: number;
@@ -73,19 +104,35 @@ export async function readNativeDomState(page: Page): Promise<{
 }> {
   const fallbackUrl = page.url();
   try {
-    return await page.evaluate((maxChars) => {
-      const g = globalThis as unknown as {
-        location?: { href?: string };
-        document?: { title?: string; body?: { innerText?: string } };
-        window?: { scrollY?: number };
-      };
-      return {
-        url: g.location?.href || "",
-        title: g.document?.title || "",
-        scrollY: Math.round(g.window?.scrollY || 0),
-        text: (g.document?.body?.innerText || "").slice(0, maxChars),
-      };
-    }, MAX_OBSERVED_DOM_TEXT_CHARS);
+    return await page.evaluate(
+      ({ maxChars, needles }) => {
+        const g = globalThis as unknown as {
+          location?: { href?: string };
+          document?: { title?: string; body?: { innerText?: string } };
+          window?: { scrollY?: number };
+        };
+        const fullText = g.document?.body?.innerText || "";
+        let text = fullText.length <= maxChars ? fullText : fullText.slice(0, maxChars);
+        if (fullText.length > maxChars && needles.length > 0) {
+          const tailMatches: string[] = [];
+          for (const needle of needles) {
+            if (needle.length > 0 && !text.includes(needle) && fullText.includes(needle)) {
+              tailMatches.push(needle);
+            }
+          }
+          if (tailMatches.length > 0) {
+            text = `${text}\n${tailMatches.join("\n")}`;
+          }
+        }
+        return {
+          url: g.location?.href || "",
+          title: g.document?.title || "",
+          scrollY: Math.round(g.window?.scrollY || 0),
+          text,
+        };
+      },
+      { maxChars: MAX_OBSERVED_DOM_TEXT_CHARS, needles: [...requiredTexts] },
+    );
   } catch {
     return { url: fallbackUrl, title: "", scrollY: 0, text: "" };
   }
