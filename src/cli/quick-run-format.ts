@@ -356,8 +356,8 @@ function analysisConfigForBrain(brain: SelectedQuickBrain, maxCostUsd: number): 
 }
 
 /**
- * Scrub full navigation URLs (including shorthand spellings like `:3000/login?k=1` and short
- * query tokens/fragments) and detected secrets from text before prompts, logs, or outputs.
+ * Scrub full navigation URLs (including shorthand spellings carrying query/fragment/userinfo)
+ * and detected secrets from text before prompts, logs, or outputs without mutating clean URLs.
  */
 export function scrubQuickRunText(
   text: string,
@@ -366,18 +366,6 @@ export function scrubQuickRunText(
   rawUrl?: string,
 ): string {
   let cleaned = text;
-  const trimmedRaw = rawUrl?.trim();
-  if (trimmedRaw && displayUrl !== undefined && trimmedRaw !== displayUrl) {
-    cleaned = cleaned.split(trimmedRaw).join(displayUrl);
-    const shortMatch = /^((?:localhost|127\.0\.0\.1|\[::1\])?:\d{2,5})/i.exec(trimmedRaw);
-    if (shortMatch !== null) {
-      const authorityPattern = shortMatch[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      cleaned = cleaned.replace(
-        new RegExp(`(${authorityPattern}[^\\s"'<>?#)]*)[?#][^\\s"'<>)]*`, "gi"),
-        "$1",
-      );
-    }
-  }
   if (navigationUrl !== undefined && displayUrl !== undefined && navigationUrl !== displayUrl) {
     cleaned = cleaned.split(navigationUrl).join(displayUrl);
     try {
@@ -389,6 +377,27 @@ export function scrubQuickRunText(
       );
     } catch {
       // Leave cleaned as-is when navigationUrl is not parseable.
+    }
+  }
+  const trimmedRaw = rawUrl?.trim();
+  if (
+    trimmedRaw &&
+    displayUrl !== undefined &&
+    trimmedRaw !== displayUrl &&
+    /[?#@]/.test(trimmedRaw)
+  ) {
+    const escapedRaw = trimmedRaw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    cleaned = cleaned.replace(new RegExp(`(?<![A-Za-z0-9:/._@-])${escapedRaw}`, "g"), displayUrl);
+    const shortMatch = /^((?:localhost|127\.0\.0\.1|\[::1\])?:\d{2,5})/i.exec(trimmedRaw);
+    if (shortMatch !== null) {
+      const authorityPattern = shortMatch[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      cleaned = cleaned.replace(
+        new RegExp(
+          `(?<![A-Za-z0-9:/._@-])(${authorityPattern}[^\\s"'<>?#)]*)[?#][^\\s"'<>)]*`,
+          "gi",
+        ),
+        "$1",
+      );
     }
   }
   return redactText(cleaned);

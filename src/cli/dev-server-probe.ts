@@ -228,9 +228,14 @@ async function probeSinglePort(port: number, timeoutMs: number): Promise<Detecte
   if (ipv6.state === "found" && ipv4.state === "refused") return ipv6.server;
   if (ipv4.state === "found" && ipv6.state === "found") {
     if (ipv4.server.title === ipv6.server.title) return ipv4.server;
-    // Distinct apps are bound to 127.0.0.1 and ::1 on the same port; verify the literal IPv4
-    // authority within the remaining per-port deadline so Chrome hits the same app that answered.
-    return (await ipv4Literal) ?? verifyLiteral("127.0.0.1", `http://127.0.0.1:${port}`);
+    // Distinct apps are bound to 127.0.0.1 and ::1 on the same port; prefer verified IPv4 within
+    // the deadline, falling back to an already-verified IPv6 listener if IPv4 verification times out.
+    return (
+      (await ipv4Literal) ??
+      (await verifyLiteral("127.0.0.1", `http://127.0.0.1:${port}`)) ??
+      (await ipv6Literal) ??
+      null
+    );
   }
   if (ipv4.state === "found") {
     return (await ipv4Literal) ?? verifyLiteral("127.0.0.1", `http://127.0.0.1:${port}`);
