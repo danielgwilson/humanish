@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ActorConversation } from "../contract.js";
 import {
   ComputerUseAdmissionLimitError,
@@ -12,11 +13,22 @@ import {
   type ZdrRejection,
 } from "./openai-conversation.js";
 import type { OpenAiReasoningSummary } from "./openai-wire.js";
+import {
+  OpenAiResponsesWsClient,
+  OpenAiWsClosedError,
+  OpenAiWsError,
+  OpenAiWsRetryableError,
+  delayUntilClosed,
+  type ClassifiedWsServerError,
+  type OpenAiWsFactory,
+} from "./openai-ws.js";
+import { isJpegBuffer, isPngBuffer, screenJpeg } from "./screen-jpeg.js";
 import type { ReasoningEffort } from "../reasoning-effort.js";
 import { isMaxOutputTokens } from "../output-token-limit.js";
 import { OPENAI_RESPONSES_URL } from "../openai-endpoint.js";
 import {
   API_COMPUTER_USE_CAPABILITIES,
+  RETRY_AFTER_CAP_MS,
   createWireCapture,
   defaultDelay,
   defaultFetch,
@@ -48,11 +60,10 @@ import {
 
 export const OPENAI_RESPONSES_CU_CAPABILITIES = API_COMPUTER_USE_CAPABILITIES;
 
-// The computer-use participant default. On the Taskly benchmark it matched gpt-5.6-sol's
-// analysis recall at about a third of the participant cost
-// (docs/evidence/benchmark/2026-10-25-participant-default.md). Explicit tier id so trace
-// provenance and the rate-table key stay stable if OpenAI repoints an alias.
-export const DEFAULT_OPENAI_CU_MODEL = "gpt-6.1-sol";
+// The computer-use participant default. Explicit tier id so trace provenance and the rate-table
+// key stay stable if OpenAI repoints an alias. Runs at low reasoning effort by default; set
+// reasoningEffort: medium for habit-persona calibration studies.
+export const DEFAULT_OPENAI_CU_MODEL = "gpt-6.1-terra";
 
 /**
  * The model the Codex terminal route passes when a study names none. The benchmark behind the
@@ -66,7 +77,7 @@ export const DEFAULT_CODEX_MODEL = "gpt-5.6-sol";
  * exists as a literal inside the provider is exactly how it stayed invisible: the study surface has
  * to be able to say what will actually run.
  */
-export const DEFAULT_OPENAI_CU_REASONING_EFFORT: ReasoningEffort = "medium";
+export const DEFAULT_OPENAI_CU_REASONING_EFFORT: ReasoningEffort = "low";
 
 /**
  * The provider error codes a participant's reason may name. Read from a non-ok body, which is never
@@ -156,8 +167,23 @@ export interface OpenAiResponsesProviderOptions {
   reasoningEffort?: ReasoningEffort;
   /** Optional positive integer output limit per response, including reasoning. Not a spend cap. */
   maxOutputTokens?: number;
-  /** OpenAI Fast mode on every request; absent sends no `service_tier`. */
-  serviceTier?: "fast";
+  /** OpenAI Fast or Ultrafast mode on every request; absent sends no `service_tier`. */
+  serviceTier?: "fast" | "ultrafast";
+  /**
+   * Wire image encoding for screenshots sent to OpenAI Responses. Defaults to `"jpeg"`, which
+   * transcodes PNG frames to JPEG q75 to cut upload bytes and latency; `"png"` sends PNG frames
+   * without transcoding.
+   */
+  imageFormat?: "png" | "jpeg";
+  /**
+   * Request transport. Defaults to `"http"` for direct library construction (so callers that do
+   * not call `close()` do not keep a persistent socket open), or `"websocket"` when
+   * `webSocketFactory` is injected. The study participant registry opts into `"websocket"`,
+   * closing the socket when each participant ends.
+   */
+  transport?: "http" | "websocket";
+  /** Injectable WebSocket factory for tests; never required in production. */
+  webSocketFactory?: OpenAiWsFactory;
   /**
    * Reasoning-summary capture. Defaults to "auto" (the provider picks the best
    * summarizer the model supports); "off" never asks. If the account/model rejects the
@@ -248,9 +274,8 @@ class SummaryRejectionError extends Error {
   }
 }
 
-// A 400 whose body names the reasoning-summary feature. Observed live shapes:
-// "Unsupported parameter: 'reasoning.summary' ..." and "Your organization must
-// be verified to generate reasoning summaries."
+// A 400 whose body names the reasoning-summary feature ("Unsupported parameter: 'reasoning.summary'"
+// or "Your organization must be verified to generate reasoning summaries.").
 function isSummaryRejection(bodyText: string): boolean {
   return bodyText.includes("reasoning.summary") || bodyText.includes("reasoning summaries");
 }
@@ -375,15 +400,202 @@ async function postResponse(
   throw new Error(`OpenAI Responses ${lastStatus}`);
 }
 
+/** Classify an error payload delivered over the Responses WebSocket into the provider's error types. */
+function classifyWsServerError(status: number, bodyText: string): ClassifiedWsServerError {
+  if (status === 400 || status === 404) {
+    const rejection = zdrRejection(status, bodyText);
+    if (rejection !== undefined) return { error: new ZdrError(rejection), terminal: true };
+    if (status === 400 && isSummaryRejection(bodyText)) {
+      return { error: new SummaryRejectionError(), terminal: true };
+    }
+  }
+  const code = namedProviderErrorCode(bodyText);
+  if (code !== undefined && OUT_OF_CREDITS_CODES.has(code)) {
+    return { error: new ComputerUseOutOfCreditsError("OpenAI", `429 ${code}`), terminal: true };
+  }
+  if (code === "invalid_prompt") {
+    return {
+      error: new ComputerUsePromptRefusedError("OpenAI", "400 invalid_prompt"),
+      terminal: true,
+    };
+  }
+  if (code === "misalignment_policy_violation") {
+    return {
+      error: new Error(
+        "OpenAI Responses 403 misalignment_policy_violation: the provider stopped this conversation and it cannot be resumed",
+      ),
+      terminal: true,
+    };
+  }
+  if (status === 400) {
+    const detail = requestRejectionDetail(bodyText);
+    return {
+      error: new Error(`OpenAI Responses 400${detail === undefined ? "" : ` ${detail}`}`),
+      terminal: true,
+    };
+  }
+  const retryable = status === 408 || status === 409 || status === 429 || status >= 500;
+  return {
+    error: new Error(`OpenAI Responses ${status}${code === undefined ? "" : ` ${code}`}`),
+    terminal: !retryable,
+  };
+}
+
+interface JpegFrameCache {
+  digest: string | undefined;
+  jpeg: Buffer | undefined;
+}
+
+/** Transcode a PNG frame to JPEG when requested, falling back to the raw frame on non-PNG bytes. */
+async function prepareWireRequest(
+  req: CuaTurnRequest,
+  useJpeg: boolean,
+  cache: JpegFrameCache,
+): Promise<CuaTurnRequest> {
+  const raw = req.observation.screenshot;
+  if (!useJpeg || raw === undefined || isJpegBuffer(raw) || !isPngBuffer(raw)) return req;
+  const digest = createHash("sha256").update(raw).digest("hex");
+  if (cache.digest === digest && cache.jpeg !== undefined) {
+    return { ...req, observation: { ...req.observation, screenshot: cache.jpeg } };
+  }
+  try {
+    const jpeg = await screenJpeg(raw);
+    cache.digest = digest;
+    cache.jpeg = jpeg;
+    return { ...req, observation: { ...req.observation, screenshot: jpeg } };
+  } catch {
+    return req;
+  }
+}
+
+interface WsFallbackState {
+  readonly client: OpenAiResponsesWsClient | undefined;
+  readonly shutdown: AbortController;
+  disabled: boolean;
+  closed: boolean;
+}
+
+function throwIfClosed(wsState: WsFallbackState): void {
+  if (wsState.closed) throw new OpenAiWsClosedError();
+}
+
+/** Send one Responses request over WebSocket when active, falling back to HTTP on connect or retryable transport failure. */
+async function sendResponsesRequest(
+  wsState: WsFallbackState,
+  transport: ResponsesTransport,
+  body: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+  retries: number,
+  interaction: boolean,
+  spend: CuaSpendGate | undefined,
+): Promise<unknown> {
+  throwIfClosed(wsState);
+  const combined =
+    signal === undefined
+      ? wsState.shutdown.signal
+      : AbortSignal.any([signal, wsState.shutdown.signal]);
+  const { client } = wsState;
+  if (client === undefined || wsState.disabled) {
+    return postResponse(transport, body, combined, retries, interaction, spend);
+  }
+  await transport.capture.prepareNext();
+  let reconnectedOnce = false;
+  for (let attempt = 0; ; attempt += 1) {
+    throwIfClosed(wsState);
+    signal?.throwIfAborted();
+    let dispatched = false;
+    try {
+      return await client.send(body, combined, () => {
+        dispatched = true;
+      });
+    } catch (error) {
+      if (isComputerUseAdmissionLimitError(error)) {
+        client.closeNow();
+        throw new ComputerUseAdmissionLimitError();
+      }
+      if (wsState.closed || error instanceof OpenAiWsClosedError) {
+        if (dispatched && interaction && spend === undefined) transport.markUsageIncomplete();
+        throw new OpenAiWsClosedError();
+      }
+      if (signal?.aborted === true || isAbortError(error)) {
+        if (dispatched && interaction && spend === undefined) transport.markUsageIncomplete();
+        client.closeNow();
+        throw error;
+      }
+      if (error instanceof OpenAiWsRetryableError) {
+        if (error.reconnect) {
+          client.closeNow();
+          if (!reconnectedOnce) {
+            reconnectedOnce = true;
+            attempt -= 1;
+            await delayUntilClosed(
+              error.retryAfterMs ?? 0,
+              transport.delayFn,
+              wsState.shutdown.signal,
+              signal,
+            );
+            continue;
+          }
+        }
+        if (attempt < retries) {
+          const backoff = 2 ** attempt * 200;
+          const waitMs =
+            error.retryAfterMs === undefined
+              ? backoff
+              : Math.min(Math.max(backoff, error.retryAfterMs), RETRY_AFTER_CAP_MS);
+          await delayUntilClosed(waitMs, transport.delayFn, wsState.shutdown.signal, signal);
+          continue;
+        }
+        throw new Error(error.message);
+      }
+      if (!(error instanceof OpenAiWsError)) {
+        throw error;
+      }
+      client.closeNow();
+      if (!error.dispatched) {
+        // Handshake or upgrade failed before sending any request bytes; switch to HTTP.
+        wsState.disabled = true;
+        throwIfClosed(wsState);
+        return postResponse(
+          transport,
+          body,
+          combined,
+          Math.max(0, retries - attempt),
+          interaction,
+          spend,
+        );
+      }
+      if (interaction && spend === undefined) transport.markUsageIncomplete();
+      if (attempt >= retries) throw error;
+      spend?.beforeResend();
+      await delayUntilClosed(
+        2 ** attempt * 200,
+        transport.delayFn,
+        wsState.shutdown.signal,
+        signal,
+      );
+      return postResponse(
+        transport,
+        body,
+        combined,
+        Math.max(0, retries - attempt - 1),
+        interaction,
+        spend,
+      );
+    }
+  }
+}
+
 /**
  * Create a stateful CuaProvider backed by the OpenAI Responses API. The first
  * turn opens a session (buildInitialRequest); subsequent turns send the prior
  * call outputs (with the latest screenshot) and thread state via
  * previous_response_id, transparently falling back to explicit-context mode if
- * the account rejects server-side retention. Transient HTTP failures are retried
- * with exponential backoff. Returns only a CuaTurn from nextTurn; nothing
- * sensitive (the key, the request body, the screenshot, the raw response body)
- * is ever returned or logged.
+ * the account rejects server-side retention. Uses a persistent WebSocket
+ * (`wss://api.openai.com/v1/responses`) with automatic HTTP fallback and JPEG
+ * frames by default. Returns only a CuaTurn from nextTurn; nothing sensitive
+ * (the key, the request body, the screenshot, the raw response body) is ever
+ * returned or logged.
  */
 export function createOpenAiResponsesProvider(
   options: OpenAiResponsesProviderOptions,
@@ -396,6 +608,25 @@ export function createOpenAiResponsesProvider(
   const reasoningEffort = options.reasoningEffort ?? DEFAULT_OPENAI_CU_REASONING_EFFORT;
   const maxRetries = options.singleDispatch === true ? 0 : (options.maxRetries ?? 3);
   const capture = createWireCapture(wireCaptureDir(options.env ?? process.env));
+  const useJpeg = options.imageFormat !== "png";
+  const jpegCache: JpegFrameCache = { digest: undefined, jpeg: undefined };
+  const wantWs =
+    options.transport === "websocket" ||
+    (options.transport === undefined && options.webSocketFactory !== undefined);
+  const wsState: WsFallbackState = {
+    client: wantWs
+      ? new OpenAiResponsesWsClient(options.endpoint ?? OPENAI_RESPONSES_URL, options.apiKey, {
+          ...(options.webSocketFactory === undefined
+            ? {}
+            : { webSocketFactory: options.webSocketFactory }),
+          ...(options.now === undefined ? {} : { now: options.now }),
+          classifyError: classifyWsServerError,
+        })
+      : undefined,
+    shutdown: new AbortController(),
+    disabled: false,
+    closed: false,
+  };
   let interactionUsageIncomplete = false;
   const conversation = new OpenAiConversation({
     model,
@@ -411,11 +642,12 @@ export function createOpenAiResponsesProvider(
     now: options.now ?? Date.now,
   });
 
+  const baseDelay = options.delayFn ?? defaultDelay;
   const transport: ResponsesTransport = {
     endpoint: options.endpoint ?? OPENAI_RESPONSES_URL,
     apiKey: options.apiKey,
     fetchFn: options.fetchFn ?? defaultFetch(),
-    delayFn: options.delayFn ?? defaultDelay,
+    delayFn: (ms) => delayUntilClosed(ms, baseDelay, wsState.shutdown.signal, undefined),
     capture,
     markUsageIncomplete: () => {
       interactionUsageIncomplete = true;
@@ -427,7 +659,8 @@ export function createOpenAiResponsesProvider(
     retries = maxRetries,
     interaction = true,
     spend?: CuaSpendGate,
-  ): Promise<unknown> => postResponse(transport, body, signal, retries, interaction, spend);
+  ): Promise<unknown> =>
+    sendResponsesRequest(wsState, transport, body, signal, retries, interaction, spend);
 
   // POST with the recoverable-policy latches: a ZDR rejection switches to explicit-context mode; a
   // reasoning-summary rejection latches summaries off. Each latch can flip only once, so the loop
@@ -459,7 +692,7 @@ export function createOpenAiResponsesProvider(
     spend?: CuaSpendGate,
   ): Promise<CuaTurn> => {
     await capture.prepareNext();
-    const request = conversation.request(req);
+    const request = conversation.request(await prepareWireRequest(req, useJpeg, jpegCache));
     const reply = await postTurn(request, signal, spend);
     // Responses only, never the request (screenshots, instructions) or a non-ok body (input echo).
     return capture.record(request.accept(reply), reply);
@@ -474,7 +707,8 @@ export function createOpenAiResponsesProvider(
     closing: ClosingRequest,
   ): Promise<CuaTurn> => {
     let reply: unknown;
-    const turn = await conversation.close(req, closing, async (body) => {
+    const prepared = await prepareWireRequest(req, useJpeg, jpegCache);
+    const turn = await conversation.close(prepared, closing, async (body) => {
       reply = await post(body, signal, 0, false);
       return reply;
     });
@@ -485,7 +719,7 @@ export function createOpenAiResponsesProvider(
     id: "openai-responses-cu",
     version: model,
     // The effort the wire actually carries, not the one the study asked for: the provider defaults
-    // an absent request to "medium", and the trace has to say what produced it.
+    // an absent request to "low", and the trace has to say what produced it.
     modelSettings: {
       reasoningEffort,
       ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
@@ -498,7 +732,7 @@ export function createOpenAiResponsesProvider(
     requiresFrame: true,
     outputLimitRetry: true,
     get interactionUsageIncomplete() {
-      return interactionUsageIncomplete;
+      return interactionUsageIncomplete || conversation.usageUnpriced;
     },
     nextTurn: (req, signal, spend) => requestTurn(req, signal, spend),
     get conversation(): ActorConversation {
@@ -510,5 +744,12 @@ export function createOpenAiResponsesProvider(
     // session writes its closing account from what it carries, as a person writes one from memory.
     debrief: (req, signal) => requestClosing(req, signal, "report"),
     requestImpressions: (req, signal) => requestClosing(req, signal, "impressions"),
+    close: async () => {
+      wsState.closed = true;
+      wsState.shutdown.abort(new OpenAiWsClosedError());
+      jpegCache.digest = undefined;
+      jpegCache.jpeg = undefined;
+      await wsState.client?.close();
+    },
   };
 }

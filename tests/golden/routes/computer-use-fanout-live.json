@@ -291,7 +291,7 @@
   "actors/stream-001.json": {
     "schema": "humanish.actor-trace.v1",
     "provider": "openai-responses-cu",
-    "providerVersion": "gpt-6.1-sol",
+    "providerVersion": "gpt-6.1-terra",
     "conversation": {
       "mode": "threaded",
       "summarizedTurns": 0,
@@ -337,11 +337,11 @@
     "completionReason": "goal_satisfied",
     "reason": "Done.",
     "ids": {
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.1-terra",
       "turnId": "resp_2"
     },
     "modelSettings": {
-      "reasoningEffort": "medium"
+      "reasoningEffort": "low"
     },
     "waitSettings": {
       "maxWaitMs": 120000,
@@ -481,7 +481,7 @@
   "actors/stream-002.json": {
     "schema": "humanish.actor-trace.v1",
     "provider": "openai-responses-cu",
-    "providerVersion": "gpt-6.1-sol",
+    "providerVersion": "gpt-6.1-terra",
     "conversation": {
       "mode": "threaded",
       "summarizedTurns": 0,
@@ -527,11 +527,11 @@
     "completionReason": "goal_satisfied",
     "reason": "Done.",
     "ids": {
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.1-terra",
       "turnId": "resp_2"
     },
     "modelSettings": {
-      "reasoningEffort": "medium"
+      "reasoningEffort": "low"
     },
     "waitSettings": {
       "maxWaitMs": 120000,
@@ -671,7 +671,7 @@
   "actors/stream-003.json": {
     "schema": "humanish.actor-trace.v1",
     "provider": "openai-responses-cu",
-    "providerVersion": "gpt-6.1-sol",
+    "providerVersion": "gpt-6.1-terra",
     "conversation": {
       "mode": "threaded",
       "summarizedTurns": 0,
@@ -717,11 +717,11 @@
     "completionReason": "goal_satisfied",
     "reason": "Done.",
     "ids": {
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.1-terra",
       "turnId": "resp_2"
     },
     "modelSettings": {
-      "reasoningEffort": "medium"
+      "reasoningEffort": "low"
     },
     "waitSettings": {
       "maxWaitMs": 120000,
@@ -862,7 +862,7 @@
   "actors/stream-004.json": {
     "schema": "humanish.actor-trace.v1",
     "provider": "openai-responses-cu",
-    "providerVersion": "gpt-6.1-sol",
+    "providerVersion": "gpt-6.1-terra",
     "conversation": {
       "mode": "threaded",
       "summarizedTurns": 0,
@@ -908,11 +908,11 @@
     "completionReason": "goal_satisfied",
     "reason": "Done.",
     "ids": {
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.1-terra",
       "turnId": "resp_2"
     },
     "modelSettings": {
-      "reasoningEffort": "medium"
+      "reasoningEffort": "low"
     },
     "waitSettings": {
       "maxWaitMs": 120000,
@@ -1420,7 +1420,7 @@
         "actor": {
           "schema": "humanish.actor-trace.v1",
           "provider": "openai-responses-cu",
-          "providerVersion": "gpt-6.1-sol",
+          "providerVersion": "gpt-6.1-terra",
           "conversation": {
             "mode": "threaded",
             "summarizedTurns": 0
@@ -1454,11 +1454,11 @@
           "completionReason": "goal_satisfied",
           "reason": "Done.",
           "ids": {
-            "model": "gpt-6.1-sol",
+            "model": "gpt-6.1-terra",
             "turnId": "resp_2"
           },
           "modelSettings": {
-            "reasoningEffort": "medium"
+            "reasoningEffort": "low"
           },
           "waitSettings": {
             "maxWaitMs": 120000,
@@ -1614,7 +1614,7 @@
         "actor": {
           "schema": "humanish.actor-trace.v1",
           "provider": "openai-responses-cu",
-          "providerVersion": "gpt-6.1-sol",
+          "providerVersion": "gpt-6.1-terra",
           "conversation": {
             "mode": "threaded",
             "summarizedTurns": 0
@@ -1648,11 +1648,11 @@
           "completionReason": "goal_satisfied",
           "reason": "Done.",
           "ids": {
-            "model": "gpt-6.1-sol",
+            "model": "gpt-6.1-terra",
             "turnId": "resp_2"
           },
           "modelSettings": {
-            "reasoningEffort": "medium"
+            "reasoningEffort": "low"
           },
           "waitSettings": {
             "maxWaitMs": 120000,
@@ -1803,7 +1803,7 @@
         "actor": {
           "schema": "humanish.actor-trace.v1",
           "provider": "openai-responses-cu",
-          "providerVersion": "gpt-6.1-sol",
+          "providerVersion": "gpt-6.1-terra",
           "conversation": {
             "mode": "threaded",
             "summarizedTurns": 0
@@ -1837,11 +1837,11 @@
           "completionReason": "goal_satisfied",
           "reason": "Done.",
           "ids": {
-            "model": "gpt-6.1-sol",
+            "model": "gpt-6.1-terra",
             "turnId": "resp_2"
           },
           "modelSettings": {
-            "reasoningEffort": "medium"
+            "reasoningEffort": "low"
           },
           "waitSettings": {
             "maxWaitMs": 120000,
@@ -1993,7 +1993,7 @@
         "actor": {
           "schema": "humanish.actor-trace.v1",
           "provider": "openai-responses-cu",
-          "providerVersion": "gpt-6.1-sol",
+          "providerVersion": "gpt-6.1-terra",
           "conversation": {
             "mode": "threaded",
             "summarizedTurns": 0
@@ -2027,11 +2027,11 @@
           "completionReason": "goal_satisfied",
           "reason": "Done.",
           "ids": {
-            "model": "gpt-6.1-sol",
+            "model": "gpt-6.1-terra",
             "turnId": "resp_2"
           },
           "modelSettings": {
-            "reasoningEffort": "medium"
+            "reasoningEffort": "low"
           },
           "waitSettings": {
             "maxWaitMs": 120000,
@@ -2390,7 +2390,7 @@
         {
           "kind": "model-tokens",
           "laneId": "mobile-newcomer",
-          "modelId": "gpt-6.1-sol",
+          "modelId": "gpt-6.1-terra",
           "estimatedCostUsd": null,
           "reason": "closing_usage_unreported",
           "ratesAsOf": null
@@ -2405,7 +2405,7 @@
         {
           "kind": "model-tokens",
           "laneId": "small-skimmer",
-          "modelId": "gpt-6.1-sol",
+          "modelId": "gpt-6.1-terra",
           "estimatedCostUsd": null,
           "reason": "closing_usage_unreported",
           "ratesAsOf": null
@@ -2420,7 +2420,7 @@
         {
           "kind": "model-tokens",
           "laneId": "desktop-power",
-          "modelId": "gpt-6.1-sol",
+          "modelId": "gpt-6.1-terra",
           "estimatedCostUsd": null,
           "reason": "closing_usage_unreported",
           "ratesAsOf": null
@@ -2435,7 +2435,7 @@
         {
           "kind": "model-tokens",
           "laneId": "wide-researcher",
-          "modelId": "gpt-6.1-sol",
+          "modelId": "gpt-6.1-terra",
           "estimatedCostUsd": null,
           "reason": "closing_usage_unreported",
           "ratesAsOf": null

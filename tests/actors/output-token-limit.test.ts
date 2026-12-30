@@ -152,7 +152,7 @@ describe("declared per-response output limit", () => {
         },
       },
     });
-    expect(result.trace.modelSettings).toEqual({ reasoningEffort: "medium", maxOutputTokens: 16 });
+    expect(result.trace.modelSettings).toEqual({ reasoningEffort: "low", maxOutputTokens: 16 });
     expect(result.status).toBe("incomplete");
     expect(result.completionReason).toBe("budget_reached");
     // A cut-off reply is asked for once more; both replies are cut off, so the session stops.

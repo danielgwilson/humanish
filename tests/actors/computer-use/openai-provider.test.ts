@@ -568,7 +568,7 @@ describe("createOpenAiResponsesProvider", () => {
     ).toEqual(["fast", "fast"]);
     expect(first.usage).toEqual({ input: 100, output: 10, serviceTier: "priority" });
     expect(second.usage).toEqual({ input: 100, output: 10, serviceTier: "default" });
-    expect(provider.modelSettings).toEqual({ reasoningEffort: "medium", serviceTier: "fast" });
+    expect(provider.modelSettings).toEqual({ reasoningEffort: "low", serviceTier: "fast" });
   });
 
   it("sends no service tier and records none when the study asks for none", async () => {
@@ -626,7 +626,7 @@ describe("createOpenAiResponsesProvider", () => {
     };
     expect(callOutput.type).toBe("computer_call_output");
     expect(callOutput.call_id).toBe("call_1");
-    expect(callOutput.output.image_url.startsWith("data:image/png;base64,")).toBe(true);
+    expect(callOutput.output.image_url.startsWith("data:image/jpeg;base64,")).toBe(true);
   });
 
   it("falls back to explicit_context mode when the account rejects server-side state", async () => {
@@ -722,7 +722,7 @@ describe("createOpenAiResponsesProvider", () => {
       neverAbort,
     );
     expect((JSON.parse(asking.bodies[0] ?? "{}") as { reasoning?: unknown }).reasoning).toEqual({
-      effort: "medium",
+      effort: "low",
       summary: "auto",
     });
 
@@ -733,7 +733,7 @@ describe("createOpenAiResponsesProvider", () => {
       fetchFn: off.fetchFn,
     }).nextTurn(request(), neverAbort);
     expect((JSON.parse(off.bodies[0] ?? "{}") as { reasoning?: unknown }).reasoning).toEqual({
-      effort: "medium",
+      effort: "low",
     });
   });
 
@@ -782,10 +782,10 @@ describe("createOpenAiResponsesProvider", () => {
     expect(call).toBe(3);
     const reasoningOf = (body: string | undefined): unknown =>
       (JSON.parse(body ?? "{}") as { reasoning?: unknown }).reasoning;
-    expect(reasoningOf(bodies[0])).toEqual({ effort: "medium", summary: "auto" });
-    expect(reasoningOf(bodies[1])).toEqual({ effort: "medium" });
+    expect(reasoningOf(bodies[0])).toEqual({ effort: "low", summary: "auto" });
+    expect(reasoningOf(bodies[1])).toEqual({ effort: "low" });
     // The latch holds across turns: the continuation never asks again.
-    expect(reasoningOf(bodies[2])).toEqual({ effort: "medium" });
+    expect(reasoningOf(bodies[2])).toEqual({ effort: "low" });
   });
 
   it("retries a transient 429 and then succeeds", async () => {

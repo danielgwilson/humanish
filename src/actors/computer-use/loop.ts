@@ -190,6 +190,8 @@ async function runTurns(session: LoopSession, conversation: Conversation): Promi
     if (stops.endsSession(turn) && heldToScheduledEnd(session)) {
       const held = keepWorking(session, conversation, backstop, observation);
       if ("stop" in held) return held.stop;
+      const unknownSpend = unknownSpendStop(session);
+      if (unknownSpend !== undefined) return unknownSpend;
       backstop = held.backstop;
       continue;
     }
@@ -461,16 +463,29 @@ function reviewSafetyChecks(
   turn: CuaTurn,
 ): Stop | undefined {
   if (turn.pendingSafetyChecks.length === 0) return undefined;
+  const expected = turn.pendingSafetyChecks.map((check) => ({ ...check }));
   const { acknowledgeSafetyChecks } = session;
-  const acks = acknowledgeSafetyChecks(turn.pendingSafetyChecks);
-  if (acks === null || acks.length === 0) {
+  const acks = acknowledgeSafetyChecks(expected.map((check) => ({ ...check })));
+  if (acks === null) {
     return stops.blockedOnSafetyChecks(
-      session.settings.redaction.redactText(
-        turn.pendingSafetyChecks.map((check) => check.code).join(", "),
-      ),
-      turn.pendingSafetyChecks.length,
+      session.settings.redaction.redactText(expected.map((check) => check.code).join(", ")),
+      expected.length,
     );
   }
-  conversation.acknowledgedSafetyChecks = acks;
+  const remaining = new Map<string, number>();
+  for (const check of acks) remaining.set(check.id, (remaining.get(check.id) ?? 0) + 1);
+  const missing: typeof expected = [];
+  for (const check of expected) {
+    const count = remaining.get(check.id) ?? 0;
+    if (count > 0) remaining.set(check.id, count - 1);
+    else missing.push(check);
+  }
+  if (missing.length > 0) {
+    return stops.blockedOnSafetyChecks(
+      session.settings.redaction.redactText(missing.map((check) => check.code).join(", ")),
+      missing.length,
+    );
+  }
+  conversation.acknowledgedSafetyChecks = acks.map((check) => ({ ...check }));
   return undefined;
 }

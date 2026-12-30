@@ -14,16 +14,25 @@ export async function strictSession(
   apiKey: string,
   maxUsd: number,
 ): Promise<ComputerUseLoopResult> {
-  return runComputerUseLoop({
-    instructions: "Explore the app.",
-    persona: { id: "first-time-visitor", traitsApplied: [], promptDigest: "digest" },
-    executor,
-    timeoutMs: 60_000,
-    provider: createOpenAiResponsesProvider({ apiKey, model: "gpt-5.5", singleDispatch: true }),
-    redaction: defaultRedactionHooks,
-    now: Date.now,
-    maxUsd,
-    estimateTurnCostUsd: () => 0,
-    requireReportedUsageForSpendCap: true,
+  const provider = createOpenAiResponsesProvider({
+    apiKey,
+    model: "gpt-5.5",
+    singleDispatch: true,
   });
+  try {
+    return await runComputerUseLoop({
+      instructions: "Explore the app.",
+      persona: { id: "first-time-visitor", traitsApplied: [], promptDigest: "digest" },
+      executor,
+      timeoutMs: 60_000,
+      provider,
+      redaction: defaultRedactionHooks,
+      now: Date.now,
+      maxUsd,
+      estimateTurnCostUsd: () => 0,
+      requireReportedUsageForSpendCap: true,
+    });
+  } finally {
+    await provider.close?.();
+  }
 }

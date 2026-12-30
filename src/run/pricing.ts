@@ -18,6 +18,11 @@ import type { ActorTokenUsage } from "../actors/contract.js";
 export const PRICING_SCHEMA = "humanish.pricing.v1";
 export const ACTOR_ESTIMATED_COST_SCHEMA = "humanish.actor-estimated-cost.v1";
 
+type TierModelRates = Pick<
+  ModelRate,
+  "inputUsdPerToken" | "outputUsdPerToken" | "cachedInputUsdPerToken" | "cacheWriteUsdPerToken"
+> & { source?: string };
+
 export interface ModelRate {
   /** USD per input token (the per-1M equivalent is noted in the comment beside each entry). */
   inputUsdPerToken: number;
@@ -46,13 +51,15 @@ export interface ModelRate {
    *  rates that follow. A request is priced at the rates of the day it is sent. */
   until?: string;
   /** The rates the sheet publishes from the day after `until`. */
-  after?: Pick<ModelRate, "inputUsdPerToken" | "outputUsdPerToken" | "cachedInputUsdPerToken">;
-  /** Fast mode rates (OpenAI `service_tier: "fast"`, served as `fast` or `priority`), when the
-   *  sheet publishes them. The long-context multipliers apply on top. */
-  fast?: Pick<
+  after?: Pick<
     ModelRate,
     "inputUsdPerToken" | "outputUsdPerToken" | "cachedInputUsdPerToken" | "cacheWriteUsdPerToken"
-  > & { source?: string };
+  >;
+  /** Fast mode rates (OpenAI `service_tier: "fast"`, served as `fast` or `priority`), when the
+   *  sheet publishes them. The long-context multipliers apply on top. */
+  fast?: TierModelRates;
+  /** Ultrafast mode rates (OpenAI `service_tier: "ultrafast"`), when the sheet publishes them. */
+  ultrafast?: TierModelRates & { until?: string; untilUtc?: string; after?: TierModelRates };
   /** The `YYYY-MM-DD` date the entry was last checked against `source`. */
   asOf: string;
   /** Public pricing page the number came from (a comment/URL, never a secret). */
@@ -126,6 +133,8 @@ export interface ActorEstimatedCost {
     longContextTurns?: number;
     /** How many requests the provider served in Fast mode and were priced at its rates. */
     fastTurns?: number;
+    /** How many requests the provider served in Ultrafast mode and were priced at its rates. */
+    ultrafastTurns?: number;
   };
 }
 
@@ -211,6 +220,10 @@ function geminiRate(
 const FAST_MODE_GUIDE =
   "developers.openai.com/api/docs/guides/fast-mode (gpt-5.6-sol, 2x standard)";
 const FAST_MODE_SHEET = "developers.openai.com/api/docs/pricing?latest-pricing=fast (fast tier)";
+const ULTRAFAST_MODE_SHEET =
+  "developers.openai.com/api/docs/guides/ultrafast-mode (ultrafast tier, 3x promo)";
+const ULTRAFAST_POST_PROMO_SHEET =
+  "developers.openai.com/api/docs/pricing (ultrafast tier, 6x standard)";
 
 /** A rate with Fast mode rates per 1M tokens: input, cached input, cache write and output. */
 function withFast(
@@ -229,6 +242,33 @@ function withFast(
       cacheWriteUsdPerToken: writePer1M * 1e-6,
       outputUsdPerToken: outPer1M * 1e-6,
       source,
+    },
+  };
+}
+
+/** A rate with Ultrafast mode rates per 1M tokens and optional post-promo transition. */
+function withUltrafast(
+  rate: ModelRate,
+  inPer1M: number,
+  cachedPer1M: number,
+  writePer1M: number,
+  outPer1M: number,
+  source: string = ULTRAFAST_MODE_SHEET,
+  transition?: {
+    readonly until?: string;
+    readonly untilUtc?: string;
+    readonly after: TierModelRates;
+  },
+): ModelRate {
+  return {
+    ...rate,
+    ultrafast: {
+      inputUsdPerToken: inPer1M * 1e-6,
+      cachedInputUsdPerToken: cachedPer1M * 1e-6,
+      cacheWriteUsdPerToken: writePer1M * 1e-6,
+      outputUsdPerToken: outPer1M * 1e-6,
+      source,
+      ...(transition === undefined ? {} : transition),
     },
   };
 }
@@ -320,6 +360,73 @@ export const MODEL_RATES: Record<string, ModelRate> = {
     1,
     FAST_MODE_SHEET,
   ),
+  // Dec-2026 OpenAI computer-use models (read 2026-12-25):
+  // gpt-6.1-terra ($1/$5 standard, $2/$10 fast),
+  // gpt-6.2-sol ($2/$10 standard, $4/$20 fast, $6/$30 ultrafast promo through 2027-02-28),
+  // gpt-6.3-astra ($8/$40 standard, $16/$80 fast).
+  "gpt-6.1-terra": withFast(
+    rateWithLongContextTier(
+      1,
+      0.05,
+      1.25,
+      5,
+      "2026-12-25",
+      "developers.openai.com/api/docs/pricing (gpt-6.1-terra, standard tier)",
+    ),
+    2,
+    0.1,
+    2.5,
+    10,
+    FAST_MODE_SHEET,
+  ),
+  "gpt-6.2-sol": withUltrafast(
+    withFast(
+      rateWithLongContextTier(
+        2,
+        0.1,
+        2.5,
+        10,
+        "2026-12-25",
+        "developers.openai.com/api/docs/pricing (gpt-6.2-sol, standard tier)",
+      ),
+      4,
+      0.2,
+      5,
+      20,
+      FAST_MODE_SHEET,
+    ),
+    6,
+    0.3,
+    7.5,
+    30,
+    ULTRAFAST_MODE_SHEET,
+    {
+      // OpenAI's promo runs through February 28, 2027 Pacific Time (2027-03-01T00:00:00-08:00).
+      untilUtc: "2027-03-01T08:00:00Z",
+      after: {
+        inputUsdPerToken: 12e-6,
+        cachedInputUsdPerToken: 0.6e-6,
+        cacheWriteUsdPerToken: 15e-6,
+        outputUsdPerToken: 60e-6,
+        source: ULTRAFAST_POST_PROMO_SHEET,
+      },
+    },
+  ),
+  "gpt-6.3-astra": withFast(
+    rateWithLongContextTier(
+      8,
+      0.4,
+      10,
+      40,
+      "2026-12-25",
+      "developers.openai.com/api/docs/pricing (gpt-6.3-astra, standard tier)",
+    ),
+    16,
+    0.8,
+    20,
+    80,
+    FAST_MODE_SHEET,
+  ),
   // Claude Haiku 5.5, standard tier, global inference, read 2026-10-26: $0.10 input, $0.125
   // 5-minute cache write, $0.01 cache read, $0.50 output per 1M. A request whose prompt (uncached,
   // cache read and cache write tokens together) is over 100,000 tokens bills every rate at 5x
@@ -333,6 +440,40 @@ export const MODEL_RATES: Record<string, ModelRate> = {
     longContext: { thresholdInputTokens: 100_000, inputMultiplier: 5, outputMultiplier: 5 },
     asOf: "2026-10-26",
     source: "platform.claude.com/docs/en/about-claude/pricing (Claude Haiku 5.5)",
+  },
+  // Claude Sonnet 5.6 (read 2026-12-25, computer_toolset_20260801): $2 input, $2.50 5-minute
+  // cache write, $0.10 cache read, $10 output per 1M tokens.
+  "claude-sonnet-5-6": {
+    inputUsdPerToken: 2e-6,
+    cachedInputUsdPerToken: 0.1e-6,
+    cacheWriteUsdPerToken: 2.5e-6,
+    outputUsdPerToken: 10e-6,
+    asOf: "2026-12-25",
+    source: "platform.claude.com/docs/en/about-claude/pricing (Claude Sonnet 5.6)",
+  },
+  // Google Gemini 4 computer-use participant models (read 2026-12-25).
+  // Thinking tokens bill as output; implicit context cache bills at 5% of input; 1.25x cache
+  // writes take effect on 2027-01-12 per the published schedule.
+  "gemini-4-neon": {
+    ...geminiPrices(3, 0.15, 15),
+    until: "2027-01-11",
+    after: { ...geminiPrices(3, 0.15, 15), cacheWriteUsdPerToken: 3.75e-6 },
+    asOf: "2026-12-25",
+    source: "ai.google.dev/gemini-api/docs/pricing (Gemini 4 Neon, paid standard)",
+  },
+  "gemini-helium": {
+    ...geminiPrices(1.5, 0.075, 7.5),
+    until: "2027-01-11",
+    after: { ...geminiPrices(1.5, 0.075, 7.5), cacheWriteUsdPerToken: 1.875e-6 },
+    asOf: "2026-12-25",
+    source: "ai.google.dev/gemini-api/docs/pricing (Gemini Helium, paid standard)",
+  },
+  "gemini-4-hydrogen": {
+    ...geminiPrices(1.5, 0.075, 7.5),
+    until: "2027-01-11",
+    after: { ...geminiPrices(1.5, 0.075, 7.5), cacheWriteUsdPerToken: 1.875e-6 },
+    asOf: "2026-12-25",
+    source: "ai.google.dev/gemini-api/docs/pricing (Gemini 4 Hydrogen, paid standard)",
   },
   // Gemini analysis models, paid standard tier. Thinking tokens bill as output. No long-context
   // tier is published for them. Cached input is the implicit context-cache rate. On the free tier
@@ -467,6 +608,7 @@ export function estimateActorCostForExecution(
   usage: ActorTokenUsage | undefined,
   modelId: string | undefined,
   profile?: { billing?: unknown },
+  at: Date = new Date(),
 ): ActorEstimatedCost {
   return profile?.billing === "account-unknown"
     ? {
@@ -476,7 +618,7 @@ export function estimateActorCostForExecution(
         reason: "account_billing_unknown",
         ...(modelId === undefined ? {} : { modelId }),
       }
-    : estimateActorCost(usage, modelId);
+    : estimateActorCost(usage, modelId, MODEL_RATES, at);
 }
 
 /**
@@ -502,11 +644,42 @@ export function modelRate(
   at: Date = new Date(),
   rates: Record<string, ModelRate> = MODEL_RATES,
 ): ModelRate | undefined {
-  const rate = rates[modelId.trim().toLowerCase()];
-  if (rate?.until === undefined || at.toISOString().slice(0, 10) <= rate.until) return rate;
-  const { until: _until, after, cachedInputUsdPerToken: _cached, ...rest } = rate;
-  // Past its last day with no published successor, the entry no longer prices anything.
-  return after === undefined ? undefined : { ...rest, ...after };
+  const raw = rates[modelId.trim().toLowerCase()];
+  if (raw === undefined) return undefined;
+  const day = at.toISOString().slice(0, 10);
+  let resolved: ModelRate = raw;
+  if (raw.until !== undefined && day > raw.until) {
+    const {
+      until: _until,
+      after,
+      cachedInputUsdPerToken: _cached,
+      cacheWriteUsdPerToken: _write,
+      ...rest
+    } = raw;
+    // Past its last day with no published successor, the entry no longer prices anything.
+    if (after === undefined) return undefined;
+    resolved = { ...rest, ...after };
+  }
+  const ultrafastExpired =
+    resolved.ultrafast !== undefined &&
+    ((resolved.ultrafast.untilUtc !== undefined &&
+      at.getTime() >= Date.parse(resolved.ultrafast.untilUtc)) ||
+      (resolved.ultrafast.until !== undefined && day > resolved.ultrafast.until));
+  if (ultrafastExpired && resolved.ultrafast !== undefined) {
+    const { ultrafast, ...rest } = resolved;
+    resolved = ultrafast.after === undefined ? rest : { ...rest, ultrafast: ultrafast.after };
+  }
+  return resolved;
+}
+
+function noRateForModel(modelId: string | undefined): ActorEstimatedCost {
+  return {
+    schema: ACTOR_ESTIMATED_COST_SCHEMA,
+    estimatedCostUsd: null,
+    reason: "no_rate_for_model",
+    ratesAsOf: null,
+    ...(modelId ? { modelId } : {}),
+  };
 }
 
 export function estimateActorCost(
@@ -524,15 +697,7 @@ export function estimateActorCost(
     };
   }
   const rate = modelId ? modelRate(modelId, at, rates) : undefined;
-  if (!rate) {
-    return {
-      schema: ACTOR_ESTIMATED_COST_SCHEMA,
-      estimatedCostUsd: null,
-      reason: "no_rate_for_model",
-      ratesAsOf: null,
-      ...(modelId ? { modelId } : {}),
-    };
-  }
+  if (!rate) return noRateForModel(modelId);
   const inTok = tokenUsage.input ?? 0;
   const outTok = tokenUsage.output ?? 0;
   // Long-context tiering needs to know each request's input size (the provider re-prices whole
@@ -548,26 +713,33 @@ export function estimateActorCost(
   // price every token at the full rate while the session totals sit ignored, overstating spend
   // 3.5-5x and tripping caps early. Inconsistent evidence falls back to the totals path, which
   // honors the declared splits on the base tier.
+  const hasUnrecognizedTier = turns.some((turn) => isUnrecognizedServiceTier(turn.serviceTier));
+  const hasFast = turns.some((turn) => isFastServiceTier(turn.serviceTier));
+  const hasUltrafast = turns.some((turn) => isUltrafastServiceTier(turn.serviceTier));
   const tiered =
-    (rate.longContext !== undefined || turns.some((turn) => isFastServiceTier(turn.serviceTier))) &&
+    (rate.longContext !== undefined || hasFast || hasUltrafast) &&
     turns.length > 0 &&
     sumOf("input") === inTok &&
     sumOf("output") === outTok &&
     sumOf("cachedInput") === (tokenUsage.cachedInput ?? 0) &&
     sumOf("cacheWriteInput") === (tokenUsage.cacheWriteInput ?? 0);
 
-  // A request served in Fast mode bills at the fast rates. Totals that the ledger does not
-  // decompose price at the fast rate when any request was served fast: the over-estimate direction.
-  const fastTotals = !tiered && turns.some((turn) => isFastServiceTier(turn.serviceTier));
-  // A request served fast on a model with no Fast mode rate has no rate in this table.
-  if (rate.fast === undefined && turns.some((turn) => isFastServiceTier(turn.serviceTier))) {
-    return {
-      schema: ACTOR_ESTIMATED_COST_SCHEMA,
-      estimatedCostUsd: null,
-      reason: "no_rate_for_model",
-      ratesAsOf: null,
-      ...(modelId ? { modelId } : {}),
-    };
+  // A request served in Fast or Ultrafast mode bills at its tier rates. Totals that the ledger
+  // does not decompose price at the highest served tier: the over-estimate direction.
+  const tierTotals: "standard" | "fast" | "ultrafast" = !tiered
+    ? hasUltrafast
+      ? "ultrafast"
+      : hasFast
+        ? "fast"
+        : "standard"
+    : "standard";
+  // A request served on an unrecognized tier or a tier this model has no rate for stays unpriced.
+  if (
+    hasUnrecognizedTier ||
+    (rate.fast === undefined && hasFast) ||
+    (rate.ultrafast === undefined && hasUltrafast)
+  ) {
+    return noRateForModel(modelId);
   }
 
   let inputUsd = 0;
@@ -576,6 +748,7 @@ export function estimateActorCost(
   let writeTotal = 0;
   let longContextTurns = 0;
   let fastTurns = 0;
+  let ultrafastTurns = 0;
 
   // Price one request's usage at one tier. Cached input is billed at a fraction of the full rate,
   // and on a session that threads provider state it is the majority of input, and pricing it at the
@@ -586,10 +759,16 @@ export function estimateActorCost(
   const priceRequest = (
     usage: { input?: number; cachedInput?: number; cacheWriteInput?: number; output?: number },
     tierable: boolean,
-    fast: boolean,
+    tier: "standard" | "fast" | "ultrafast",
   ): void => {
-    const sheet = fast && rate.fast !== undefined ? { ...rate, ...rate.fast } : rate;
-    if (fast) fastTurns += 1;
+    const sheet =
+      tier === "ultrafast" && rate.ultrafast !== undefined
+        ? { ...rate, ...rate.ultrafast }
+        : tier === "fast" && rate.fast !== undefined
+          ? { ...rate, ...rate.fast }
+          : rate;
+    if (tier === "fast") fastTurns += 1;
+    if (tier === "ultrafast") ultrafastTurns += 1;
     const reqIn = usage.input ?? 0;
     const reqOut = usage.output ?? 0;
     // Tiering applies only to a real per-request record: session totals crossing the threshold
@@ -615,7 +794,14 @@ export function estimateActorCost(
   };
 
   if (tiered) {
-    for (const turn of turns) priceRequest(turn, true, isFastServiceTier(turn.serviceTier));
+    for (const turn of turns) {
+      const turnTier = isUltrafastServiceTier(turn.serviceTier)
+        ? "ultrafast"
+        : isFastServiceTier(turn.serviceTier)
+          ? "fast"
+          : "standard";
+      priceRequest(turn, true, turnTier);
+    }
   } else {
     priceRequest(
       {
@@ -627,17 +813,23 @@ export function estimateActorCost(
           : { cacheWriteInput: tokenUsage.cacheWriteInput }),
       },
       false,
-      fastTotals,
+      tierTotals,
     );
   }
 
   inputUsd = round6(inputUsd);
   outputUsd = round6(outputUsd);
+  const resolvedSource =
+    ultrafastTurns > 0 && rate.ultrafast?.source !== undefined
+      ? rate.ultrafast.source
+      : fastTurns > 0 && rate.fast?.source !== undefined
+        ? rate.fast.source
+        : rate.source;
   return {
     schema: ACTOR_ESTIMATED_COST_SCHEMA,
     estimatedCostUsd: round6(inputUsd + outputUsd),
     ratesAsOf: rate.asOf,
-    source: fastTurns > 0 && rate.fast?.source !== undefined ? rate.fast.source : rate.source,
+    source: resolvedSource,
     ...(modelId ? { modelId } : {}),
     ...(rate.placeholder ? { placeholder: true } : {}),
     breakdown: {
@@ -649,14 +841,38 @@ export function estimateActorCost(
       ...(writeTotal > 0 ? { cacheWriteInputTokens: writeTotal } : {}),
       ...(longContextTurns > 0 ? { longContextTurns } : {}),
       ...(fastTurns > 0 ? { fastTurns } : {}),
+      ...(ultrafastTurns > 0 ? { ultrafastTurns } : {}),
     },
   };
+}
+
+/** Whether a provider-reported tier bills at standard rates. */
+function isStandardServiceTier(tier: string | undefined): boolean {
+  if (tier === undefined) return true;
+  const normalized = tier.trim().toLowerCase();
+  return (
+    normalized === "default" ||
+    normalized === "standard" ||
+    normalized === "auto" ||
+    normalized === "flex"
+  );
 }
 
 /** Whether a provider-reported tier bills at Fast mode rates. GPT-5.6 reports `priority` for a
  *  request that asked for `fast`. */
 function isFastServiceTier(tier: string | undefined): boolean {
-  return tier === "fast" || tier === "priority";
+  const normalized = tier?.trim().toLowerCase();
+  return normalized === "fast" || normalized === "priority";
+}
+
+/** Whether a provider-reported tier bills at Ultrafast mode rates (`service_tier: "ultrafast"`). */
+function isUltrafastServiceTier(tier: string | undefined): boolean {
+  return tier?.trim().toLowerCase() === "ultrafast";
+}
+
+/** Whether a provider-reported tier is outside the recognized standard/fast/ultrafast rates. */
+function isUnrecognizedServiceTier(tier: string | undefined): boolean {
+  return !isStandardServiceTier(tier) && !isFastServiceTier(tier) && !isUltrafastServiceTier(tier);
 }
 
 /**

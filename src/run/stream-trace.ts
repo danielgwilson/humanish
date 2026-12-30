@@ -35,6 +35,7 @@ import {
   liveItemsFromBytes,
 } from "./live-items.js";
 import { estimateActorCostForExecution } from "./pricing.js";
+import { recordedPricingDate } from "./participant-records.js";
 import { isRunStreamArtifact, isStreamTraceIndex, isStreamTracePath } from "./stream-shape.js";
 import type {
   DisplayedRunStream,
@@ -164,14 +165,16 @@ type RunJsonSummary = WithoutRequestLists<Omit<ActorTrace, "items">>;
  * from the totals alone could be under half the real one. A live actor read back from run.json
  * has no rows and keeps the estimate they gave.
  */
-function liveSummary(live: LiveActor): WithoutRequestLists<LiveActor> {
+function liveSummary(live: LiveActor, fallbackAt?: Date): WithoutRequestLists<LiveActor> {
   const summary = withoutRequestLists(live);
   const model = live.ids?.model;
   if (live.tokenUsage === undefined || typeof model !== "string") return summary;
   if (live.tokenUsage.turns === undefined && live.estimatedCost !== undefined) return summary;
+  const liveStartMs = typeof live.startedAt === "string" ? Date.parse(live.startedAt) : Number.NaN;
+  const at = Number.isFinite(liveStartMs) ? new Date(liveStartMs) : fallbackAt;
   return {
     ...summary,
-    estimatedCost: estimateActorCostForExecution(live.tokenUsage, model, live.executionProfile),
+    estimatedCost: estimateActorCostForExecution(live.tokenUsage, model, live.executionProfile, at),
   };
 }
 
@@ -195,7 +198,10 @@ export function splitStreamTraces(bundle: RunBundle): {
     const stream =
       written.liveActor === undefined
         ? written
-        : { ...written, liveActor: liveSummary(written.liveActor) };
+        : {
+            ...written,
+            liveActor: liveSummary(written.liveActor, recordedPricingDate(bundle, written)),
+          };
     const actor = stream.actor;
     if (actor === undefined) return stream;
     if (!Array.isArray(actor.items)) return { ...stream, actor: withoutRequestLists(actor) };

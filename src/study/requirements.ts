@@ -4,7 +4,7 @@
 // requiredKeys and requiredSubjectEnv which names to report, and `run` asks keyNamesOf which
 // key-source lines to print, so the planner alone decides what a run needs. The terminal runtime
 // key (`key-one-of`) stays with buildRuntimeAuth at run time, which also picks its placement.
-import { PARTICIPANT_VENDORS } from "../actors/computer-use/providers.js";
+import { PARTICIPANT_VENDORS, participantKeyNames } from "../actors/computer-use/providers.js";
 import { detectLocalAgents } from "../actors/local-agent/cli.js";
 import { localAgentRefusal, type LocalAgentRefusal } from "../actors/local-agent/readiness.js";
 import { analysisKeyNames, describeMissingKeys } from "../keys/key-resolution.js";
@@ -37,7 +37,9 @@ function missingKeys(
   const required = new Set(
     requirements.flatMap((requirement) => (requirement.kind === "key" ? [requirement.name] : [])),
   );
-  return KEY_ORDER.filter((name) => required.has(name) && !present(env, name));
+  return KEY_ORDER.filter(
+    (name) => required.has(name) && !participantKeyNames(name).some((alt) => present(env, alt)),
+  );
 }
 
 /** The subject env names the requirements list and `env` lacks, in declaration order. */
@@ -81,7 +83,8 @@ export function requiredSubjectEnv(requirements: readonly Requirement[]): string
 export function keyNamesOf(plan: StudyPlan): ReadonlySet<string> {
   const names = new Set<string>();
   for (const requirement of plan.requirements) {
-    if (requirement.kind === "key") names.add(requirement.name);
+    if (requirement.kind === "key")
+      for (const name of participantKeyNames(requirement.name)) names.add(name);
     if (requirement.kind === "key-one-of" || requirement.kind === "subject-env")
       for (const name of requirement.names) names.add(name);
     if (requirement.kind === "local-agent" && requirement.agent === "claude")

@@ -121,6 +121,12 @@ export interface CuaActorSessionOptions {
     usage: ActorTokenUsage,
     metadata?: CuaLiveMetadata,
   ) => void;
+  /**
+   * Optional route-level hook called when an internally constructed `participant` provider fails
+   * to confirm cleanup after the session finishes. Preserves the finished `CuaLoopResult` so the
+   * caller can record the trace and still fail execution cleanly.
+   */
+  onProviderCleanupUnconfirmed?: (reason: string) => void;
 }
 
 export async function runCuaActorSession(options: CuaActorSessionOptions): Promise<CuaLoopResult> {
@@ -132,7 +138,9 @@ export async function runCuaActorSession(options: CuaActorSessionOptions): Promi
   const strictSpend =
     options.requireReportedUsageForSpendCap === true &&
     (options.maxUsd !== undefined || options.overRunBudget !== undefined);
-  const provider = options.provider ?? defaultProvider(options.participant, strictSpend);
+  const ownedProvider =
+    options.provider === undefined ? defaultProvider(options.participant, strictSpend) : undefined;
+  const provider = options.provider ?? ownedProvider!;
   const executor = options.executor ?? defaultExecutor(options.desktop, options.executorOptions);
 
   const loopOptions: LoopRunOptions = {
@@ -178,7 +186,31 @@ export async function runCuaActorSession(options: CuaActorSessionOptions): Promi
     ...(options.onCheckpoint === undefined ? {} : { onCheckpoint: options.onCheckpoint }),
   };
 
-  const result = await runComputerUseLoopWithTaps(loopOptions);
+  const reportCleanupUnconfirmed = (error: unknown): void => {
+    const redaction = options.redaction ?? defaultRedactionHooks;
+    const reason = redaction.redactText(error instanceof Error ? error.message : String(error));
+    options.onProviderCleanupUnconfirmed?.(reason);
+  };
+  let result: CuaLoopResult;
+  try {
+    result = await runComputerUseLoopWithTaps(loopOptions);
+  } catch (error) {
+    try {
+      await ownedProvider?.close?.();
+    } catch (closeError) {
+      if (options.onProviderCleanupUnconfirmed !== undefined) reportCleanupUnconfirmed(closeError);
+    }
+    throw error;
+  }
+  try {
+    await ownedProvider?.close?.();
+  } catch (error) {
+    if (options.onProviderCleanupUnconfirmed !== undefined) {
+      reportCleanupUnconfirmed(error);
+    } else {
+      throw error;
+    }
+  }
   if (result.trace.executionProfile?.billing === "account-unknown") {
     result.trace.estimatedCost = estimateActorCostForExecution(
       result.trace.tokenUsage,

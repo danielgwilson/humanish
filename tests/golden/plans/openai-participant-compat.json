@@ -1,7 +1,7 @@
 {
   "comms-email-demo": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -19,15 +19,15 @@
     "sessions": {
       "signup-a": {
         "modelSettings": {
-          "reasoningEffort": "medium"
+          "reasoningEffort": "low"
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:6f3d9dd729548311",
               "tools": [
@@ -56,7 +56,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -69,7 +69,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -80,7 +80,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:6f3d9dd729548311",
               "tools": [
                 {
@@ -108,7 +108,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_1",
@@ -118,7 +118,7 @@
                   "call_id": "c1",
                   "output": {
                     "type": "computer_screenshot",
-                    "image_url": "sha256:dee2cf44da855e33"
+                    "image_url": "sha256:55c218fc7a5f1b05"
                   }
                 }
               ]
@@ -128,7 +128,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:6f3d9dd729548311",
               "tools": [
                 {
@@ -156,7 +156,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_2",
@@ -188,15 +188,15 @@
       },
       "signup-b": {
         "modelSettings": {
-          "reasoningEffort": "medium"
+          "reasoningEffort": "low"
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:583d17537dd2d955",
               "tools": [
@@ -225,7 +225,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -238,7 +238,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -249,7 +249,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:583d17537dd2d955",
               "tools": [
                 {
@@ -277,7 +277,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_1",
@@ -287,7 +287,7 @@
                   "call_id": "c1",
                   "output": {
                     "type": "computer_screenshot",
-                    "image_url": "sha256:dee2cf44da855e33"
+                    "image_url": "sha256:55c218fc7a5f1b05"
                   }
                 }
               ]
@@ -297,7 +297,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:583d17537dd2d955",
               "tools": [
                 {
@@ -325,7 +325,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_2",
@@ -358,8 +358,8 @@
     }
   },
   "detect-taskly-clean": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -378,16 +378,16 @@
     "sessions": {
       "lane-01": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:d4144c831df5d015",
               "tools": [
@@ -416,7 +416,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -429,7 +429,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -441,8 +441,8 @@
     }
   },
   "detect-taskly-planted": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -461,16 +461,16 @@
     "sessions": {
       "lane-01": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:d4144c831df5d015",
               "tools": [
@@ -499,7 +499,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -512,7 +512,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -524,8 +524,8 @@
     }
   },
   "detect-todomvc": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -544,16 +544,16 @@
     "sessions": {
       "lane-01": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:d57b24aad8a0d781",
               "tools": [
@@ -582,7 +582,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -595,7 +595,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -607,8 +607,8 @@
     }
   },
   "dwell-window-todomvc": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -640,16 +640,16 @@
     "sessions": {
       "lane-01": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:228531312bb352e4",
               "tools": [
@@ -678,7 +678,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -691,7 +691,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -703,8 +703,8 @@
     }
   },
   "effort-contrast-demo": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -731,13 +731,13 @@
           "reasoningEffort": "medium",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:ec1964a49ae9a858",
               "tools": [
@@ -779,7 +779,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -793,13 +793,13 @@
           "reasoningEffort": "high",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:ec1964a49ae9a858",
               "tools": [
@@ -841,7 +841,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -853,8 +853,8 @@
     }
   },
   "fanout-demo": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -878,15 +878,15 @@
     "sessions": {
       "mobile-newcomer": {
         "modelSettings": {
-          "reasoningEffort": "medium"
+          "reasoningEffort": "low"
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:6d3840db170c6a9c",
               "tools": [
@@ -915,7 +915,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -928,7 +928,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -939,7 +939,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:6d3840db170c6a9c",
               "tools": [
                 {
@@ -967,7 +967,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_1",
@@ -977,7 +977,7 @@
                   "call_id": "c1",
                   "output": {
                     "type": "computer_screenshot",
-                    "image_url": "sha256:dee2cf44da855e33"
+                    "image_url": "sha256:55c218fc7a5f1b05"
                   }
                 }
               ]
@@ -987,7 +987,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:6d3840db170c6a9c",
               "tools": [
                 {
@@ -1015,7 +1015,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_2",
@@ -1047,15 +1047,15 @@
       },
       "small-mobile-skimmer": {
         "modelSettings": {
-          "reasoningEffort": "medium"
+          "reasoningEffort": "low"
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:cec2339359921285",
               "tools": [
@@ -1084,7 +1084,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -1097,7 +1097,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -1108,7 +1108,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:cec2339359921285",
               "tools": [
                 {
@@ -1136,7 +1136,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_1",
@@ -1146,7 +1146,7 @@
                   "call_id": "c1",
                   "output": {
                     "type": "computer_screenshot",
-                    "image_url": "sha256:dee2cf44da855e33"
+                    "image_url": "sha256:55c218fc7a5f1b05"
                   }
                 }
               ]
@@ -1156,7 +1156,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:cec2339359921285",
               "tools": [
                 {
@@ -1184,7 +1184,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_2",
@@ -1216,15 +1216,15 @@
       },
       "desktop-power": {
         "modelSettings": {
-          "reasoningEffort": "medium"
+          "reasoningEffort": "low"
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:1273b26b37578272",
               "tools": [
@@ -1253,7 +1253,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -1266,7 +1266,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -1277,7 +1277,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:1273b26b37578272",
               "tools": [
                 {
@@ -1305,7 +1305,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_1",
@@ -1315,7 +1315,7 @@
                   "call_id": "c1",
                   "output": {
                     "type": "computer_screenshot",
-                    "image_url": "sha256:dee2cf44da855e33"
+                    "image_url": "sha256:55c218fc7a5f1b05"
                   }
                 }
               ]
@@ -1325,7 +1325,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:1273b26b37578272",
               "tools": [
                 {
@@ -1353,7 +1353,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_2",
@@ -1385,15 +1385,15 @@
       },
       "wide-researcher": {
         "modelSettings": {
-          "reasoningEffort": "medium"
+          "reasoningEffort": "low"
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:2c3ac624ed488f93",
               "tools": [
@@ -1422,7 +1422,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -1435,7 +1435,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -1446,7 +1446,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:2c3ac624ed488f93",
               "tools": [
                 {
@@ -1474,7 +1474,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_1",
@@ -1484,7 +1484,7 @@
                   "call_id": "c1",
                   "output": {
                     "type": "computer_screenshot",
-                    "image_url": "sha256:dee2cf44da855e33"
+                    "image_url": "sha256:55c218fc7a5f1b05"
                   }
                 }
               ]
@@ -1494,7 +1494,7 @@
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "instructions": "sha256:2c3ac624ed488f93",
               "tools": [
                 {
@@ -1522,7 +1522,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "previous_response_id": "resp_2",
@@ -1555,8 +1555,8 @@
     }
   },
   "later-tab-emulation": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -1576,16 +1576,16 @@
     "sessions": {
       "phone-newcomer": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:d5cdff82dbcfab05",
               "tools": [
@@ -1614,7 +1614,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -1627,7 +1627,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -1639,8 +1639,8 @@
     }
   },
   "lobby-trivia-3player": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -1664,8 +1664,8 @@
     }
   },
   "participant-camera": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -1684,16 +1684,16 @@
     "sessions": {
       "lane-01": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:6d77bdb8f8752eb9",
               "tools": [
@@ -1722,7 +1722,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -1735,7 +1735,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -1747,8 +1747,8 @@
     }
   },
   "persona-contrast-demo": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -1770,16 +1770,16 @@
     "sessions": {
       "impatient-expert": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:2f46c090d6fdf565",
               "tools": [
@@ -1808,7 +1808,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -1821,7 +1821,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -1832,16 +1832,16 @@
       },
       "patient-newcomer": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:ec1964a49ae9a858",
               "tools": [
@@ -1870,7 +1870,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -1883,7 +1883,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -1895,8 +1895,8 @@
     }
   },
   "shared-world-concurrent-demo": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -1922,8 +1922,8 @@
     }
   },
   "shared-world-concurrent-live": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -1943,8 +1943,8 @@
     }
   },
   "signup-email-verify": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -1966,16 +1966,16 @@
     "sessions": {
       "newcomer": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:670bfad9d3b9ffc3",
               "tools": [
@@ -2004,7 +2004,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -2017,7 +2017,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -2028,16 +2028,16 @@
       },
       "power-user": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:120148d3e66b94b6",
               "tools": [
@@ -2066,7 +2066,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -2079,7 +2079,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }
@@ -2091,8 +2091,8 @@
     }
   },
   "tui-self-study": {
-    "model": "gpt-6.1-sol",
-    "pricedModel": "gpt-6.1-sol",
+    "model": "gpt-6.1-terra",
+    "pricedModel": "gpt-6.1-terra",
     "requirements": [
       {
         "kind": "key",
@@ -2111,16 +2111,16 @@
     "sessions": {
       "lane-01": {
         "modelSettings": {
-          "reasoningEffort": "medium",
+          "reasoningEffort": "low",
           "maxOutputTokens": 8192
         },
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.1-terra",
         "requests": [
           {
             "url": "https://api.openai.com/v1/responses",
             "participantKey": true,
             "body": {
-              "model": "gpt-6.1-sol",
+              "model": "gpt-6.1-terra",
               "max_output_tokens": 1024,
               "instructions": "sha256:7a6bb8be0e230d7c",
               "tools": [
@@ -2149,7 +2149,7 @@
               ],
               "truncation": "auto",
               "reasoning": {
-                "effort": "medium",
+                "effort": "low",
                 "summary": "auto"
               },
               "input": [
@@ -2162,7 +2162,7 @@
                     },
                     {
                       "type": "input_image",
-                      "image_url": "sha256:dee2cf44da855e33"
+                      "image_url": "sha256:55c218fc7a5f1b05"
                     }
                   ]
                 }

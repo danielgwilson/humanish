@@ -61,7 +61,7 @@ export function isBrainId(value: string): value is BrainId {
 export interface ParticipantSettings {
   model: string;
   reasoningEffort?: ReasoningEffort;
-  serviceTier?: "fast";
+  serviceTier?: "fast" | "ultrafast";
 }
 
 /** Parse `--participant <model[@effort]>` and `--service-tier`; throws on a value the CLI would refuse. */
@@ -71,8 +71,8 @@ export function parseParticipant(spec: string, serviceTier?: string): Participan
     throw new Error(`--participant takes model or model@effort, got ${spec}.`);
   if (effort !== undefined && !isReasoningEffort(effort))
     throw new Error(`--participant effort must be one of: ${reasoningEffortNames()}, got ${effort}.`);
-  if (serviceTier !== undefined && serviceTier !== "fast")
-    throw new Error(`--service-tier takes fast, got ${serviceTier}.`);
+  if (serviceTier !== undefined && serviceTier !== "fast" && serviceTier !== "ultrafast")
+    throw new Error(`--service-tier takes fast or ultrafast, got ${serviceTier}.`);
   return {
     model,
     ...(effort === undefined ? {} : { reasoningEffort: effort }),

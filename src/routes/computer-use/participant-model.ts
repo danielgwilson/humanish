@@ -132,6 +132,7 @@ export function participantSessionOptions(
   ready: ReadyParticipantDesktop,
   provider: CuaProvider | undefined,
   writeScreenshot: NonNullable<CuaActorSessionOptions["writeScreenshot"]>,
+  pricingAt: Date = new Date(),
 ): CuaActorSessionOptions {
   const { executor, inbox, onCheckpoint } = ready;
   // The fail-closed spend cap (caps.maxUsd) is wired into the loop as maxUsd + an
@@ -168,6 +169,7 @@ export function participantSessionOptions(
               usage,
               provider?.version ?? capModelId,
               provider?.executionProfile,
+              pricingAt,
             ).estimatedCostUsd,
         }),
     executor,
@@ -201,6 +203,7 @@ export function participantSessionOptions(
               usage,
               provider?.version ?? capModelId,
               provider?.executionProfile,
+              pricingAt,
             ).estimatedCostUsd;
             deps.runBudget!.note(spec.planned.id, estimate);
             const crossed = deps.runBudget!.crossed();
@@ -222,7 +225,11 @@ export function participantSessionOptions(
             items: readonly ActorTraceItem[],
             usage: ActorTokenUsage,
             metadata?: CuaLiveMetadata,
-          ): void => deps.onTrace?.(spec.planned.id, items, usage, metadata),
+          ): void =>
+            deps.onTrace?.(spec.planned.id, items, usage, {
+              ...metadata,
+              startedAt: pricingAt.toISOString(),
+            }),
         }),
   };
 }
@@ -304,6 +311,7 @@ export async function recordParticipantTrace(
   deps: ParticipantModelDeps,
   session: CuaLoopResult,
   warnings: string[],
+  pricingAt: Date = new Date(),
 ): Promise<void> {
   // Per-participant model-token cost estimate, attached to the trace before it is persisted (the model
   // id is authoritative here: provider.version). Kept at the study boundary so the pure loop
@@ -313,6 +321,7 @@ export async function recordParticipantTrace(
     session.trace.tokenUsage,
     session.trace.ids.model,
     session.trace.executionProfile,
+    pricingAt,
   );
   await writeContainedOutputFile(
     deps.artifactRoot,

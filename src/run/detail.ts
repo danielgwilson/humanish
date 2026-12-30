@@ -17,7 +17,11 @@ import { estimateActorCostForExecution } from "./pricing.js";
 import { resolveRunPath } from "./locate.js";
 import { RUN_BUNDLE_FILE, type RunBundle, type StoredRunBundle } from "./bundle.js";
 import { savedCaption } from "./participant-caption.js";
-import { recordedPersonaId, streamParticipantIdOf } from "./participant-records.js";
+import {
+  recordedPersonaId,
+  recordedPricingDate,
+  streamParticipantIdOf,
+} from "./participant-records.js";
 import type { RunStream } from "./streams.js";
 import {
   ContainedReadRefusedError,
@@ -97,6 +101,7 @@ interface ActorTraceFacts {
   /** Running usage during a live run; the finished trace carries its own `estimatedCost`. */
   tokenUsage?: Record<string, unknown>;
   ids?: { model?: string };
+  startedAt?: string;
   items?: { kind?: string; title?: string; text?: string; at?: string; lifecycle?: string }[];
 }
 
@@ -137,6 +142,7 @@ function participantFrom(
   stream: StreamFacts,
   index: number,
   savedPersonaId?: string,
+  pricingAt?: Date,
 ): RunParticipant {
   // A live run's flush wins over the finished trace: while both exist, the live one is the newer
   // account of what is happening.
@@ -166,7 +172,7 @@ function participantFrom(
     ...(typeof trace.counts?.turns === "number" ? { turns: trace.counts.turns } : {}),
     ...(typeof trace.counts?.actions === "number" ? { actions: trace.counts.actions } : {}),
     ...(thoughts > 0 ? { thoughts } : {}),
-    ...costOf(trace, stream.traceUnavailable === undefined),
+    ...costOf(trace, stream.traceUnavailable === undefined, pricingAt),
     ...(stream.traceUnavailable === undefined
       ? {}
       : { evidenceUnavailable: stream.traceUnavailable }),
@@ -185,7 +191,11 @@ function participantFrom(
  * shown: long-context pricing needs each request's input size, and the totals alone can price
  * under half of what the rows give.
  */
-function costOf(trace: ActorTraceFacts, rowsLoaded: boolean): { estimatedCostUsd?: number | null } {
+function costOf(
+  trace: ActorTraceFacts,
+  rowsLoaded: boolean,
+  fallbackAt?: Date,
+): { estimatedCostUsd?: number | null } {
   if (trace.executionProfile?.billing === "account-unknown") return { estimatedCostUsd: null };
   const recorded = trace.estimatedCost?.estimatedCostUsd;
   if (recorded !== undefined) return { estimatedCostUsd: recorded };
@@ -193,8 +203,16 @@ function costOf(trace: ActorTraceFacts, rowsLoaded: boolean): { estimatedCostUsd
   const usage = trace.tokenUsage;
   const model = trace.ids?.model;
   if (usage === undefined || typeof model !== "string") return {};
+  const traceStartMs =
+    typeof trace.startedAt === "string" ? Date.parse(trace.startedAt) : Number.NaN;
+  const at = Number.isFinite(traceStartMs) ? new Date(traceStartMs) : fallbackAt;
   try {
-    const estimated = estimateActorCostForExecution(usage as never, model, trace.executionProfile);
+    const estimated = estimateActorCostForExecution(
+      usage as never,
+      model,
+      trace.executionProfile,
+      at,
+    );
     // A model `src/run/pricing.ts` cannot price yields no figure rather than a wrong one.
     return typeof estimated?.estimatedCostUsd === "number"
       ? { estimatedCostUsd: estimated.estimatedCostUsd }
@@ -237,7 +255,7 @@ export async function readRunDetail(cwdInput: string, runId: string): Promise<Ru
   const runPaths = await resolveRunPath(cwd, runId).catch(() => null);
   if (runPaths === null) return null;
 
-  type BundleFacts = Partial<Pick<RunBundle, "simulations">> & {
+  type BundleFacts = Partial<Pick<RunBundle, "simulations" | "createdAt">> & {
     streams?: StreamFacts[];
     runId?: string;
   };
@@ -271,7 +289,12 @@ export async function readRunDetail(cwdInput: string, runId: string): Promise<Ru
     schema: RUN_DETAIL_SCHEMA,
     runId: bundle.runId ?? runId,
     participants: streams.map((stream, index) =>
-      participantFrom(stream, index, recordedPersonaId(bundle, stream)),
+      participantFrom(
+        stream,
+        index,
+        recordedPersonaId(bundle, stream),
+        recordedPricingDate(bundle, stream),
+      ),
     ),
     ...(isPathInside(cwd, observerAbsolute)
       ? { observerPath: path.relative(cwd, observerAbsolute) }

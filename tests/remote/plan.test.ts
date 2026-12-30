@@ -276,6 +276,30 @@ describe("a study that needs this machine", () => {
     const result = remote(study("cuAppUrl", PUBLIC_APP), { studyPath: "/elsewhere/remote.yaml" });
     expect(result).toMatchObject({ ok: false, reason: expect.stringContaining("outside") });
   });
+
+  it("refuses GOOGLE_API_KEY as an external email catch token on a Gemini participant study", () => {
+    const result = remote(
+      study("cuAppUrl", {
+        ...PUBLIC_APP,
+        actor: { type: "computer-use", model: "gemini-helium", mission: "Sign up." },
+        execution: { target: "modal-desktop", timeoutMs: 60_000 },
+        comms: {
+          email: {
+            kind: "fake",
+            external: {
+              catchBaseUrl: "https://catch.example.test",
+              inboxBaseUrl: "https://inbox.example.test",
+              authTokenEnv: "GOOGLE_API_KEY",
+            },
+          },
+        },
+      }),
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("GOOGLE_API_KEY"),
+    });
+  });
 });
 
 describe("a live terminal study", () => {

@@ -394,8 +394,18 @@ export function serviceTierValidationReason(config: StudyConfig): string | null 
   )
     return "actor.serviceTier is supported only by API computer-use participants (computer-use and openai-computer-use); terminal, local-agent, scripted and custom in-process routes do not send it.";
   const resolved = actorParticipantModel(actor);
+  const isOpenAi = resolved === undefined || !resolved.ok || resolved.vendor === "openai";
   const model = resolved?.ok === true ? resolved.model : (actor.model ?? "");
-  if (participantRate(model)?.fast === undefined) {
+  if (actor.serviceTier === "ultrafast") {
+    if (!isOpenAi || participantRate(model)?.ultrafast === undefined) {
+      const priced = Object.keys(MODEL_RATES)
+        .filter((id) => participantRate(id)?.ultrafast !== undefined)
+        .sort();
+      return `actor.serviceTier: ultrafast needs an Ultrafast mode rate for model "${model}", and humanish has none, so it could not price the run. Models with an Ultrafast mode rate: ${priced.join(", ")}. Use one of them, or remove serviceTier.`;
+    }
+    return null;
+  }
+  if (!isOpenAi || participantRate(model)?.fast === undefined) {
     const priced = Object.keys(MODEL_RATES)
       .filter((id) => participantRate(id)?.fast !== undefined)
       .sort();

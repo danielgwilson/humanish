@@ -40,6 +40,9 @@ const ANTHROPIC_BETAS = "compact-2026-01-12,thinking-binding-controls-2026-08-01
 /** The model an Anthropic participant runs when none is named. */
 export const DEFAULT_ANTHROPIC_CU_MODEL = "claude-haiku-5-5";
 
+/** The effort level an Anthropic participant sends when none is named. */
+export const DEFAULT_ANTHROPIC_CU_EFFORT: AnthropicEffort = "medium";
+
 /**
  * The output limit every request carries when the caller names none. The API requires one, so it
  * is always sent and recorded. It also bounds the server's compaction of a long session: on a
@@ -201,7 +204,7 @@ const isAnthropicEffort = (effort: string): effort is AnthropicEffort =>
   (ANTHROPIC_EFFORTS as readonly string[]).includes(effort);
 
 function anthropicEffort(effort: ReasoningEffort | undefined): AnthropicEffort {
-  if (effort === undefined) return "medium";
+  if (effort === undefined) return DEFAULT_ANTHROPIC_CU_EFFORT;
   if (isAnthropicEffort(effort)) return effort;
   throw new RangeError(
     `reasoningEffort "${effort}" has no Anthropic equivalent; use one of ${ANTHROPIC_EFFORTS.join(", ")}.`,

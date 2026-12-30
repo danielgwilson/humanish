@@ -73,8 +73,10 @@ export async function runCuaParticipant(
     );
   }
   // One that waited for a slot until its scheduled end would only be asked for its closing report.
-  const pastEnd = pastEndReason(deps.end, deps.now());
+  const startedAtMs = deps.now();
+  const pastEnd = pastEndReason(deps.end, startedAtMs);
   if (pastEnd !== undefined) return skippedOutcome(spec, pastEnd);
+  const pricingAt = new Date(startedAtMs);
   const noCredits = deps.credits?.notStartedReason();
   if (noCredits !== undefined)
     return { ...skippedOutcome(spec, noCredits), outOfCredits: "not_started" };
@@ -100,10 +102,14 @@ export async function runCuaParticipant(
     if (deps.credits?.notStartedReason() !== undefined) notStarted = DESKTOP_CLOSED_FOR_CREDITS;
     else
       session = await deps.runSession({
-        ...participantSessionOptions(spec, deps, ready, model.provider, writeScreenshot),
+        ...participantSessionOptions(spec, deps, ready, model.provider, writeScreenshot, pricingAt),
         onOutOfCredits: () => {
           ranOutOfCredits = true;
           deps.credits?.trip();
+        },
+        onProviderCleanupUnconfirmed: () => {
+          warnings.push("Model provider cleanup is unconfirmed.");
+          providerCleanupError = "Model provider cleanup is unconfirmed.";
         },
       });
   } catch (error) {
@@ -140,7 +146,7 @@ export async function runCuaParticipant(
     else sessionError = desktopFailure;
   }
   const replacedFrames = await frames.finish(session?.trace);
-  if (session) await recordParticipantTrace(spec, deps, session, warnings);
+  if (session) await recordParticipantTrace(spec, deps, session, warnings, pricingAt);
   const { noEngagement, selfReportedBlocker, reportedFriction } = judgeParticipantSession(
     session,
     deps,

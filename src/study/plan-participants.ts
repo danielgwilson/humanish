@@ -54,8 +54,8 @@ export interface DesktopParticipant extends Participant {
     readonly dwell?: DwellWindow;
     readonly reasoningEffort?: ReasoningEffort;
     readonly maxOutputTokens?: number;
-    /** actor.serviceTier: OpenAI Fast mode on every request. */
-    readonly serviceTier?: "fast";
+    /** actor.serviceTier: OpenAI Fast or Ultrafast mode on every request. */
+    readonly serviceTier?: "fast" | "ultrafast";
     /** actor.maxWaitMs: the longest one wait or one turn of only waits lasts. */
     readonly maxWaitMs?: number;
     /** execution.pointer, else `jump` on a phone: how the pointer reaches each target on a

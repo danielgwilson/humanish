@@ -3,6 +3,7 @@ import { PNG } from "pngjs";
 import { describe, expect, it } from "vitest";
 
 import { createAnthropicMessagesProvider } from "../../../src/actors/computer-use/anthropic-provider.js";
+import { createGeminiComputerUseProvider } from "../../../src/actors/computer-use/google-provider.js";
 import {
   runComputerUseLoop,
   type CuaAction,
@@ -64,7 +65,7 @@ const openAi = (() => {
   (waitCall.output as Json[])[0]!.actions = [{ type: "wait" }];
   return {
     vendor: "openai",
-    model: "gpt-6.1-sol",
+    model: "gpt-6.1-terra",
     create: (fetchFn) =>
       // An output limit lets a capped session book a lost request at a bounded worst case.
       createOpenAiResponsesProvider({
@@ -129,7 +130,85 @@ const anthropic = (() => {
   } satisfies Column;
 })();
 
-const COLUMNS: readonly Column[] = [openAi, anthropic];
+const google = (() => {
+  const reply = (
+    parts: unknown[],
+    usage: { prompt: number; candidates: number; thoughts?: number },
+    finishReason = "STOP",
+  ): Json => ({
+    candidates: [{ finishReason, content: { role: "model", parts } }],
+    usageMetadata: {
+      promptTokenCount: usage.prompt,
+      candidatesTokenCount: usage.candidates,
+      ...(usage.thoughts === undefined ? {} : { thoughtsTokenCount: usage.thoughts }),
+      totalTokenCount: usage.prompt + usage.candidates + (usage.thoughts ?? 0),
+    },
+  });
+  const closingJson = JSON.stringify({
+    summary: "Added the Buy milk task cleanly.",
+    frictionReports: [],
+    impressions: [],
+  });
+  return {
+    vendor: "google",
+    model: "gemini-helium",
+    create: (fetchFn) =>
+      createGeminiComputerUseProvider({
+        apiKey: "AIza-synthetic-key",
+        fetchFn,
+        delayFn: noDelay,
+        env: {},
+        maxOutputTokens: 8_192,
+      }),
+    batch: ok(
+      reply(
+        [
+          {
+            functionCall: {
+              id: "g_click",
+              name: "click_at",
+              args: { x: 250, y: 200 },
+            },
+            thoughtSignature: "sig_click",
+          },
+          {
+            functionCall: {
+              id: "g_key",
+              name: "key_combination",
+              args: { keys: "Enter" },
+            },
+            thoughtSignature: "sig_key",
+          },
+        ],
+        { prompt: 1200, candidates: 45, thoughts: 30 },
+      ),
+    ),
+    batchKinds: ["click", "keypress"],
+    waitOnly: ok(
+      reply([{ functionCall: { id: "g_wait", name: "wait_5_seconds", args: {} } }], {
+        prompt: 900,
+        candidates: 20,
+      }),
+    ),
+    ending: ok(reply([{ text: "I added the Buy milk task." }], { prompt: 1400, candidates: 35 })),
+    outputLimit: ok(
+      reply([{ text: "Starting to..." }], { prompt: 1100, candidates: 8192 }, "MAX_TOKENS"),
+    ),
+    refusal: ok({
+      promptFeedback: { blockReason: "SAFETY" },
+      usageMetadata: { promptTokenCount: 800, candidatesTokenCount: 0, totalTokenCount: 800 },
+    }),
+    closingProse: ok(
+      reply([{ text: "Everything worked fine." }], { prompt: 1500, candidates: 25 }),
+    ),
+    closingReport: ok(reply([{ text: closingJson }], { prompt: 1600, candidates: 60 })),
+    strictClosing: (body) =>
+      (body.generationConfig as Json | undefined)?.responseJsonSchema !== undefined,
+    billedInput: (body) => (body.usageMetadata as Json).promptTokenCount as number,
+  } satisfies Column;
+})();
+
+const COLUMNS: readonly Column[] = [openAi, anthropic, google];
 
 const SCREEN = PNG.sync.write(new PNG({ width: 1440, height: 950 }));
 

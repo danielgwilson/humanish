@@ -606,7 +606,8 @@ study needs depends on its participant and analyst:
 | Participant                                                 | Keys                                                                                                                                                 |
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `openai-computer-use`, or `computer-use` on a `gpt-*` model | `E2B_API_KEY`, `OPENAI_API_KEY`                                                                                                                      |
-| `computer-use` with `model: claude-haiku-5-5`               | `E2B_API_KEY`, `ANTHROPIC_API_KEY` (`humanish keys set anthropic`); `OPENAI_API_KEY` for findings                                                    |
+| `computer-use` on `claude-haiku-5-5` or `claude-sonnet-5-6` | `E2B_API_KEY`, `ANTHROPIC_API_KEY` (`humanish keys set anthropic`); `OPENAI_API_KEY` for findings                                                    |
+| `computer-use` on `gemini-*`                                | `E2B_API_KEY`, `GEMINI_API_KEY` (`humanish keys set gemini`); `OPENAI_API_KEY` for findings                                                          |
 | `local-agent` with `localAgent: codex`                      | `E2B_API_KEY` and `codex login`; the findings analysis uses the same Codex account                                                                   |
 | `local-agent` with `localAgent: claude`                     | `E2B_API_KEY` and `claude auth login`; `OPENAI_API_KEY` for findings; without it, a signed-in Codex can analyze the run (the run prints the command) |
 

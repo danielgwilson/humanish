@@ -101,7 +101,11 @@ node node_modules/humanish/examples/participant/run.mjs
 
 `runComputerUseLoop` is the loop underneath, for a caller that owns its own evidence;
 `defaultRedactionHooks` is the redaction it requires. `createOpenAiResponsesProvider` builds the
-default brain, and `ComputerUseAdmissionLimitError` is how a provider refuses a request before sending it.
+default brain (defaulting to HTTP for direct callers so processes exit without extra teardown;
+pass `transport: "websocket"` to reuse one Responses WebSocket across turns and call
+`await provider.close?.()` in a `finally` block), `createGeminiComputerUseProvider` builds a brain
+on Google Gemini 4, and `ComputerUseAdmissionLimitError` is how a provider refuses a request before
+sending it.
 
 `createAnthropicMessagesProvider` builds a brain on Claude: the Anthropic Messages API with Claude's
 own computer-use toolset, on `claude-haiku-5-5` unless `model` names another. It takes

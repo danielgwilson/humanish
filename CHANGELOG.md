@@ -30,6 +30,18 @@ The Unreleased section holds the full notes for the next version until it is tag
   native DOM `stopWhen.textIncludes` probes, mobile viewport emulation (`execution.desktop.fidelity`),
   and browser time zones, and defaults to paced human input (character-by-character CDP key events
   and Fitts's-law pointer glides honoring `execution.pointer`).
+- Added Dec-2026 computer-use participant models and rates: OpenAI `gpt-6.1-terra`, `gpt-6.2-sol`
+  (including `actor.serviceTier: ultrafast`) and `gpt-6.3-astra`, Anthropic `claude-sonnet-5-6`,
+  and the new Google Gemini 4 computer-use vendor (`actor.provider: google`, models `gemini-helium`,
+  `gemini-4-neon` and `gemini-4-hydrogen` with `GEMINI_API_KEY`).
+- Changed the default OpenAI computer-use participant to `gpt-6.1-terra` at `low` reasoning effort
+  (set `reasoningEffort: medium` for habit-persona calibration studies). `gpt-6.1-sol` remains
+  supported and priced, and stays the default post-run analyst at `medium` effort.
+- Enabled OpenAI Responses WebSocket transport (`wss://api.openai.com/v1/responses`) with automatic
+  HTTP fallback and confirmed socket teardown for OpenAI study participants, plus JPEG wire encoding
+  (`imageFormat: "jpeg"` default, keeping `"png"` fallback) for lower per-turn latency. Direct
+  library calls to `createOpenAiResponsesProvider` default to `"http"` and can opt into
+  `transport: "websocket"` with `await provider.close?.()`.
 
 ## 0.162.0: Every command reads a run's state the same way, and a remote run reports like a local one (2026-12-13)
 

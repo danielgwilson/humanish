@@ -334,7 +334,7 @@ export interface CuaProvider {
     readonly reasoningEffort: ReasoningEffort;
     readonly maxOutputTokens?: number;
     /** The processing tier every request asks for; absent asks for none. */
-    readonly serviceTier?: "fast";
+    readonly serviceTier?: "fast" | "ultrafast";
   };
   readonly capabilities: ActorCapabilities;
   /**
@@ -661,7 +661,8 @@ export type LoopRunOptions = CuaLoopOptions &
 export type CuaLiveMetadata = Pick<
   ActorTrace,
   "executionProfile" | "providerRequests" | "historyTurnsOmitted"
->;
+> &
+  Partial<Pick<ActorTrace, "startedAt">>;
 
 /** What runComputerUseLoop returns; the public name for an actor session result. */
 export type CuaLoopResult = ActorSessionResult;

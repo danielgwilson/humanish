@@ -1251,14 +1251,16 @@ Core-owned fields:
   is part of who the participant was rather than of how the instrument was tuned
   (docs/principles/actor-fidelity.md), so a trace without it is a result missing
   half its sample description
-- optional `modelSettings.serviceTier`: `fast` when the study declared
-  `actor.serviceTier: fast`, so every first-party OpenAI CUA request carried
-  `service_tier: "fast"` (OpenAI Fast mode). Absent when undeclared. Each
+- optional `modelSettings.serviceTier`: `fast` or `ultrafast` when the study
+  declared `actor.serviceTier`, so every first-party OpenAI CUA request carried
+  `service_tier: "fast"` (OpenAI Fast mode) or `service_tier: "ultrafast"`
+  (OpenAI Ultrafast mode). Absent when undeclared. Each
   `tokenUsage.turns[]` record of such a trace has `serviceTier`, the tier the
   response says served it: `priority` or `fast` bill at the model's Fast mode rate
-  in `src/run/pricing.ts`, and `default`, which OpenAI serves when Fast mode
-  traffic ramps too fast, bills at the standard rate. `estimatedCost.breakdown.fastTurns`
-  counts the requests priced at the fast rate.
+  in `src/run/pricing.ts`, `ultrafast` bills at its Ultrafast mode rate, and
+  `default`, which OpenAI serves when traffic ramps too fast, bills at the
+  standard rate. `estimatedCost.breakdown.fastTurns` and
+  `estimatedCost.breakdown.ultrafastTurns` count the requests priced at each tier.
 - optional `modelSettings.maxOutputTokens`: the declared positive integer
   `actor.maxOutputTokens`, passed to every first-party OpenAI CUA response
   request, including reasoning output. Absent when undeclared. The first request
@@ -1953,19 +1955,25 @@ provider:
 ```ts
 import { createOpenAiResponsesProvider, defaultRedactionHooks, runComputerUseLoop } from "humanish";
 
-const result = await runComputerUseLoop({
-  instructions,
-  persona,
-  executor,
-  timeoutMs,
-  // Without singleDispatch the provider may resend a request whose spend is unknown.
-  provider: createOpenAiResponsesProvider({ apiKey, model, singleDispatch: true }),
-  redaction: defaultRedactionHooks,
-  now: Date.now,
-  maxUsd,
-  estimateTurnCostUsd,
-  requireReportedUsageForSpendCap: true,
-});
+// Without singleDispatch the provider may resend a request whose spend is unknown.
+const provider = createOpenAiResponsesProvider({ apiKey, model, singleDispatch: true });
+let result;
+try {
+  result = await runComputerUseLoop({
+    instructions,
+    persona,
+    executor,
+    timeoutMs,
+    provider,
+    redaction: defaultRedactionHooks,
+    now: Date.now,
+    maxUsd,
+    estimateTurnCostUsd,
+    requireReportedUsageForSpendCap: true,
+  });
+} finally {
+  await provider.close?.();
+}
 ```
 
 `requireReportedUsageForSpendCap` applies together with `maxUsd` or `overRunBudget`. No built-in

@@ -104,16 +104,20 @@ API surface.
    is `computer-use`: `resolveParticipantModel` (`src/actors/computer-use/models.ts`)
    picks the vendor from `actor.model`, or from `actor.provider` for a model the
    participant model table does not list. `openai-computer-use` is the same
-   actor with the vendor pinned to OpenAI. Two API providers implement
-   `ComputerUseProvider`, each a wire, conversation and provider file triple in
-   `src/actors/computer-use/` with a row in the vendor registry
-   (`providers.ts`: key name, default model, documented effort levels,
-   screenshot limit and constructor): the OpenAI Responses provider
-   (`createOpenAiResponsesProvider`) and the Anthropic Messages provider
+   actor with the vendor pinned to OpenAI. Three API providers implement
+   `ComputerUseProvider`, each in `src/actors/computer-use/` with a row in the
+   vendor registry (`providers.ts`: key name, default model, default effort,
+   documented effort levels, screenshot limit and constructor): the OpenAI
+   Responses provider (`createOpenAiResponsesProvider`, defaulting to
+   `gpt-6.1-terra` at `low` effort over a persistent WebSocket with JPEG frames
+   and automatic HTTP fallback), the Anthropic Messages provider
    (`createAnthropicMessagesProvider`: Claude's `computer_toolset_20260801` on
-   `claude-haiku-5-5`). A third vendor adds its provider files, a vendor row,
-   its model rows, an egress row in `src/substrates/e2b/egress-keys.ts` when
-   its key travels as one header, and its rates. A Gemini provider is roadmap. Screenshots are the
+   `claude-haiku-5-5` and `claude-sonnet-5-6`) and the Google Gemini 4
+   computer-use provider (`createGeminiComputerUseProvider` on `gemini-helium`,
+   `gemini-4-neon` and `gemini-4-hydrogen`). Another vendor adds its provider
+   files, a vendor row, its model rows, an egress row in
+   `src/substrates/e2b/egress-keys.ts` when its key travels as one header, and
+   its rates. Screenshots are the
    largest new public-safety surface, and the original stance here
    (field-blurred plus OCR-scrubbed before any public artifact, fail-closed)
    enforced a default at capture-time; 0.6.0 recanted it. Current policy:
