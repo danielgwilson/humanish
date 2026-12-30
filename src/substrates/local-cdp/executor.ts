@@ -28,6 +28,7 @@ import {
   cdpModifiers,
   dispatchGlidePath,
   dispatchPacedText,
+  expandDragPath,
   mouseButtonMask,
   movePointerTo,
   normalizePlaywrightKey,
@@ -211,21 +212,25 @@ async function dispatchClickAction(
 
 async function dispatchDragAction(
   runtime: ActionRuntime,
-  pathPoints: readonly PointerPosition[],
+  rawPathPoints: readonly PointerPosition[],
   heldKeys: readonly string[] | undefined,
   signal: AbortSignal | undefined,
 ): Promise<void> {
-  if (pathPoints.length < 2) return;
+  if (rawPathPoints.length < 2) return;
   const { cdp } = runtime.activeTarget();
-  const first = pathPoints[0]!;
-  const last = pathPoints.at(-1)!;
   const modifiers = cdpModifiers(heldKeys);
   const clamp = (pt: PointerPosition): PointerPosition => ({
     x: Math.max(0, Math.min(runtime.width - 1, Math.round(pt.x))),
     y: Math.max(0, Math.min(runtime.height - 1, Math.round(pt.y))),
   });
-  const start = clamp(first);
-  const end = clamp(last);
+  const pathPoints = expandDragPath(
+    rawPathPoints.map(clamp),
+    `local-cdp-drag-${runtime.state.totalActions}`,
+    runtime.paced,
+  );
+  const start = clamp(pathPoints[0]!);
+  const end = clamp(pathPoints.at(-1)!);
+  const steps = pathPoints.slice(1);
   if (runtime.touchEnabled) {
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchStart",
@@ -233,21 +238,21 @@ async function dispatchDragAction(
       modifiers,
     });
     const startedAt = performance.now();
-    const steps = pathPoints.slice(1);
     for (let index = 0; index < steps.length; index += 1) {
       signal?.throwIfAborted();
+      if (runtime.paced) {
+        const waitMs = Math.round(
+          startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
+        );
+        if (waitMs > 0) await abortableSleep(waitMs, signal);
+        signal?.throwIfAborted();
+      }
       const clamped = clamp(steps[index]!);
       await cdp.send("Input.dispatchTouchEvent", {
         type: "touchMove",
         touchPoints: [{ x: clamped.x, y: clamped.y }],
         modifiers,
       });
-      if (runtime.paced && index < steps.length - 1) {
-        const remaining = Math.round(
-          startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
-        );
-        if (remaining > 0) await abortableSleep(remaining, signal);
-      }
     }
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchEnd",
@@ -281,9 +286,15 @@ async function dispatchDragAction(
     modifiers,
   });
   const startedAt = performance.now();
-  const steps = pathPoints.slice(1);
   for (let index = 0; index < steps.length; index += 1) {
     signal?.throwIfAborted();
+    if (runtime.paced) {
+      const waitMs = Math.round(
+        startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
+      );
+      if (waitMs > 0) await abortableSleep(waitMs, signal);
+      signal?.throwIfAborted();
+    }
     const clamped = clamp(steps[index]!);
     await cdp.send("Input.dispatchMouseEvent", {
       type: "mouseMoved",
@@ -292,12 +303,6 @@ async function dispatchDragAction(
       buttons: runtime.state.pressedButtons | 1,
       modifiers,
     });
-    if (runtime.paced && index < steps.length - 1) {
-      const remaining = Math.round(
-        startedAt + (index + 1) * POINTER_GLIDE_STEP_MS - performance.now(),
-      );
-      if (remaining > 0) await abortableSleep(remaining, signal);
-    }
   }
   await cdp.send("Input.dispatchMouseEvent", {
     type: "mouseReleased",
@@ -392,6 +397,7 @@ async function runCdpAction(
       await dispatchClickAction(runtime, action.x, action.y, "left", 3, action.heldKeys, signal);
       return;
     case "move": {
+      const touchContact = runtime.touchEnabled && (runtime.state.pressedButtons & 1) !== 0;
       runtime.state.pointer = await movePointerTo({
         cdp,
         current: runtime.state.pointer,
@@ -399,7 +405,8 @@ async function runCdpAction(
         viewport: { width: runtime.width, height: runtime.height },
         modifiers: cdpModifiers(action.heldKeys),
         buttons: runtime.state.pressedButtons,
-        glide: runtime.glideEnabled,
+        touchContact,
+        glide: runtime.glideEnabled || (touchContact && runtime.paced),
         seed: `local-cdp-move-${runtime.state.totalActions}-${action.x}-${action.y}`,
         signal,
         onGlideMove: () => {
@@ -592,6 +599,7 @@ export async function createLocalCdpExecutor(
               stepMs,
               viewport: { width, height },
               buttons: state.pressedButtons,
+              touchContact: touchEnabled && (state.pressedButtons & 1) !== 0,
               signal: combined,
               onGlideMove: (pos) => {
                 state.pointer = pos;

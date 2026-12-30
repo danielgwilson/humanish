@@ -1,7 +1,9 @@
-// Viewport screenshot capture (1:1 CSS pixels even under high-DPR mobile emulation),
-// native DOM text/title/scroll probes, and CDP geometry read-back for local CDP sessions.
+// Viewport screenshot capture (1:1 CSS pixels even under high device pixel ratio and zoomed
+// mobile viewports), full-page DOM text/title/scroll probes, and CDP geometry read-back.
 
 import type { CDPSession, Page } from "playwright-core";
+
+const MAX_OBSERVED_DOM_TEXT_CHARS = 2_000_000;
 
 export interface LocalCdpGeometryRead {
   readonly viewport?: {
@@ -27,8 +29,9 @@ export interface LocalCdpGeometryRead {
 }
 
 /**
- * Capture the active visual viewport as a PNG at 1:1 CSS pixel scale so high-DPR mobile
- * emulation frames align with model pointer coordinates and zoom crops even when scrolled.
+ * Capture the active visual viewport as a PNG sized to the declared CSS viewport, accounting for
+ * both device pixel ratio and mobile visual-viewport zoom (such as wide pages without a viewport
+ * meta tag) so captured frames match what the participant sees and align with pointer coordinates.
  */
 export async function captureViewportPng(args: {
   readonly cdp: CDPSession;
@@ -45,20 +48,23 @@ export async function captureViewportPng(args: {
   }
   const metrics = await cdp.send("Page.getLayoutMetrics");
   const vp = metrics.cssVisualViewport;
+  const clipWidth = vp.clientWidth > 0 ? vp.clientWidth : width;
+  const clipHeight = vp.clientHeight > 0 ? vp.clientHeight : height;
+  const scale = width / clipWidth / deviceScaleFactor;
   const { data } = await cdp.send("Page.captureScreenshot", {
     format: "png",
     clip: {
       x: vp.pageX,
       y: vp.pageY,
-      width,
-      height,
-      scale: 1 / deviceScaleFactor,
+      width: clipWidth,
+      height: clipHeight,
+      scale,
     },
   });
   return Buffer.from(data, "base64");
 }
 
-/** Read current URL, document title, scroll offset, and visible DOM text for stop conditions. */
+/** Read current URL, document title, scroll offset, and rendered DOM text for stop conditions. */
 export async function readNativeDomState(page: Page): Promise<{
   url: string;
   title: string;
@@ -67,7 +73,7 @@ export async function readNativeDomState(page: Page): Promise<{
 }> {
   const fallbackUrl = page.url();
   try {
-    return await page.evaluate(() => {
+    return await page.evaluate((maxChars) => {
       const g = globalThis as unknown as {
         location?: { href?: string };
         document?: { title?: string; body?: { innerText?: string } };
@@ -77,9 +83,9 @@ export async function readNativeDomState(page: Page): Promise<{
         url: g.location?.href || "",
         title: g.document?.title || "",
         scrollY: Math.round(g.window?.scrollY || 0),
-        text: (g.document?.body?.innerText || "").slice(0, 20_000),
+        text: (g.document?.body?.innerText || "").slice(0, maxChars),
       };
-    });
+    }, MAX_OBSERVED_DOM_TEXT_CHARS);
   } catch {
     return { url: fallbackUrl, title: "", scrollY: 0, text: "" };
   }

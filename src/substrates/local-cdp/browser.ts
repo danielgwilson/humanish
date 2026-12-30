@@ -165,6 +165,57 @@ function matchesRequestedBrowser(
   return false;
 }
 
+const ALLOWED_BROWSER_ENV_KEYS = new Set([
+  "PATH",
+  "Path",
+  "PATHEXT",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "DISPLAY",
+  "WAYLAND_DISPLAY",
+  "XAUTHORITY",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "LANG",
+  "LANGUAGE",
+  "TZ",
+  "FONTCONFIG_PATH",
+  "FONTCONFIG_FILE",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "PLAYWRIGHT_BROWSERS_PATH",
+  "SYSTEMROOT",
+  "SystemRoot",
+  "WINDIR",
+  "COMSPEC",
+  "LOCALAPPDATA",
+  "APPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "USERPROFILE",
+]);
+
+/**
+ * Strip model keys, tokens and unrelated host credentials before spawning any browser probe or
+ * Chromium subprocess, keeping only minimal OS, display, locale and path variables.
+ */
+export function sanitizedBrowserEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (ALLOWED_BROWSER_ENV_KEYS.has(key) || key.startsWith("LC_") || key.startsWith("XDG_")) {
+      clean[key] = value;
+    }
+  }
+  return clean;
+}
+
 async function readWindowsProductVersion(
   executablePath: string,
   env: Readonly<Record<string, string | undefined>>,
@@ -177,7 +228,7 @@ async function readWindowsProductVersion(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", script],
       {
-        env: { ...env, HUMANISH_PROBE_EXE: executablePath },
+        env: { ...sanitizedBrowserEnv(env), HUMANISH_PROBE_EXE: executablePath },
         timeout: 4_000,
         maxBuffer: 64 * 1024,
       },
@@ -208,7 +259,7 @@ export async function probeLocalBrowser(
   }
   try {
     const { stdout } = await execFileAsync(executablePath, ["--version"], {
-      env,
+      env: sanitizedBrowserEnv(env),
       timeout: 5_000,
       maxBuffer: 256 * 1024,
     });

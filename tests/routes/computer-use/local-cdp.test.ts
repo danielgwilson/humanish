@@ -401,6 +401,29 @@ describe("prepareLocalCdpRun cleanup accounting", () => {
     await prepared.close();
   });
 
+  it("bounds hung initial geometry reads during prepare and confirms Chromium cleanup", async () => {
+    const config = parseLocalCdp();
+    const closeSpy = vi.fn(async () => ({ status: "released" as const, userDataDirRemoved: true }));
+    const createExecutor = vi.fn(async () =>
+      fakeHandle({
+        readGeometry: async () => await new Promise<never>(() => {}),
+        close: closeSpy,
+      }),
+    );
+    const prepared = prepareLocalCdpRun({ cwd, config, dryRun: false, createExecutor });
+    const warnings: string[] = [];
+    const run = plannedRuns(config)[0]!;
+    const desktop = prepared.localDesktop.desktop(run, warnings, {} as PreparedOutputRoot);
+
+    const started = performance.now();
+    await expect(desktop.prepare()).rejects.toThrow("Initial local CDP geometry read timed out.");
+    expect(performance.now() - started).toBeLessThan(3_500);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(desktop.snapshot().released).toBe(true);
+    expect(prepared.localDesktop.analysisRefusal()).toBeUndefined();
+    await prepared.close();
+  });
+
   it("blocks automatic analysis when browser or userDataDir cleanup is unconfirmed", async () => {
     const config = parseLocalCdp();
     const createExecutor = vi.fn(async () =>

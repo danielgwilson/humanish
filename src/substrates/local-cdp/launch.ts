@@ -1,5 +1,5 @@
-// Ephemeral Chromium launch, sandboxed context lifecycle, per-hop CDP Fetch and WebSocket
-// trust fencing, mobile emulation, active-tab tracking, and identity-verified teardown.
+// Ephemeral Chromium launch, sandboxed context lifecycle, loopback trust proxy plus per-hop
+// CDP Fetch and WebSocket fencing, mobile emulation, active-tab tracking, and verified teardown.
 
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -20,9 +20,11 @@ import {
   defaultChromeUserAgent,
   findLocalBrowser,
   probeLocalBrowser,
+  sanitizedBrowserEnv,
   type LocalBrowserBinary,
 } from "./browser.js";
 import { abortableSleep } from "./pacing.js";
+import { startLocalCdpTrustProxy, type LocalCdpTrustProxy } from "./proxy.js";
 import {
   defaultHostResolver,
   isLocalCdpRequestAllowedAsync,
@@ -150,8 +152,8 @@ async function applyEmulationToSession(
 }
 
 /**
- * Install per-hop CDP Fetch request fencing on one page session. Unlike Playwright's
- * `context.route`, CDP Fetch fires before every HTTP redirect hop as well as initial requests.
+ * Install per-hop CDP Fetch fencing on a page session to block non-network schemes (file://,
+ * chrome://) and disallowed document navigations alongside the connection-layer proxy.
  */
 async function attachFetchBoundary(
   cdp: CDPSession,
@@ -349,6 +351,8 @@ async function wireContextBoundaries(args: {
 interface TeardownState {
   context: BrowserContext | undefined;
   launchPromise: Promise<BrowserContext> | undefined;
+  launchRejected: boolean;
+  trustProxy: LocalCdpTrustProxy | undefined;
   closeRequested: boolean;
   readonly sessions: Map<Page, CDPSession>;
   readonly userDataDir: string;
@@ -363,7 +367,7 @@ async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseRe
   const deadline = Date.now() + TEARDOWN_BUDGET_MS;
   const remaining = () => Math.max(0, deadline - Date.now());
 
-  if (!state.context && state.launchPromise) {
+  if (!state.context && state.launchPromise && !state.launchRejected) {
     try {
       state.context = await withClearedTimeout(
         state.launchPromise,
@@ -371,21 +375,15 @@ async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseRe
         "Timed out waiting for Chromium launch to settle during teardown.",
       );
     } catch {
-      // Launch rejected or outlived the teardown deadline; late resolution closes itself below.
+      // Launch rejected or outlived teardown; late settlement handles cleanup below.
     }
   }
 
-  let browserClosed = state.context !== undefined || state.launchPromise === undefined;
-  if (state.sessions.size > 0) {
-    const detachAll = Promise.allSettled(
-      [...state.sessions.values()].map((session) => session.detach().catch(() => {})),
-    );
-    await withClearedTimeout(detachAll, remaining(), "CDP session detach timed out.").catch(
-      () => {},
-    );
-    state.sessions.clear();
-  }
+  let browserClosed =
+    state.launchPromise === undefined || (state.context === undefined && state.launchRejected);
 
+  // Close Chromium with Fetch interception and the trust proxy still active so shutdown cannot
+  // issue unfenced requests. Only tear down the proxy and profile after Chromium exits.
   if (state.context) {
     const browser = state.context.browser();
     try {
@@ -408,21 +406,79 @@ async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseRe
     }
   }
 
+  if (!browserClosed) {
+    return { status: "failed", userDataDirRemoved: false };
+  }
+
+  state.sessions.clear();
+  if (state.trustProxy) {
+    await withClearedTimeout(
+      state.trustProxy.close(),
+      Math.max(500, remaining()),
+      "Local CDP trust proxy close timed out.",
+    ).catch(() => {});
+    state.trustProxy = undefined;
+  }
+
   const userDataDirRemoved = await removeOwnedUserDataDir(
     state.userDataDir,
     state.profileIdentity,
     deadline,
   );
   return {
-    status: browserClosed && userDataDirRemoved ? "released" : "failed",
+    status: userDataDirRemoved ? "released" : "failed",
     userDataDirRemoved,
   };
 }
 
+function attachLateLaunchCleanup(
+  launchPromise: Promise<BrowserContext>,
+  state: TeardownState,
+): void {
+  void launchPromise.then(
+    (lateContext) => {
+      if (!state.closeRequested) return;
+      state.context = lateContext;
+      void lateContext
+        .close()
+        .catch(() => {})
+        .finally(() => {
+          const proxyClose = state.trustProxy
+            ? state.trustProxy.close().catch(() => {})
+            : Promise.resolve();
+          state.trustProxy = undefined;
+          void proxyClose.finally(() => {
+            void removeOwnedUserDataDir(
+              state.userDataDir,
+              state.profileIdentity,
+              Date.now() + 2_000,
+            ).catch(() => {});
+          });
+        });
+    },
+    () => {
+      state.launchRejected = true;
+      if (!state.closeRequested) return;
+      const proxyClose = state.trustProxy
+        ? state.trustProxy.close().catch(() => {})
+        : Promise.resolve();
+      state.trustProxy = undefined;
+      void proxyClose.finally(() => {
+        void removeOwnedUserDataDir(
+          state.userDataDir,
+          state.profileIdentity,
+          Date.now() + 2_000,
+        ).catch(() => {});
+      });
+    },
+  );
+}
+
 /**
  * Launch an isolated sandboxed local Chrome or Chromium context with an ephemeral userDataDir,
- * non-webdriver flags, matching viewport and screen geometry, per-hop CDP Fetch and WebSocket
- * trust fencing, optional mobile emulation, and bounded idempotent teardown wired to AbortSignal.
+ * sanitized subprocess environment, non-webdriver flags, matching viewport and screen geometry,
+ * connection-layer loopback proxy plus per-hop CDP Fetch fencing, optional mobile emulation,
+ * and bounded teardown coordinated with Humanish's AbortSignal.
  */
 export async function launchLocalCdpBrowser(
   appUrl: string,
@@ -443,6 +499,7 @@ export async function launchLocalCdpBrowser(
   const userDataDir = await mkdtemp(path.join(tmpdir(), "humanish-local-cdp-"));
   const stat = await lstat(userDataDir);
   let closing: Promise<LocalCdpCloseResult> | undefined;
+  let releasedResult: LocalCdpCloseResult | undefined;
 
   const onSignalAbort = () => {
     void close();
@@ -450,6 +507,8 @@ export async function launchLocalCdpBrowser(
   const teardownState: TeardownState = {
     context: undefined,
     launchPromise: undefined,
+    launchRejected: false,
+    trustProxy: undefined,
     closeRequested: false,
     sessions: new Map<Page, CDPSession>(),
     userDataDir,
@@ -459,11 +518,24 @@ export async function launchLocalCdpBrowser(
   };
 
   function close(): Promise<LocalCdpCloseResult> {
-    return (closing ??= runBoundedTeardown(teardownState));
+    if (releasedResult) return Promise.resolve(releasedResult);
+    if (closing) return closing;
+    const attempt = runBoundedTeardown(teardownState).then((result) => {
+      if (result.status === "released" && result.userDataDirRemoved) {
+        releasedResult = result;
+      } else {
+        closing = undefined;
+      }
+      return result;
+    });
+    closing = attempt;
+    return attempt;
   }
 
   try {
     await seedCleanProfile(userDataDir, appUrl);
+    options.signal?.throwIfAborted();
+    teardownState.trustProxy = await startLocalCdpTrustProxy(boundary, resolveHost);
     options.signal?.throwIfAborted();
 
     const userAgent =
@@ -473,6 +545,12 @@ export async function launchLocalCdpBrowser(
       executablePath: binary.executablePath,
       chromiumSandbox: true,
       serviceWorkers: "block",
+      // Let Humanish's own interrupt handlers run graceful teardown and remove userDataDir.
+      handleSIGINT: false,
+      handleSIGTERM: false,
+      handleSIGHUP: false,
+      env: sanitizedBrowserEnv(options.env ?? process.env),
+      proxy: { server: teardownState.trustProxy.serverUrl, bypass: "<-loopback>" },
       ignoreDefaultArgs: ["--enable-automation"],
       args: buildChromeArgs(options),
       viewport: { width: options.width, height: options.height },
@@ -484,24 +562,7 @@ export async function launchLocalCdpBrowser(
       timezoneId: options.timeZone ?? "UTC",
     });
     teardownState.launchPromise = launchPromise;
-    // Close any late-resolving context if abort/teardown won the race before launch finished.
-    void launchPromise.then(
-      (lateContext) => {
-        if (teardownState.closeRequested && teardownState.context !== lateContext) {
-          void lateContext
-            .close()
-            .catch(() => {})
-            .finally(() => {
-              void removeOwnedUserDataDir(
-                userDataDir,
-                teardownState.profileIdentity,
-                Date.now() + 2_000,
-              ).catch(() => {});
-            });
-        }
-      },
-      () => {},
-    );
+    attachLateLaunchCleanup(launchPromise, teardownState);
 
     const context = await raceWithAbort(launchPromise, options.signal);
     teardownState.context = context;

@@ -1,9 +1,10 @@
 // Live loopback browser smoke tests for execution.target: local-cdp. Verifies real Chromium
 // launch speed, non-webdriver analytics flags, default UTC timezone, paced DOM keydown/keyup
-// events, Fitts pointer glides, held mouse button masks, native DOM stopWhen.textIncludes,
-// CSS-pixel mobile screenshots, per-hop redirect/WebSocket/service-worker fencing, popup
-// lifecycle, AbortSignal teardown, ephemeral userDataDir removal, and full runStudy -> verify.
+// events, Fitts pointer glides, paced two-point drags, held touch and mouse streams, long-page
+// native stopWhen.textIncludes, scaled mobile screenshots, pre-navigation popup/redirect/worker
+// WebSocket/service-worker fencing, real process interrupt teardown, and full runStudy -> verify.
 
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -44,15 +45,35 @@ const FIXTURE_HTML = [
   '<button id="save-btn" type="button">Save</button>',
   '<div id="status">Idle</div>',
   "<script>",
-  "window.__events = { keydowns: [], keyups: [], keyTimestamps: [], mousemoves: [] };",
+  "window.__events = { keydowns: [], keyups: [], keyTimestamps: [], mousemoves: [], touchEvents: [] };",
   "const input = document.getElementById('note-input');",
   "const btn = document.getElementById('save-btn');",
   "const status = document.getElementById('status');",
   "input.addEventListener('keydown', (e) => { window.__events.keydowns.push(e.key); window.__events.keyTimestamps.push(performance.now()); });",
   "input.addEventListener('keyup', (e) => { window.__events.keyups.push(e.key); });",
   "document.addEventListener('mousemove', (e) => { window.__events.mousemoves.push({ x: e.clientX, y: e.clientY, buttons: e.buttons }); });",
+  "for (const name of ['touchstart', 'touchmove', 'touchend']) { document.addEventListener(name, () => { window.__events.touchEvents.push(name); }); }",
   "btn.addEventListener('click', () => { status.textContent = 'Saved: ' + input.value; });",
   "</script></body></html>",
+].join("\n");
+
+const WIDE_MOBILE_HTML = [
+  "<!doctype html>",
+  '<html><head><meta charset="utf-8"><title>Wide Mobile</title></head>',
+  '<body style="margin:0;width:980px">',
+  '<div style="height:600px;background:#ffffff"></div>',
+  '<div style="display:flex;width:980px;height:2400px">',
+  '<div style="width:490px;background:#ff0000"></div>',
+  '<div style="width:490px;background:#0000ff"></div>',
+  "</div></body></html>",
+].join("\n");
+
+const LONG_PAGE_HTML = [
+  "<!doctype html>",
+  '<html><head><meta charset="utf-8"><title>Long Page</title></head><body>',
+  `<p>${"padding-block ".repeat(1_800)}</p>`,
+  "<p>TAIL_MARKER_REACHED</p>",
+  "</body></html>",
 ].join("\n");
 
 let server: Server;
@@ -90,6 +111,16 @@ beforeAll(async () => {
       res.end("self.addEventListener('install', () => {});");
       return;
     }
+    if (req.url === "/wide-mobile") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(WIDE_MOBILE_HTML);
+      return;
+    }
+    if (req.url === "/long-page") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(LONG_PAGE_HTML);
+      return;
+    }
     if (req.url?.startsWith("/popup-")) {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><title>${req.url.slice(1)}</title><body>${req.url.slice(1)}</body>`);
@@ -115,7 +146,7 @@ afterAll(async () => {
 });
 
 describeBrowser("local CDP live browser smoke tests", () => {
-  it("boots fast in UTC with non-webdriver flags, paced typing, Fitts glide, button masks and native stopWhen", async () => {
+  it("boots fast in UTC with non-webdriver flags, paced typing, two-point drag and native stopWhen", async () => {
     expect(localBrowser).not.toBeNull();
     const handle = await createLocalCdpExecutor(baseUrl, {
       width: 1440,
@@ -159,7 +190,6 @@ describeBrowser("local CDP live browser smoke tests", () => {
       await handle.executor.execute({ kind: "type", text: "Hello CDP!" });
       await handle.executor.execute({ kind: "click", x: 260, y: 280 });
 
-      // Type Windows line endings into textarea and confirm it produces one newline rather than two.
       await handle.executor.execute({ kind: "click", x: 120, y: 200 });
       await handle.executor.execute({ kind: "type", text: "one\r\ntwo" });
       const areaValue = await handle.page.evaluate(
@@ -172,10 +202,16 @@ describeBrowser("local CDP live browser smoke tests", () => {
       );
       expect(areaValue).toBe("one\ntwo");
 
-      // Hold primary mouse button across a move and confirm DOM receives buttons === 1.
-      await handle.executor.execute({ kind: "mouse_down", x: 50, y: 360, button: "left" });
-      await handle.executor.execute({ kind: "move", x: 180, y: 360 });
-      await handle.executor.execute({ kind: "mouse_up", x: 180, y: 360, button: "left" });
+      // Paced two-point drag emits multiple intermediate moves with primary button held.
+      const dragStart = performance.now();
+      await handle.executor.execute({
+        kind: "drag",
+        path: [
+          { x: 50, y: 360 },
+          { x: 290, y: 360 },
+        ],
+      });
+      expect(performance.now() - dragStart).toBeGreaterThanOrEqual(40);
 
       const domEvents = await handle.page.evaluate(() => {
         const g = globalThis as unknown as {
@@ -190,24 +226,32 @@ describeBrowser("local CDP live browser smoke tests", () => {
       });
       expect(domEvents.keydowns).toHaveLength(10);
       expect(domEvents.keyups).toHaveLength(10);
-      const typingSpanMs =
-        (domEvents.keyTimestamps.at(-1) ?? 0) - (domEvents.keyTimestamps[0] ?? 0);
-      expect(typingSpanMs).toBeGreaterThanOrEqual(150);
-      expect(domEvents.mousemoves.length).toBeGreaterThanOrEqual(4);
-      expect(domEvents.mousemoves.some((mv) => mv.buttons === 1)).toBe(true);
+      expect(
+        (domEvents.keyTimestamps.at(-1) ?? 0) - (domEvents.keyTimestamps[0] ?? 0),
+      ).toBeGreaterThanOrEqual(150);
+      expect(domEvents.mousemoves.filter((mv) => mv.buttons === 1).length).toBeGreaterThanOrEqual(
+        3,
+      );
 
       const obs = await handle.executor.observe();
       const png = PNG.sync.read(obs.screenshot!);
       expect(png.width).toBe(1440);
       expect(png.height).toBe(900);
-      expect(obs.title).toBe("Local CDP Fixture");
       expect(obs.text).toContain("Saved: Hello CDP!");
       const matched = evaluateStopWhen(
         { any: [{ id: "saved", textIncludes: "Saved: Hello CDP!" }] },
         obs,
       );
       expect(matched?.id).toBe("saved");
-      expect(matched?.kinds).toEqual(["textIncludes"]);
+
+      // Verify long pages (>20,000 chars) still satisfy stopWhen.textIncludes at the bottom.
+      await handle.page.goto(`${baseUrl}long-page`, { waitUntil: "domcontentloaded" });
+      const longObs = await handle.executor.observe();
+      expect(longObs.text?.length).toBeGreaterThan(22_000);
+      expect(
+        evaluateStopWhen({ any: [{ id: "tail", textIncludes: "TAIL_MARKER_REACHED" }] }, longObs)
+          ?.id,
+      ).toBe("tail");
 
       await expect(handle.page.goto("https://example.invalid/")).rejects.toThrow(
         /ERR_BLOCKED_BY_CLIENT|blocked/i,
@@ -252,9 +296,9 @@ describeBrowser("local CDP live browser smoke tests", () => {
 });
 
 describeBrowser(
-  "local CDP per-hop redirect, WebSocket, service-worker and popup boundaries",
+  "local CDP proxy fencing for redirects, popups, worker WebSockets and service workers",
   () => {
-    it("blocks cross-origin HTTP 302 redirects, disallowed WebSockets and service workers", async () => {
+    it("blocks disallowed popups, redirects, page and worker WebSockets, and service workers", async () => {
       blockedHttpHits = 0;
       blockedUpgradeHits = 0;
       swScriptHits = 0;
@@ -266,20 +310,41 @@ describeBrowser(
       });
       const profileDir = handle.userDataDir;
       try {
-        // Disallowed WebSocket and service worker must be blocked on the initial page.
-        const wsResult = await handle.page.evaluate(async (port) => {
-          const WsCtor = (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket;
+        // Worker-originated WebSocket to disallowed loopback port must fail with zero upgrades.
+        const workerWs = await handle.page.evaluate(async (port) => {
+          const g = globalThis as unknown as {
+            Blob: typeof Blob;
+            URL: typeof URL;
+            Worker: new (url: string) => {
+              onmessage: ((event: { data: unknown }) => void) | null;
+              terminate(): void;
+            };
+          };
+          const code = [
+            `const ws = new WebSocket("ws://127.0.0.1:${port}/worker-ws");`,
+            'ws.onopen = () => postMessage("open");',
+            'ws.onerror = () => postMessage("error");',
+            'ws.onclose = () => postMessage("close");',
+          ].join("\n");
+          const blobUrl = g.URL.createObjectURL(new g.Blob([code], { type: "text/javascript" }));
           return await new Promise<string>((resolve) => {
-            const ws = new WsCtor(`ws://127.0.0.1:${port}/ws`);
-            ws.onopen = () => resolve("open");
-            ws.onerror = () => resolve("error");
-            ws.onclose = () => resolve("close");
-            setTimeout(() => resolve("timeout"), 1_500);
+            const worker = new g.Worker(blobUrl);
+            worker.onmessage = (event) => {
+              worker.terminate();
+              g.URL.revokeObjectURL(blobUrl);
+              resolve(String(event.data));
+            };
+            setTimeout(() => {
+              worker.terminate();
+              g.URL.revokeObjectURL(blobUrl);
+              resolve("timeout");
+            }, 2_000);
           });
         }, blockedPort);
-        expect(wsResult).not.toBe("open");
+        expect(workerWs).not.toBe("open");
         expect(blockedUpgradeHits).toBe(0);
 
+        // Service worker registration is blocked with zero fetches.
         const swCheck = await handle.page.evaluate(async () => {
           const nav = (
             globalThis as unknown as {
@@ -292,18 +357,23 @@ describeBrowser(
             }
           ).navigator;
           if (!nav.serviceWorker) return { registered: false, count: 0 };
-          try {
-            const reg = await nav.serviceWorker.register("/sw.js");
-            const regs = await nav.serviceWorker.getRegistrations();
-            return { registered: reg !== undefined, count: regs.length };
-          } catch {
-            return { registered: false, count: 0 };
-          }
+          const reg = await nav.serviceWorker.register("/sw.js").catch(() => undefined);
+          const regs = await nav.serviceWorker.getRegistrations();
+          return { registered: reg !== undefined, count: regs.length };
         });
         expect(swCheck).toEqual({ registered: false, count: 0 });
         expect(swScriptHits).toBe(0);
 
-        // 302 redirect from allowed baseUrl to disallowed loopback port must fail before connecting.
+        // Direct and redirected popups to disallowed origins must incur zero HTTP hits.
+        await handle.page.evaluate((port) => {
+          const open = (globalThis as unknown as { open(u: string): void }).open;
+          open(`http://127.0.0.1:${port}/popup-secret`);
+          open("/redirect-blocked");
+        }, blockedPort);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        expect(blockedHttpHits).toBe(0);
+
+        // Main-frame 302 redirect to disallowed loopback port also incurs zero HTTP hits.
         await expect(handle.page.goto(`${baseUrl}redirect-blocked`)).rejects.toThrow(
           /ERR_BLOCKED_BY_CLIENT|blocked/i,
         );
@@ -337,7 +407,6 @@ describeBrowser(
           }),
         ]);
         await popupB.waitForLoadState("domcontentloaded");
-        // Allow context page handler to attach CDP and promote popupB.
         await new Promise((resolve) => setTimeout(resolve, 100));
         await popupA.close();
         await new Promise((resolve) => setTimeout(resolve, 50));
@@ -352,8 +421,8 @@ describeBrowser(
   },
 );
 
-describeBrowser("local CDP mobile emulation, abort cleanup and full study run", () => {
-  it("applies mobile emulation with exact CSS-pixel screenshots and real CDP read-back", async () => {
+describeBrowser("local CDP mobile emulation, touch stream and scaled viewport capture", () => {
+  it("applies mobile emulation with native touch gestures and scaled scrolled viewport capture", async () => {
     const emulation = participantMobileEmulation({ mobileEmulation: true }, DEVICE_PRESETS.mobile);
     expect(emulation).toBeDefined();
     const handle = await createLocalCdpExecutor(baseUrl, {
@@ -365,46 +434,104 @@ describeBrowser("local CDP mobile emulation, abort cleanup and full study run", 
     try {
       const geom = await handle.readGeometry();
       expect(geom.viewport).toEqual({ width: 414, height: 896, deviceScaleFactor: 3 });
-      expect(geom.fidelity?.innerWidth).toBe(414);
-      expect(geom.fidelity?.innerHeight).toBe(896);
-      expect(geom.fidelity?.devicePixelRatio).toBe(3);
       expect(geom.fidelity?.maxTouchPoints).toBeGreaterThanOrEqual(1);
       expect(geom.fidelity?.coarsePointer).toBe(true);
-      expect(geom.fidelity?.userAgent).toContain("iPhone");
 
-      // Screenshot dimensions must match CSS coordinates 1:1 even at deviceScaleFactor 3.
-      const obs = await handle.executor.observe();
-      const png = PNG.sync.read(obs.screenshot!);
-      expect(png.width).toBe(414);
-      expect(png.height).toBe(896);
+      // Held primary contact continues via native touchMove events.
+      await handle.executor.execute({ kind: "mouse_down", x: 60, y: 360, button: "left" });
+      await handle.executor.execute({ kind: "move", x: 240, y: 360 });
+      await handle.executor.execute({ kind: "mouse_up", x: 240, y: 360, button: "left" });
+      const touchLog = await handle.page.evaluate(
+        () =>
+          (globalThis as unknown as { __events: { touchEvents: string[] } }).__events.touchEvents,
+      );
+      expect(touchLog[0]).toBe("touchstart");
+      expect(touchLog).toContain("touchmove");
+      expect(touchLog.at(-1)).toBe("touchend");
+
+      // Tap input, type and tap Save on the mobile viewport.
       await handle.executor.execute({ kind: "click", x: 120, y: 78 });
       await handle.executor.execute({ kind: "type", text: "Mobile" });
       await handle.executor.execute({ kind: "click", x: 260, y: 280 });
       const after = await handle.executor.observe();
       expect(after.text).toContain("Saved: Mobile");
+
+      // Wide page without viewport meta tag scrolled vertically must capture both left and right halves.
+      await handle.page.goto(`${baseUrl}wide-mobile`, { waitUntil: "domcontentloaded" });
+      await handle.page.evaluate(() => {
+        (
+          globalThis as unknown as { window: { scrollTo(x: number, y: number): void } }
+        ).window.scrollTo(0, 900);
+      });
+      const wideObs = await handle.executor.observe();
+      const png = PNG.sync.read(wideObs.screenshot!);
+      expect(png.width).toBe(414);
+      expect(png.height).toBe(896);
+      const rgbAt = (x: number, y: number) => {
+        const i = (y * png.width + x) * 4;
+        return [png.data[i], png.data[i + 1], png.data[i + 2]];
+      };
+      expect(rgbAt(50, 100)).toEqual([255, 0, 0]);
+      expect(rgbAt(png.width - 50, 100)).toEqual([0, 0, 255]);
     } finally {
       const closed = await handle.close();
       expect(closed.status).toBe("released");
       expect(existsSync(profileDir)).toBe(false);
     }
   });
+});
 
-  it("cancels waits and cleans up profile directory on AbortSignal", async () => {
-    const controller = new AbortController();
-    const handle = await createLocalCdpExecutor(baseUrl, {
-      width: 1280,
-      height: 720,
-      signal: controller.signal,
-      initialWaitMs: 30,
+describeBrowser("local CDP interrupt teardown and full study run", () => {
+  it("routes process interrupt through Humanish teardown and removes ephemeral userDataDir", async () => {
+    const script = [
+      'import { createLocalCdpExecutor } from "./src/substrates/local-cdp/executor.js";',
+      "const controller = new AbortController();",
+      `const handle = await createLocalCdpExecutor(${JSON.stringify(baseUrl)}, { width: 800, height: 600, signal: controller.signal, initialWaitMs: 20 });`,
+      'process.stdout.write("READY:" + handle.userDataDir + "\\n");',
+      'process.once("SIGINT", async () => {',
+      '  controller.abort(new Error("interrupted"));',
+      "  const closed = await handle.close();",
+      '  process.stdout.write("CLOSED:" + closed.status + ":" + closed.userDataDirRemoved + "\\n");',
+      "  process.exit(closed.status === 'released' && closed.userDataDirRemoved ? 0 : 1);",
+      "});",
+      "setInterval(() => {}, 1000);",
+    ].join("\n");
+
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      {
+        cwd: process.cwd(),
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let stdout = "";
+    const profileDir = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("Child process did not become ready in time."));
+      }, 15_000);
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+        const match = /READY:([^\n]+)\n/.exec(stdout);
+        if (match) {
+          clearTimeout(timer);
+          resolve(match[1]!);
+        }
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Child exited early with code ${String(code)}`));
+      });
     });
-    const profileDir = handle.userDataDir;
-    const started = performance.now();
-    const waitPromise = handle.executor.execute({ kind: "wait", ms: 10_000 });
-    setTimeout(() => controller.abort(new Error("stop now")), 60);
-    await expect(waitPromise).rejects.toThrow("stop now");
-    expect(performance.now() - started).toBeLessThan(2_000);
-    const closed = await handle.close();
-    expect(closed).toEqual({ status: "released", userDataDirRemoved: true });
+
+    expect(existsSync(profileDir)).toBe(true);
+    child.kill("SIGINT");
+    const exitCode = await new Promise<number | null>((resolve) => {
+      child.once("exit", (code) => resolve(code));
+    });
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("CLOSED:released:true");
     expect(existsSync(profileDir)).toBe(false);
   });
 

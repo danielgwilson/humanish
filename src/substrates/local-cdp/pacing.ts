@@ -185,10 +185,61 @@ function describeAsciiKey(ch: string): AsciiKeyDescriptor {
   return { key: ch, windowsVirtualKeyCode: ch.toUpperCase().charCodeAt(0), modifiers: 0 };
 }
 
+async function dispatchPointerStep(args: {
+  readonly cdp: Pick<CDPSession, "send">;
+  readonly x: number;
+  readonly y: number;
+  readonly modifiers: number;
+  readonly buttons: number | undefined;
+  readonly touchContact: boolean;
+}): Promise<void> {
+  const { cdp, x, y, modifiers, buttons, touchContact } = args;
+  if (touchContact) {
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [{ x, y }],
+      modifiers,
+    });
+    return;
+  }
+  const buttonField = buttons && buttons > 0 ? { buttons } : {};
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x,
+    y,
+    modifiers,
+    ...buttonField,
+  });
+}
+
+/**
+ * Expand sparse two-point drag paths into intermediate Fitts samples when pacing is enabled so
+ * short-specification drags move smoothly rather than jumping in a single step.
+ */
+export function expandDragPath(
+  pathPoints: readonly PointerPosition[],
+  seed: string,
+  paced: boolean,
+): readonly PointerPosition[] {
+  if (!paced || pathPoints.length !== 2) return pathPoints;
+  const start = pathPoints[0]!;
+  const end = pathPoints[1]!;
+  if (Math.hypot(end.x - start.x, end.y - start.y) < 18) return pathPoints;
+  const curve = planPointerGlide(start, end, seed);
+  const steps = Math.max(3, Math.round(curve.durationMs / POINTER_GLIDE_STEP_MS));
+  const expanded: PointerPosition[] = [start];
+  for (let step = 1; step <= steps; step += 1) {
+    const pt = curve.position(step / steps);
+    expanded.push({ x: pt.x, y: pt.y });
+  }
+  return expanded;
+}
+
 /**
  * Move the pointer from `current` to `(tx, ty)`. In glide mode with pacing enabled, follows a
- * Fitts's-law curve scheduled against monotonic deadlines so CDP dispatch latency does not
- * compound on top of planned duration. Preserves any held `buttons` mask across moves.
+ * Fitts's-law curve scheduling each sample at its planned deadline before dispatch so endpoint
+ * arrival matches the planned duration without compounding CDP round-trip latency. Preserves
+ * held mouse buttons or continues an active touch contact with `touchMove` events.
  */
 export async function movePointerTo(args: {
   readonly cdp: Pick<CDPSession, "send">;
@@ -197,26 +248,31 @@ export async function movePointerTo(args: {
   readonly viewport: { readonly width: number; readonly height: number };
   readonly modifiers: number;
   readonly buttons?: number | undefined;
+  readonly touchContact?: boolean | undefined;
   readonly glide: boolean;
   readonly seed: string;
   readonly signal?: AbortSignal | undefined;
   readonly onGlideMove: () => void;
 }): Promise<PointerPosition> {
-  const { cdp, current, target, viewport, modifiers, buttons, glide, seed, signal, onGlideMove } =
-    args;
+  const {
+    cdp,
+    current,
+    target,
+    viewport,
+    modifiers,
+    buttons,
+    touchContact = false,
+    glide,
+    seed,
+    signal,
+    onGlideMove,
+  } = args;
   const tx = Math.max(0, Math.min(viewport.width - 1, Math.round(target.x)));
   const ty = Math.max(0, Math.min(viewport.height - 1, Math.round(target.y)));
   const distance = Math.hypot(tx - current.x, ty - current.y);
-  const buttonField = buttons && buttons > 0 ? { buttons } : {};
   if (!glide || distance < 18) {
     signal?.throwIfAborted();
-    await cdp.send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: tx,
-      y: ty,
-      modifiers,
-      ...buttonField,
-    });
+    await dispatchPointerStep({ cdp, x: tx, y: ty, modifiers, buttons, touchContact });
     return { x: tx, y: ty };
   }
 
@@ -227,56 +283,54 @@ export async function movePointerTo(args: {
   let pos = current;
   for (let step = 1; step <= steps; step += 1) {
     signal?.throwIfAborted();
+    const waitMs = Math.round(startedAt + step * stepIntervalMs - performance.now());
+    if (waitMs > 0) await abortableSleep(waitMs, signal);
+    signal?.throwIfAborted();
     const pt = curve.position(step / steps);
     const nx = Math.max(0, Math.min(viewport.width - 1, Math.round(pt.x)));
     const ny = Math.max(0, Math.min(viewport.height - 1, Math.round(pt.y)));
     pos = { x: nx, y: ny };
     onGlideMove();
-    await cdp.send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: nx,
-      y: ny,
-      modifiers,
-      ...buttonField,
-    });
-    if (step < steps) {
-      const remaining = Math.round(startedAt + step * stepIntervalMs - performance.now());
-      if (remaining > 0) await abortableSleep(remaining, signal);
-    }
+    await dispatchPointerStep({ cdp, x: nx, y: ny, modifiers, buttons, touchContact });
   }
   return pos;
 }
 
-/** Dispatch a precomputed glide path against monotonic deadlines, preserving pressed buttons. */
+/** Dispatch a precomputed glide path against monotonic deadlines, preserving active contacts. */
 export async function dispatchGlidePath(args: {
   readonly cdp: Pick<CDPSession, "send">;
   readonly pathPoints: readonly PointerPosition[];
   readonly stepMs: number;
   readonly viewport: { readonly width: number; readonly height: number };
   readonly buttons?: number | undefined;
+  readonly touchContact?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onGlideMove: (pos: PointerPosition) => void;
 }): Promise<void> {
-  const { cdp, pathPoints, stepMs, viewport, buttons, signal, onGlideMove } = args;
+  const {
+    cdp,
+    pathPoints,
+    stepMs,
+    viewport,
+    buttons,
+    touchContact = false,
+    signal,
+    onGlideMove,
+  } = args;
   const delay = Math.max(10, stepMs);
-  const buttonField = buttons && buttons > 0 ? { buttons } : {};
   const startedAt = performance.now();
   for (let index = 0; index < pathPoints.length; index += 1) {
     signal?.throwIfAborted();
+    if (index > 0) {
+      const waitMs = Math.round(startedAt + index * delay - performance.now());
+      if (waitMs > 0) await abortableSleep(waitMs, signal);
+      signal?.throwIfAborted();
+    }
     const pt = pathPoints[index]!;
     const x = Math.max(0, Math.min(viewport.width - 1, Math.round(pt.x)));
     const y = Math.max(0, Math.min(viewport.height - 1, Math.round(pt.y)));
     onGlideMove({ x, y });
-    await cdp.send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x,
-      y,
-      ...buttonField,
-    });
-    if (index < pathPoints.length - 1) {
-      const remaining = Math.round(startedAt + (index + 1) * delay - performance.now());
-      if (remaining > 0) await abortableSleep(remaining, signal);
-    }
+    await dispatchPointerStep({ cdp, x, y, modifiers: 0, buttons, touchContact });
   }
 }
 

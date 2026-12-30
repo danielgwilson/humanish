@@ -1,6 +1,6 @@
 // Browser-trust destination boundary for local CDP runs: IPv4/IPv6 address-range
-// classification, DNS destination resolution, entry URL validation, and per-hop
-// request/WebSocket filtering.
+// classification, strict DNS destination resolution, entry URL validation, and resolved-IP
+// checks shared by per-hop request fencing and the local loopback proxy.
 
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
@@ -14,6 +14,18 @@ export interface LocalCdpTrustBoundary {
   readonly appIsLoopback: boolean;
   readonly allowedOrigins: ReadonlySet<string>;
 }
+
+export type ResolvedLocalCdpDestination =
+  | {
+      readonly allowed: true;
+      readonly host: string;
+      readonly ip: string;
+      readonly port: number;
+    }
+  | {
+      readonly allowed: false;
+      readonly reason: string;
+    };
 
 const DNS_LOOKUP_TIMEOUT_MS = 3_000;
 
@@ -89,6 +101,19 @@ function isIpv4PrivateOrReserved(octets: readonly [number, number, number, numbe
     (a === 169 && b === 254) ||
     a >= 224
   );
+}
+
+function isLoopbackIp(ip: string): boolean {
+  const clean = normalizeHost(ip);
+  const v4 = parseIpv4Octets(clean);
+  if (v4) return v4[0] === 127;
+  const v6 = parseIpv6Groups(clean);
+  if (!v6) return false;
+  if (v6.slice(0, 7).every((group) => group === 0) && v6[7] === 1) return true;
+  const mappedV4 =
+    v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0xffff;
+  if (mappedV4) return ipv4FromGroups(v6[6]!, v6[7]!)[0] === 127;
+  return false;
 }
 
 /** True when an IP literal is a link-local address (169.254.0.0/16, fe80::/10, or mapped IPv4). */
@@ -222,8 +247,8 @@ export function validateLocalCdpEntryUrl(
 }
 
 /**
- * Validate the entry URL including DNS destination resolution for non-loopback hostnames, so a
- * public-looking domain resolving to loopback, link-local or RFC1918 space is refused up front.
+ * Validate the entry URL including DNS destination resolution for non-loopback hostnames, so an
+ * unresolved host or a public-looking domain resolving to private space is refused before launch.
  */
 export async function validateLocalCdpEntryUrlAsync(
   appUrl: string,
@@ -235,7 +260,15 @@ export async function validateLocalCdpEntryUrlAsync(
   if (boundary.appIsLoopback) return boundary;
   const host = normalizeHost(new URL(appUrl).hostname);
   if (isIP(host) !== 0) return boundary;
-  const addresses = await resolveHost(host).catch(() => []);
+  let addresses: readonly string[];
+  try {
+    addresses = await resolveHost(host);
+  } catch {
+    throw new Error("Local CDP public target could not be resolved via DNS.");
+  }
+  if (addresses.length === 0) {
+    throw new Error("Local CDP public target returned no DNS addresses.");
+  }
   if (addresses.some((ip) => isPrivateOrLoopbackIp(ip))) {
     throw new Error(
       "Local CDP public target resolves to a loopback, link-local or private network address.",
@@ -292,9 +325,86 @@ export function isLocalCdpRequestAllowed(
   return true;
 }
 
+function defaultPortForProtocol(protocol: string): number {
+  return protocol === "https:" || protocol === "wss:" ? 443 : 80;
+}
+
 /**
- * Full destination policy check with fresh DNS resolution for non-IP hostnames outside
- * `boundary.allowedOrigins`, blocking DNS rebinding and hostnames mapping to private space.
+ * Validate a network URL and resolve its exact destination IP so the loopback proxy can connect
+ * directly to the validated IP without letting Chromium re-resolve DNS independently. Public
+ * hostnames, including a public `appOrigin`, are resolved fresh on every connection.
+ */
+export async function resolveAllowedLocalCdpDestination(
+  reqUrl: string,
+  isNavigation: boolean,
+  boundary: LocalCdpTrustBoundary,
+  resolveHost: HostAddressResolver = defaultHostResolver,
+): Promise<ResolvedLocalCdpDestination> {
+  if (!isLocalCdpRequestAllowed(reqUrl, isNavigation, boundary)) {
+    return { allowed: false, reason: "blocked by local-cdp URL policy" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(reqUrl);
+  } catch {
+    return { allowed: false, reason: "invalid URL" };
+  }
+  const isSocket = parsed.protocol === "ws:" || parsed.protocol === "wss:";
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && !isSocket) {
+    return { allowed: false, reason: "unsupported network scheme" };
+  }
+  const comparableUrl = isSocket
+    ? `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}${parsed.pathname}${parsed.search}`
+    : reqUrl;
+  const httpOrigin = isSocket
+    ? `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}`
+    : parsed.origin;
+  const host = normalizeHost(parsed.hostname);
+  const port = parsed.port ? Number(parsed.port) : defaultPortForProtocol(parsed.protocol);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { allowed: false, reason: "invalid destination port" };
+  }
+
+  const loopbackAllowed =
+    isLoopbackUrl(comparableUrl) &&
+    (!boundary.allowPublicTargets || boundary.allowedOrigins.has(httpOrigin));
+
+  if (isIP(host) !== 0) {
+    if (loopbackAllowed) {
+      return isLoopbackIp(host)
+        ? { allowed: true, host, ip: host, port }
+        : { allowed: false, reason: "non-loopback IP on loopback check" };
+    }
+    if (isPrivateOrLoopbackIp(host)) {
+      return { allowed: false, reason: "private or loopback IP destination" };
+    }
+    return { allowed: true, host, ip: host, port };
+  }
+
+  let addresses: readonly string[];
+  try {
+    addresses = await resolveHost(host);
+  } catch {
+    return { allowed: false, reason: "DNS resolution failed" };
+  }
+  if (addresses.length === 0) {
+    return { allowed: false, reason: "DNS returned no addresses" };
+  }
+  if (loopbackAllowed) {
+    if (!addresses.every((ip) => isLoopbackIp(ip))) {
+      return { allowed: false, reason: "loopback host resolved to non-loopback address" };
+    }
+    return { allowed: true, host, ip: normalizeHost(addresses[0]!), port };
+  }
+  if (addresses.some((ip) => isPrivateOrLoopbackIp(ip))) {
+    return { allowed: false, reason: "public host resolved to private or loopback IP" };
+  }
+  return { allowed: true, host, ip: normalizeHost(addresses[0]!), port };
+}
+
+/**
+ * Full destination policy check with fresh DNS resolution, enforcing private-IP denial even for
+ * public hostnames listed in `boundary.allowedOrigins`.
  */
 export async function isLocalCdpRequestAllowedAsync(
   reqUrl: string,
@@ -306,26 +416,6 @@ export async function isLocalCdpRequestAllowedAsync(
   if (reqUrl === "about:blank" || reqUrl.startsWith("data:") || reqUrl.startsWith("blob:")) {
     return true;
   }
-  const parsed = new URL(reqUrl);
-  const isSocket = parsed.protocol === "ws:" || parsed.protocol === "wss:";
-  const httpOrigin = isSocket
-    ? `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}`
-    : parsed.origin;
-  if (boundary.allowedOrigins.has(httpOrigin)) return true;
-
-  const host = normalizeHost(parsed.hostname);
-  if (isIP(host) !== 0) return true;
-  const comparableUrl = isSocket
-    ? `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}${parsed.pathname}${parsed.search}`
-    : reqUrl;
-  if (!boundary.allowPublicTargets && isLoopbackUrl(comparableUrl)) return true;
-
-  let addresses: readonly string[];
-  try {
-    addresses = await resolveHost(host);
-  } catch {
-    return false;
-  }
-  if (addresses.length === 0) return false;
-  return !addresses.some((ip) => isPrivateOrLoopbackIp(ip));
+  const dest = await resolveAllowedLocalCdpDestination(reqUrl, isNavigation, boundary, resolveHost);
+  return dest.allowed;
 }

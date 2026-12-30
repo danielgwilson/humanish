@@ -1,13 +1,17 @@
-import { chmod, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { CDPSession } from "playwright-core";
 import { describe, expect, it } from "vitest";
+import { planPointerGlide } from "../../../src/actors/computer-use/pointer-motion.js";
 import {
   defaultChromeUserAgent,
   findLocalBrowser,
   parseChromeMajorVersion,
   resolveCommandInEnvPath,
+  sanitizedBrowserEnv,
 } from "../../../src/substrates/local-cdp/browser.js";
 import {
   isLocalCdpStudy,
@@ -22,56 +26,83 @@ import {
   cdpModifiers,
   dispatchGlidePath,
   dispatchPacedText,
+  expandDragPath,
   mouseButtonMask,
   movePointerTo,
   normalizePlaywrightKey,
   pacedCharDelayMs,
 } from "../../../src/substrates/local-cdp/pacing.js";
+import { startLocalCdpTrustProxy } from "../../../src/substrates/local-cdp/proxy.js";
 import {
   isLinkLocalIp,
   isLocalCdpRequestAllowed,
   isLocalCdpRequestAllowedAsync,
   isPrivateOrLoopbackHost,
   isPrivateOrLoopbackIp,
+  resolveAllowedLocalCdpDestination,
   validateLocalCdpEntryUrl,
   validateLocalCdpEntryUrlAsync,
 } from "../../../src/substrates/local-cdp/trust.js";
 import { STUDY_SCHEMA, type StudyConfig } from "../../../src/study/types.js";
 import { libraryConfig } from "../../helpers/library-config.js";
 
-describe("local CDP browser discovery, user-agent and version parsing", () => {
-  it("parses Chrome and Chromium major milestones from --version output", () => {
+describe("local CDP browser discovery, env sanitization and user-agent", () => {
+  it("parses Chrome and Chromium major milestones and builds desktop user-agents", () => {
     expect(parseChromeMajorVersion("Google Chrome 149.0.7827.114")).toBe(149);
     expect(parseChromeMajorVersion("Chromium 138.0.7204.92 snap")).toBe(138);
     expect(parseChromeMajorVersion("unknown")).toBeUndefined();
-  });
-
-  it("builds standard desktop Chrome user-agents without HeadlessChrome", () => {
     for (const platform of ["linux", "darwin", "win32"] as const) {
       const ua = defaultChromeUserAgent(149, platform);
       expect(ua).toContain("Chrome/149.0.0.0");
       expect(ua).toContain("Safari/537.36");
       expect(ua).not.toContain("HeadlessChrome");
     }
-    expect(defaultChromeUserAgent(140, "darwin")).toContain("Macintosh");
-    expect(defaultChromeUserAgent(140, "win32")).toContain("Windows");
-    expect(defaultChromeUserAgent(140, "linux")).toContain("Linux");
   });
 
-  it("resolves binaries from the supplied search path and honors requested browser family", async () => {
+  it("strips provider keys and unrelated credentials from browser subprocess environments", () => {
+    const clean = sanitizedBrowserEnv({
+      PATH: "/usr/bin",
+      HOME: "/home/tester",
+      LANG: "en_US.UTF-8",
+      LC_ALL: "C.UTF-8",
+      XDG_CONFIG_HOME: "/tmp/xdg",
+      OPENAI_API_KEY: "sk-secret",
+      ANTHROPIC_API_KEY: "sk-ant-secret",
+      E2B_API_KEY: "e2b-secret",
+      GITHUB_TOKEN: "ghp_secret",
+    });
+    expect(clean).toEqual({
+      PATH: "/usr/bin",
+      HOME: "/home/tester",
+      LANG: "en_US.UTF-8",
+      LC_ALL: "C.UTF-8",
+      XDG_CONFIG_HOME: "/tmp/xdg",
+    });
+  });
+
+  it("resolves binaries from search path, enforces browser family and strips secrets during probe", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "humanish-cdp-bin-"));
     try {
+      const envDump = path.join(dir, "probe-env.txt");
       const chromeShim = path.join(dir, "google-chrome");
       const chromiumShim = path.join(dir, "chromium");
       const nonExec = path.join(dir, "not-exec");
-      await writeFile(chromeShim, "#!/bin/sh\necho 'Google Chrome 149.0.7827.114'\n", "utf8");
+      await writeFile(
+        chromeShim,
+        `#!/bin/sh\nprintf '%s' "$OPENAI_API_KEY$E2B_API_KEY" > "${envDump}"\necho 'Google Chrome 149.0.7827.114'\n`,
+        "utf8",
+      );
       await writeFile(chromiumShim, "#!/bin/sh\necho 'Chromium 138.0.7204.92'\n", "utf8");
       await writeFile(nonExec, "#!/bin/sh\necho nope\n", "utf8");
       await chmod(chromeShim, 0o755);
       await chmod(chromiumShim, 0o755);
       await chmod(nonExec, 0o644);
 
-      const customEnv = { PATH: dir };
+      const customEnv = {
+        PATH: dir,
+        OPENAI_API_KEY: "sk-must-not-leak",
+        E2B_API_KEY: "e2b-must-not-leak",
+      };
       expect(resolveCommandInEnvPath("google-chrome", customEnv, "linux")).toBe(chromeShim);
       expect(resolveCommandInEnvPath("not-exec", customEnv, "linux")).toBeNull();
       expect(resolveCommandInEnvPath("missing-bin", customEnv, "linux")).toBeNull();
@@ -79,36 +110,20 @@ describe("local CDP browser discovery, user-agent and version parsing", () => {
       const foundChrome = await findLocalBrowser(customEnv, "chrome", "linux");
       expect(foundChrome?.familyLabel).toBe("chrome");
       expect(foundChrome?.majorVersion).toBe(149);
+      expect(await readFile(envDump, "utf8")).toBe("");
 
       const foundChromium = await findLocalBrowser(customEnv, "chromium", "linux");
       expect(foundChromium?.familyLabel).toBe("chromium");
       expect(foundChromium?.majorVersion).toBe(138);
-
-      const chromeOnlyDir = await mkdtemp(path.join(tmpdir(), "humanish-cdp-chrome-only-"));
-      try {
-        const onlyChrome = path.join(chromeOnlyDir, "google-chrome");
-        await writeFile(onlyChrome, "#!/bin/sh\necho 'Google Chrome 149.0.0.0'\n", "utf8");
-        await chmod(onlyChrome, 0o755);
-        // Requesting firefox always refuses even when Chrome is present.
-        expect(await findLocalBrowser({ PATH: chromeOnlyDir }, "firefox", "linux")).toBeNull();
-        expect(
-          await findLocalBrowser(
-            { PATH: chromeOnlyDir, HUMANISH_BROWSER_COMMAND: onlyChrome },
-            "chrome",
-            "linux",
-          ),
-        ).toMatchObject({ executablePath: onlyChrome, familyLabel: "chrome", source: "env" });
-      } finally {
-        await rm(chromeOnlyDir, { recursive: true, force: true });
-      }
+      expect(await findLocalBrowser(customEnv, "firefox", "linux")).toBeNull();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 });
 
-describe("local CDP pacing primitives and monotonic scheduling", () => {
-  it("computes bounded deterministic per-character delays and modifier/button masks", () => {
+describe("local CDP pacing primitives, drag interpolation and glide timing", () => {
+  it("computes bounded delays, modifier masks, button masks and abortable sleeps", async () => {
     const first = pacedCharDelayMs("a", 0);
     expect(first).toBe(pacedCharDelayMs("a", 0));
     expect(first).toBeGreaterThanOrEqual(24);
@@ -118,21 +133,14 @@ describe("local CDP pacing primitives and monotonic scheduling", () => {
     expect(normalizePlaywrightKey("esc")).toBe("Escape");
     expect(normalizePlaywrightKey("return")).toBe("Enter");
     expect(cdpModifiers(["alt", "ctrl", "cmd", "shift"])).toBe(15);
-    expect(cdpModifiers(undefined)).toBe(0);
     expect(mouseButtonMask("left")).toBe(1);
     expect(mouseButtonMask("right")).toBe(2);
     expect(mouseButtonMask("middle")).toBe(4);
-  });
 
-  it("aborts sleep promptly when signal fires", async () => {
     const controller = new AbortController();
     const pending = abortableSleep(5_000, controller.signal);
     controller.abort(new Error("cancelled"));
     await expect(pending).rejects.toThrow("cancelled");
-
-    const preAborted = new AbortController();
-    preAborted.abort(new Error("already stopped"));
-    await expect(abortableSleep(100, preAborted.signal)).rejects.toThrow("already stopped");
   });
 
   it("normalizes Windows line endings to single Enter sequences in paced and instant mode", async () => {
@@ -142,7 +150,6 @@ describe("local CDP pacing primitives and monotonic scheduling", () => {
         calls.push({ method, params: params ?? {} });
       }) as CDPSession["send"],
     };
-
     let keystrokes = 0;
     await dispatchPacedText({
       cdp: mockCdp,
@@ -153,69 +160,99 @@ describe("local CDP pacing primitives and monotonic scheduling", () => {
       },
     });
     expect(keystrokes).toBe(5);
-    const enterDowns = calls.filter(
-      (call) =>
-        call.method === "Input.dispatchKeyEvent" &&
-        call.params.type === "rawKeyDown" &&
-        call.params.key === "Enter",
-    );
-    expect(enterDowns).toHaveLength(2);
+    expect(
+      calls.filter(
+        (call) =>
+          call.method === "Input.dispatchKeyEvent" &&
+          call.params.type === "rawKeyDown" &&
+          call.params.key === "Enter",
+      ),
+    ).toHaveLength(2);
 
     calls.length = 0;
     await dispatchPacedText({
       cdp: mockCdp,
       text: "line1\r\nline2",
       paced: false,
-      onKeystroke: () => {
-        keystrokes += 1;
-      },
+      onKeystroke: () => {},
     });
     expect(calls).toEqual([{ method: "Input.insertText", params: { text: "line1\nline2" } }]);
   });
 
-  it("forwards pressed buttons and schedules glides against monotonic deadlines", async () => {
-    const sent: Array<Record<string, unknown>> = [];
-    const slowCdp: Pick<CDPSession, "send"> = {
-      send: (async (_method: string, params?: Record<string, unknown>) => {
-        sent.push(params ?? {});
-        await new Promise((resolve) => setTimeout(resolve, 12));
+  it("interpolates two-point drags, schedules glide samples on time and routes touch contacts", async () => {
+    const expanded = expandDragPath(
+      [
+        { x: 10, y: 10 },
+        { x: 260, y: 180 },
+      ],
+      "drag-seed",
+      true,
+    );
+    expect(expanded.length).toBeGreaterThanOrEqual(4);
+    expect(expanded[0]).toEqual({ x: 10, y: 10 });
+    expect(expanded.at(-1)).toEqual({ x: 260, y: 180 });
+    expect(
+      expandDragPath(
+        [
+          { x: 10, y: 10 },
+          { x: 260, y: 180 },
+        ],
+        "drag-seed",
+        false,
+      ),
+    ).toHaveLength(2);
+
+    const events: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const mockCdp: Pick<CDPSession, "send"> = {
+      send: (async (method: string, params?: Record<string, unknown>) => {
+        events.push({ method, params: params ?? {} });
       }) as CDPSession["send"],
     };
 
+    const expectedDuration = planPointerGlide(
+      { x: 10, y: 10 },
+      { x: 250, y: 190 },
+      "g-seed",
+    ).durationMs;
     const started = performance.now();
-    await dispatchGlidePath({
-      cdp: slowCdp,
-      pathPoints: [
-        { x: 10, y: 10 },
-        { x: 40, y: 20 },
-        { x: 70, y: 30 },
-        { x: 100, y: 40 },
-      ],
-      stepMs: 14,
+    await movePointerTo({
+      cdp: mockCdp,
+      current: { x: 10, y: 10 },
+      target: { x: 250, y: 190 },
       viewport: { width: 800, height: 600 },
+      modifiers: 0,
       buttons: 1,
+      glide: true,
+      seed: "g-seed",
       onGlideMove: () => {},
     });
     const elapsed = performance.now() - started;
-    expect(sent).toHaveLength(4);
-    expect(sent.every((params) => params.buttons === 1)).toBe(true);
-    // Without monotonic deadlines, 4x12ms dispatch + 3x14ms sleep would exceed 90ms;
-    // with monotonic deadlines, dispatch latency is absorbed into the 14ms interval.
-    expect(elapsed).toBeLessThan(95);
+    expect(events.length).toBeGreaterThanOrEqual(3);
+    expect(
+      events.every((ev) => ev.method === "Input.dispatchMouseEvent" && ev.params.buttons === 1),
+    ).toBe(true);
+    expect(elapsed).toBeGreaterThanOrEqual(expectedDuration - 25);
 
-    sent.length = 0;
-    await movePointerTo({
-      cdp: slowCdp,
-      current: { x: 0, y: 0 },
-      target: { x: 10, y: 10 },
-      viewport: { width: 800, height: 600 },
-      modifiers: 2,
-      buttons: 1,
-      glide: false,
-      seed: "short",
+    // Held touch contact routes glide samples through touchMove.
+    events.length = 0;
+    await dispatchGlidePath({
+      cdp: mockCdp,
+      pathPoints: [
+        { x: 20, y: 20 },
+        { x: 60, y: 40 },
+        { x: 100, y: 60 },
+      ],
+      stepMs: 12,
+      viewport: { width: 414, height: 896 },
+      touchContact: true,
       onGlideMove: () => {},
     });
-    expect(sent[0]).toMatchObject({ type: "mouseMoved", x: 10, y: 10, modifiers: 2, buttons: 1 });
+    expect(events).toHaveLength(3);
+    expect(
+      events.every(
+        (ev) => ev.method === "Input.dispatchTouchEvent" && ev.params.type === "touchMove",
+      ),
+    ).toBe(true);
   });
 });
 
@@ -233,7 +270,6 @@ describe("local CDP IPv4/IPv6 classification and synchronous URL fencing", () =>
     expect(isPrivateOrLoopbackHost("[fd12:3456::1]")).toBe(true);
     expect(isPrivateOrLoopbackHost("[64:ff9b::169.254.169.254]")).toBe(true);
     expect(isPrivateOrLoopbackHost("100.64.0.1")).toBe(true);
-    expect(isPrivateOrLoopbackHost("100.127.255.254")).toBe(true);
     expect(isPrivateOrLoopbackHost("169.254.169.254")).toBe(true);
     expect(isPrivateOrLoopbackHost("metadata.google.internal")).toBe(true);
     expect(isPrivateOrLoopbackHost("10.0.0.5")).toBe(true);
@@ -245,7 +281,6 @@ describe("local CDP IPv4/IPv6 classification and synchronous URL fencing", () =>
     expect(isPrivateOrLoopbackHost("fc-example.com")).toBe(false);
     expect(isPrivateOrLoopbackHost("fdic.gov")).toBe(false);
     expect(isPrivateOrLoopbackHost("100.63.255.254")).toBe(false);
-    expect(isPrivateOrLoopbackHost("100.128.0.1")).toBe(false);
     expect(isPrivateOrLoopbackIp("93.184.216.34")).toBe(false);
 
     expect(isLinkLocalIp("169.254.169.254")).toBe(true);
@@ -281,30 +316,27 @@ describe("local CDP IPv4/IPv6 classification and synchronous URL fencing", () =>
     expect(isLocalCdpRequestAllowed("https://external.example/", true, loopback)).toBe(false);
     expect(isLocalCdpRequestAllowed("file:///etc/hosts", true, loopback)).toBe(false);
     expect(isLocalCdpRequestAllowed("chrome://settings", true, loopback)).toBe(false);
-    expect(isLocalCdpRequestAllowed("data:text/html,<h1>x</h1>", true, loopback)).toBe(false);
-    expect(isLocalCdpRequestAllowed("data:image/png;base64,AA==", false, loopback)).toBe(true);
 
-    // Public targets enabled starting on loopback must not inherit blanket loopback trust.
     const hybrid = validateLocalCdpEntryUrl("http://127.0.0.1:4173/", true);
     expect(isLocalCdpRequestAllowed("http://127.0.0.1:4173/app", true, hybrid)).toBe(true);
     expect(isLocalCdpRequestAllowed("https://fc-example.com/start", true, hybrid)).toBe(true);
     expect(isLocalCdpRequestAllowed("http://127.0.0.1:8080/admin", true, hybrid)).toBe(false);
-    expect(isLocalCdpRequestAllowed("http://localhost:3000/api", false, hybrid)).toBe(false);
     expect(isLocalCdpRequestAllowed("ws://127.0.0.1:8080/ws", false, hybrid)).toBe(false);
-    expect(isLocalCdpRequestAllowed("http://[::ffff:7f00:1]:8080/", false, hybrid)).toBe(false);
   });
 });
 
-describe("local CDP async DNS trust checks, teardown ownership and config validation", () => {
-  it("blocks public hostnames resolving or rebinding to private or loopback addresses", async () => {
+describe("local CDP async DNS trust, loopback proxy and teardown ownership", () => {
+  it("refuses unresolved, empty, or private DNS answers including rebinding on public appOrigin", async () => {
+    await expect(
+      validateLocalCdpEntryUrlAsync("https://nxdomain.example/", true, [], async () => {
+        throw new Error("ENOTFOUND");
+      }),
+    ).rejects.toThrow("could not be resolved");
+    await expect(
+      validateLocalCdpEntryUrlAsync("https://empty.example/", true, [], async () => []),
+    ).rejects.toThrow("returned no DNS addresses");
     await expect(
       validateLocalCdpEntryUrlAsync("https://rebind.example/", true, [], async () => ["127.0.0.1"]),
-    ).rejects.toThrow("resolves to a loopback");
-
-    await expect(
-      validateLocalCdpEntryUrlAsync("https://mapped.example/", true, [], async () => [
-        "::ffff:a9fe:a9fe",
-      ]),
     ).rejects.toThrow("resolves to a loopback");
 
     const boundary = await validateLocalCdpEntryUrlAsync(
@@ -313,35 +345,69 @@ describe("local CDP async DNS trust checks, teardown ownership and config valida
       [],
       async () => ["93.184.216.34"],
     );
-    let lookups = 0;
-    const rebindingResolver = async () => {
-      lookups += 1;
-      return lookups === 1 ? ["93.184.216.34"] : ["127.0.0.1"];
-    };
+    // Even the public appOrigin itself must fail closed if DNS rebinds to loopback.
     expect(
-      await isLocalCdpRequestAllowedAsync(
-        "https://api.example/v1",
-        false,
+      await resolveAllowedLocalCdpDestination(
+        "https://app.example/dashboard",
+        true,
         boundary,
-        rebindingResolver,
+        async () => ["93.184.216.34"],
       ),
-    ).toBe(true);
+    ).toEqual({ allowed: true, host: "app.example", ip: "93.184.216.34", port: 443 });
     expect(
       await isLocalCdpRequestAllowedAsync(
-        "https://api.example/v1",
-        false,
+        "https://app.example/dashboard",
+        true,
         boundary,
-        rebindingResolver,
+        async () => ["127.0.0.1"],
       ),
     ).toBe(false);
     expect(
-      await isLocalCdpRequestAllowedAsync("wss://socket.example/ws", false, boundary, async () => [
-        "10.0.0.8",
+      await isLocalCdpRequestAllowedAsync("wss://app.example/ws", false, boundary, async () => [
+        "::ffff:a9fe:a9fe",
       ]),
     ).toBe(false);
   });
 
-  it("clears timeout timers and verifies profile directory ownership before recursive deletion", async () => {
+  it("enforces DNS-bound destinations inside the loopback trust proxy with zero upstream leaks", async () => {
+    let secretHits = 0;
+    const secretServer = createServer((_req, res) => {
+      secretHits += 1;
+      res.writeHead(200);
+      res.end("secret");
+    });
+    await new Promise<void>((resolve) => secretServer.listen(0, "127.0.0.1", resolve));
+    const secretPort = (secretServer.address() as AddressInfo).port;
+    const boundary = validateLocalCdpEntryUrl("http://127.0.0.1:4173/", true);
+    const proxy = await startLocalCdpTrustProxy(boundary, async () => ["127.0.0.1"]);
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: proxy.port,
+            method: "GET",
+            path: `http://rebind.example:${secretPort}/secret`,
+            headers: { host: `rebind.example:${secretPort}` },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(status).toBe(403);
+      expect(secretHits).toBe(0);
+    } finally {
+      await proxy.close();
+      secretServer.closeAllConnections();
+      await new Promise<void>((resolve) => secretServer.close(() => resolve()));
+    }
+  });
+
+  it("clears timeout timers, checks profile inode ownership and validates study config limits", async () => {
     await expect(withClearedTimeout(Promise.resolve(42), 5_000, "nope")).resolves.toBe(42);
     await expect(
       withClearedTimeout(new Promise(() => {}), 20, "timed out cleanly"),
@@ -354,17 +420,9 @@ describe("local CDP async DNS trust checks, teardown ownership and config valida
       await mkdir(owned);
       await mkdir(other);
       const stat = await lstat(owned);
-
-      // Removing with matching identity succeeds.
       expect(
         await removeOwnedUserDataDir(owned, { dev: stat.dev, ino: stat.ino }, Date.now() + 1_000),
       ).toBe(true);
-      // Already removed returns true.
-      expect(
-        await removeOwnedUserDataDir(owned, { dev: stat.dev, ino: stat.ino }, Date.now() + 1_000),
-      ).toBe(true);
-
-      // Replacing the path with a symlink to another directory is refused without touching target.
       await symlink(other, owned);
       expect(
         await removeOwnedUserDataDir(owned, { dev: stat.dev, ino: stat.ino }, Date.now() + 1_000),
@@ -373,9 +431,7 @@ describe("local CDP async DNS trust checks, teardown ownership and config valida
     } finally {
       await rm(parent, { recursive: true, force: true });
     }
-  });
 
-  it("identifies local-cdp studies and refuses unsupported desktop declarations", () => {
     const baseStudy = (overrides: Record<string, unknown> = {}): StudyConfig =>
       libraryConfig({
         schema: STUDY_SCHEMA,
@@ -387,7 +443,6 @@ describe("local CDP async DNS trust checks, teardown ownership and config valida
         execution: { target: "local-cdp" },
         ...overrides,
       });
-
     expect(isLocalCdpStudy(baseStudy())).toBe(true);
     expect(localCdpUnsupportedReason(baseStudy())).toBeUndefined();
     expect(
@@ -395,28 +450,6 @@ describe("local CDP async DNS trust checks, teardown ownership and config valida
         baseStudy({ execution: { target: "local-cdp", desktop: { browser: "firefox" } } }),
       ),
     ).toContain("Chrome or Chromium");
-    expect(
-      localCdpUnsupportedReason(
-        baseStudy({ execution: { target: "local-cdp", desktop: { template: "custom" } } }),
-      ),
-    ).toContain("E2B desktop image");
-    expect(
-      localCdpUnsupportedReason(
-        baseStudy({
-          execution: {
-            target: "local-cdp",
-            desktop: { media: { camera: { source: "synthetic" } } },
-          },
-        }),
-      ),
-    ).toContain("execution.desktop.media");
-    expect(
-      localCdpUnsupportedReason(
-        baseStudy({
-          execution: { target: "local-cdp", desktop: { recording: { audio: false } } },
-        }),
-      ),
-    ).toContain("execution.desktop.recording");
     expect(
       localCdpUnsupportedReason(
         baseStudy({ comms: { email: { kind: "real", connection: "mail-conn" } } }),

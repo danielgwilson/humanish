@@ -129,6 +129,22 @@ function buildGeometryEvidence(
   };
 }
 
+function markCleanupUnconfirmed(
+  state: LocalCdpRunState,
+  evidence: ParticipantDesktopEvidence,
+  warnings: string[],
+  warning: string,
+): void {
+  state.cleanupUnconfirmed = true;
+  warnings.push(warning);
+  evidence.sandboxRelease = {
+    state: "unconfirmed",
+    warning,
+    recovery:
+      "Check for any lingering Chromium process or temporary humanish-local-cdp profile directory.",
+  };
+}
+
 /** One participant's isolated local Chromium browser over CDP and optional captured inbox. */
 function createLocalCdpParticipantDesktop(
   context: LocalCdpParticipantContext,
@@ -156,6 +172,33 @@ function createLocalCdpParticipantDesktop(
     phaseRecords: [],
   };
 
+  async function releaseSession(failureWarning: string): Promise<void> {
+    if (!session) return;
+    const handle = session;
+    session = undefined;
+    try {
+      const closed = await handle.close();
+      evidence.released = closed.status === "released" && closed.userDataDirRemoved;
+    } catch {
+      evidence.released = false;
+    }
+    if (!evidence.released) {
+      markCleanupUnconfirmed(state, evidence, warnings, failureWarning);
+    }
+  }
+
+  async function releaseInbox(): Promise<void> {
+    if (!inbox) return;
+    const activeInbox = inbox;
+    inbox = undefined;
+    try {
+      await activeInbox.close();
+    } catch {
+      state.cleanupUnconfirmed = true;
+      warnings.push("Local inbox cleanup is unconfirmed.");
+    }
+  }
+
   return {
     async prepare() {
       if (address && email?.kind === "fake" && email.external) {
@@ -182,19 +225,17 @@ function createLocalCdpParticipantDesktop(
           ...(context.signal === undefined ? {} : { signal: context.signal }),
         });
       } catch (error) {
+        await releaseInbox();
         if (
           error instanceof LocalCdpStartupError &&
           (error.cleanup.status !== "released" || !error.cleanup.userDataDirRemoved)
         ) {
-          state.cleanupUnconfirmed = true;
-          const warning = "Local CDP browser cleanup after startup failure is unconfirmed.";
-          warnings.push(warning);
-          evidence.sandboxRelease = {
-            state: "unconfirmed",
-            warning,
-            recovery:
-              "Check for any lingering Chromium process or temporary humanish-local-cdp profile directory.",
-          };
+          markCleanupUnconfirmed(
+            state,
+            evidence,
+            warnings,
+            "Local CDP browser cleanup after startup failure is unconfirmed.",
+          );
         }
         throw error;
       }
@@ -203,7 +244,18 @@ function createLocalCdpParticipantDesktop(
         requested: requestedBrowser ?? "default",
         resolved: session.browser.familyLabel,
       };
-      const geometryRead = await session.readGeometry();
+      let geometryRead: LocalCdpGeometryRead;
+      try {
+        geometryRead = await withClearedTimeout(
+          session.readGeometry(),
+          2_000,
+          "Initial local CDP geometry read timed out.",
+        );
+      } catch (error) {
+        await releaseSession("Local CDP browser cleanup after startup failure is unconfirmed.");
+        await releaseInbox();
+        throw error;
+      }
       evidence.desktopGeometry = buildGeometryEvidence(
         run,
         requestedWidth,
@@ -222,12 +274,7 @@ function createLocalCdpParticipantDesktop(
     },
     finalize() {
       return (finalizing ??= (async () => {
-        try {
-          await inbox?.close();
-        } catch {
-          state.cleanupUnconfirmed = true;
-          warnings.push("Local inbox cleanup is unconfirmed.");
-        }
+        await releaseInbox();
         if (!session) return;
         try {
           const finalRead = await withClearedTimeout(
@@ -248,23 +295,7 @@ function createLocalCdpParticipantDesktop(
         } catch {
           // Keep launch-time geometry when the browser closed early or timed out.
         }
-        try {
-          const closed = await session.close();
-          evidence.released = closed.status === "released" && closed.userDataDirRemoved;
-        } catch {
-          evidence.released = false;
-        }
-        if (!evidence.released) {
-          state.cleanupUnconfirmed = true;
-          const warning = "Local CDP browser cleanup is unconfirmed.";
-          warnings.push(warning);
-          evidence.sandboxRelease = {
-            state: "unconfirmed",
-            warning,
-            recovery:
-              "Check for any lingering Chromium process or temporary humanish-local-cdp profile directory.",
-          };
-        }
+        await releaseSession("Local CDP browser cleanup is unconfirmed.");
       })());
     },
     snapshot: () => evidence,
