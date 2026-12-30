@@ -573,24 +573,6 @@ describe("local CDP proxy fallback, streaming teardown and ownership", () => {
       rawClient.destroy();
       await new Promise((resolve) => setTimeout(resolve, 40));
 
-      // In loopback-only mode, tunnels to public HTTPS hosts are refused with 403.
-      const publicConnectStatus = await new Promise<string>((resolve) => {
-        const client = netConnect({ host: "127.0.0.1", port: proxy.port });
-        let buf = "";
-        client.once("connect", () => {
-          client.write("CONNECT public.example:443 HTTP/1.1\r\nHost: public.example:443\r\n\r\n");
-        });
-        client.on("data", (chunk: Buffer) => {
-          buf += chunk.toString("utf8");
-          if (buf.includes("\r\n")) {
-            client.destroy();
-            resolve(buf.split("\r\n")[0] ?? "");
-          }
-        });
-        client.on("error", () => resolve("error"));
-      });
-      expect(publicConnectStatus).toContain("403");
-
       // Interrupted upstream response terminates downstream instead of hanging.
       const interrupted = await new Promise<string>((resolve) => {
         const req = httpRequest(

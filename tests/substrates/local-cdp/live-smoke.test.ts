@@ -306,7 +306,8 @@ describeBrowser(
       });
       const profileDir = handle.userDataDir;
       try {
-        // In loopback-only mode, a target=_blank popup to a public HTTPS host must be aborted.
+        // In loopback-only mode, target=_blank popups to public HTTPS hosts (direct or via 302
+        // redirect) must never reach https://public.example.
         const [blockedPopup] = await Promise.all([
           handle.page.context().waitForEvent("page"),
           handle.page.click("#pub-popup"),
@@ -314,6 +315,14 @@ describeBrowser(
         await new Promise((resolve) => setTimeout(resolve, 250));
         expect(blockedPopup.url()).not.toContain("https://public.example");
         await blockedPopup.close().catch(() => {});
+
+        const [blockedRedirectPopup] = await Promise.all([
+          handle.page.context().waitForEvent("page"),
+          handle.page.click("#pub-redirect-popup"),
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        expect(blockedRedirectPopup.url()).not.toContain("https://public.example");
+        await blockedRedirectPopup.close().catch(() => {});
 
         // In loopback-only mode, an HTTP 302 redirect to a public HTTPS host must be refused
         // directly at the proxy with HTTP 403 on the redirect URL before any tunnel attempt.
@@ -397,12 +406,13 @@ describeBrowser("local CDP mobile emulation, touch stream and scaled viewport ca
       );
       expect(nestedTop).toBeGreaterThan(0);
 
-      // Mobile scroll from the top edge (y=0) shifts safely inward and scrolls without tapping.
-      await handle.executor.execute({ kind: "scroll", x: 200, y: 0, dx: 0, dy: 300 });
+      // Mobile scroll from near the top edge (y=72, dy=500) shifts safely inward and delivers
+      // substantial real scroll distance without silently truncating.
+      await handle.executor.execute({ kind: "scroll", x: 200, y: 72, dx: 0, dy: 500 });
       const mobileScrollY = await handle.page.evaluate(
         () => (globalThis as unknown as { window: { scrollY: number } }).window.scrollY,
       );
-      expect(mobileScrollY).toBeGreaterThan(0);
+      expect(mobileScrollY).toBeGreaterThanOrEqual(400);
 
       // Wide page without viewport meta tag scrolled vertically must capture both left and right halves.
       await handle.page.goto(`${baseUrl}wide-mobile`, { waitUntil: "domcontentloaded" });

@@ -473,6 +473,89 @@ async function dispatchPacedCharacter(
   await cdp.send("Input.insertText", { text: ch });
 }
 
+export interface TouchScrollSwipe {
+  readonly startX: number;
+  readonly startY: number;
+  readonly endX: number;
+  readonly endY: number;
+}
+
+const MIN_TOUCH_SCROLL_DELTA_PX = 18;
+const MIN_ANCHOR_HEADROOM_PX = 96;
+const SHIFT_TOUCH_SWIPE_ROOM_PX = 280;
+const PREFERRED_TOUCH_SWIPE_LIMIT = 12;
+const MAX_TOUCH_SWIPES = 64;
+
+function chooseTouchSwipeStart(
+  requested: number,
+  delta: number,
+  minEdge: number,
+  maxEdge: number,
+): number {
+  const anchor = Math.max(minEdge, Math.min(maxEdge, Math.round(requested)));
+  const absDelta = Math.abs(delta);
+  if (absDelta === 0) return anchor;
+  const usable = Math.max(0, maxEdge - minEdge);
+  const roomAtAnchor = delta > 0 ? anchor - minEdge : maxEdge - anchor;
+  if (absDelta <= roomAtAnchor) return anchor;
+  const minHeadroom = Math.min(
+    absDelta,
+    usable,
+    Math.max(MIN_ANCHOR_HEADROOM_PX, Math.ceil(absDelta / MAX_TOUCH_SWIPES)),
+  );
+  if (roomAtAnchor >= minHeadroom) return anchor;
+  const targetRoom = Math.min(
+    absDelta,
+    usable,
+    Math.max(SHIFT_TOUCH_SWIPE_ROOM_PX, Math.ceil(absDelta / PREFERRED_TOUCH_SWIPE_LIMIT)),
+  );
+  return delta > 0
+    ? Math.min(maxEdge, minEdge + targetRoom)
+    : Math.max(minEdge, maxEdge - targetRoom);
+}
+
+/**
+ * Plan safe in-bounds touch swipes for a mobile scroll delta. Keeps the caller's `(x, y)` anchor
+ * whenever the requested scroll fits or has clean multi-swipe headroom (so nested scrollers under
+ * `(x, y)` receive the gesture), shifts inward only when near the destination edge, splits evenly
+ * so cumulative distance matches `(dx, dy)`, and skips sub-18px deltas.
+ */
+export function planTouchScrollSwipes(args: {
+  readonly x: number;
+  readonly y: number;
+  readonly dx: number;
+  readonly dy: number;
+  readonly width: number;
+  readonly height: number;
+}): TouchScrollSwipe[] {
+  const { x, y, dx, dy, width, height } = args;
+  if (Math.hypot(dx, dy) < MIN_TOUCH_SCROLL_DELTA_PX) return [];
+  const marginX = Math.min(40, Math.floor(width / 6));
+  const marginY = Math.min(48, Math.floor(height / 6));
+  const minX = marginX;
+  const maxX = Math.max(marginX, width - marginX);
+  const minY = marginY;
+  const maxY = Math.max(marginY, height - marginY);
+  const startX = chooseTouchSwipeStart(x, dx, minX, maxX);
+  const startY = chooseTouchSwipeStart(y, dy, minY, maxY);
+  const availX = dx >= 0 ? startX - minX : maxX - startX;
+  const availY = dy >= 0 ? startY - minY : maxY - startY;
+  const swipesX = Math.abs(dx) > 0 && availX > 0 ? Math.ceil(Math.abs(dx) / availX) : 1;
+  const swipesY = Math.abs(dy) > 0 && availY > 0 ? Math.ceil(Math.abs(dy) / availY) : 1;
+  const swipes = Math.min(MAX_TOUCH_SWIPES, Math.max(1, swipesX, swipesY));
+
+  const planned: TouchScrollSwipe[] = [];
+  for (let i = 0; i < swipes; i += 1) {
+    const stepDx = Math.round((dx * (i + 1)) / swipes) - Math.round((dx * i) / swipes);
+    const stepDy = Math.round((dy * (i + 1)) / swipes) - Math.round((dy * i) / swipes);
+    const endX = Math.max(minX, Math.min(maxX, Math.round(startX - stepDx)));
+    const endY = Math.max(minY, Math.min(maxY, Math.round(startY - stepDy)));
+    if (Math.hypot(endX - startX, endY - startY) < MIN_TOUCH_SCROLL_DELTA_PX) continue;
+    planned.push({ startX, startY, endX, endY });
+  }
+  return planned;
+}
+
 /**
  * Type text into the active element. Normalizes `\r\n` and `\r` line endings to single newlines so
  * Windows text never triggers duplicate Enter submissions. Paced mode (default) dispatches real

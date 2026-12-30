@@ -33,6 +33,7 @@ import {
   mouseButtonMask,
   movePointerTo,
   normalizePlaywrightKey,
+  planTouchScrollSwipes,
   runWithRelease,
   type PointerPosition,
 } from "./pacing.js";
@@ -363,63 +364,35 @@ async function dispatchDragAction(
   );
 }
 
-function swipeStartOnAxis(
-  requested: number,
-  remainingDelta: number,
-  margin: number,
-  axisSize: number,
-): number {
-  const minEdge = margin;
-  const maxEdge = Math.max(margin, axisSize - margin);
-  const clamped = Math.max(minEdge, Math.min(maxEdge, Math.round(requested)));
-  const fallbackSpan = Math.min(120, Math.floor((maxEdge - minEdge) / 2));
-  if (remainingDelta > 0 && clamped - minEdge < 24) {
-    return Math.min(maxEdge, minEdge + Math.max(24, fallbackSpan));
-  }
-  if (remainingDelta < 0 && maxEdge - clamped < 24) {
-    return Math.max(minEdge, maxEdge - Math.max(24, fallbackSpan));
-  }
-  return clamped;
-}
-
 /**
  * Translate a scroll delta on a touch-enabled mobile page into in-bounds touch swipes anchored at
- * the requested coordinates (so nested scrollers under `(x, y)` receive the gesture), shifting
- * inward only when `(x, y)` is too close to the destination edge and skipping sub-18px deltas.
+ * the requested coordinates when safe headroom exists, preserving nested scrollers and total
+ * distance while skipping sub-18px deltas.
  */
 async function dispatchTouchScroll(
   runtime: ActionRuntime,
   action: { x: number; y: number; dx: number; dy: number; heldKeys?: readonly string[] },
   signal: AbortSignal | undefined,
 ): Promise<void> {
-  if (Math.hypot(action.dx, action.dy) < 18) return;
-  const marginX = Math.min(40, Math.floor(runtime.width / 6));
-  const marginY = Math.min(48, Math.floor(runtime.height / 6));
-  let remDx = action.dx;
-  let remDy = action.dy;
-
-  for (let i = 0; i < 12 && Math.hypot(remDx, remDy) >= 18; i += 1) {
+  const swipes = planTouchScrollSwipes({
+    x: action.x,
+    y: action.y,
+    dx: action.dx,
+    dy: action.dy,
+    width: runtime.width,
+    height: runtime.height,
+  });
+  for (const swipe of swipes) {
     signal?.throwIfAborted();
-    const startX = swipeStartOnAxis(action.x, remDx, marginX, runtime.width);
-    const startY = swipeStartOnAxis(action.y, remDy, marginY, runtime.height);
-    const availX = remDx >= 0 ? startX - marginX : runtime.width - marginX - startX;
-    const availY = remDy >= 0 ? startY - marginY : runtime.height - marginY - startY;
-    const stepDx = Math.sign(remDx) * Math.min(Math.abs(remDx), Math.max(0, availX));
-    const stepDy = Math.sign(remDy) * Math.min(Math.abs(remDy), Math.max(0, availY));
-    const endX = Math.round(startX - stepDx);
-    const endY = Math.round(startY - stepDy);
-    if (Math.hypot(endX - startX, endY - startY) < 18) break;
     await dispatchDragAction(
       runtime,
       [
-        { x: startX, y: startY },
-        { x: endX, y: endY },
+        { x: swipe.startX, y: swipe.startY },
+        { x: swipe.endX, y: swipe.endY },
       ],
       action.heldKeys,
       signal,
     );
-    remDx -= stepDx;
-    remDy -= stepDy;
   }
 }
 

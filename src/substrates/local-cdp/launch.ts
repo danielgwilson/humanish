@@ -1,11 +1,17 @@
-// Ephemeral Chromium launch, sandboxed context lifecycle, loopback trust proxy plus per-hop
-// CDP Fetch and WebSocket fencing, mobile emulation, active-tab tracking, and verified teardown.
+// Ephemeral Chromium launch, sandboxed context lifecycle, loopback trust proxy plus
+// browser-level CDP Fetch Document fencing, mobile emulation, active-tab tracking, and teardown.
 
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { chromium, type BrowserContext, type CDPSession, type Page } from "playwright-core";
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type CDPSession,
+  type Page,
+} from "playwright-core";
 import {
   CHROMIUM_EVIDENCE_HYGIENE_FLAGS,
   chromiumEvidenceProfilePreferencesJson,
@@ -257,6 +263,44 @@ function bindPageLifecycle(tracker: ActiveTargetTracker, page: Page, cdp: CDPSes
   });
 }
 
+/**
+ * Install browser-level CDP Fetch fencing for all Document navigations across main frames,
+ * iframes, popups, and every HTTP or HTTPS redirect hop before Chromium initiates the next tunnel.
+ */
+export async function installBrowserFetchFencing(
+  browser: Browser,
+  boundary: LocalCdpTrustBoundary,
+  resolveHost: HostAddressResolver,
+): Promise<CDPSession> {
+  const browserCdp = await browser.newBrowserCDPSession();
+  browserCdp.on("Fetch.requestPaused", (event) => {
+    void (async () => {
+      const allowed = await isLocalCdpRequestAllowedAsync(
+        event.request.url,
+        true,
+        boundary,
+        resolveHost,
+      ).catch(() => false);
+      if (allowed) {
+        await browserCdp
+          .send("Fetch.continueRequest", { requestId: event.requestId })
+          .catch(() => {});
+      } else {
+        await browserCdp
+          .send("Fetch.failRequest", {
+            requestId: event.requestId,
+            errorReason: "BlockedByClient",
+          })
+          .catch(() => {});
+      }
+    })();
+  });
+  await browserCdp.send("Fetch.enable", {
+    patterns: [{ resourceType: "Document", requestStage: "Request" }],
+  });
+  return browserCdp;
+}
+
 async function wireContextBoundaries(args: {
   readonly context: BrowserContext;
   readonly sessions: Map<Page, CDPSession>;
@@ -265,13 +309,19 @@ async function wireContextBoundaries(args: {
   readonly mobileEmulation: MobileEmulationRequest | undefined;
 }): Promise<{
   readonly page: Page;
+  readonly browserCdp: CDPSession;
   readonly mobileAppliedMethods: readonly string[];
   readonly tracker: ActiveTargetTracker;
 }> {
   const { context, sessions, boundary, resolveHost, mobileEmulation } = args;
-  // Context-wide route interception covers the very first request of new popups (including
-  // target=_blank HTTPS navigations in loopback-only mode) and blocks file:///chrome:// schemes,
-  // while the loopback trust proxy fences redirects, tunnels, and native page/worker WebSockets.
+  const browser = context.browser();
+  if (!browser) {
+    throw new Error("Local CDP browser context did not expose a parent browser for Fetch fencing.");
+  }
+  const browserCdp = await installBrowserFetchFencing(browser, boundary, resolveHost);
+  // Context-wide route interception complements browser-level Fetch by blocking disallowed
+  // subresources and non-network schemes, while the loopback trust proxy enforces resolved-IP
+  // and native page/worker WebSocket boundaries below TLS.
   await context.route("**/*", async (route) => {
     const req = route.request();
     const allowed = await isLocalCdpRequestAllowedAsync(
@@ -312,11 +362,12 @@ async function wireContextBoundaries(args: {
     })();
   });
 
-  return { page, mobileAppliedMethods, tracker };
+  return { page, browserCdp, mobileAppliedMethods, tracker };
 }
 
 interface TeardownState {
   context: BrowserContext | undefined;
+  browserCdp: CDPSession | undefined;
   launchPromise: Promise<BrowserContext> | undefined;
   launchRejected: boolean;
   trustProxy: LocalCdpTrustProxy | undefined;
@@ -385,6 +436,7 @@ async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseRe
   }
 
   state.sessions.clear();
+  state.browserCdp = undefined;
   if (state.trustProxy) {
     await withClearedTimeout(
       state.trustProxy.close(),
@@ -504,6 +556,7 @@ export async function launchLocalCdpBrowser(
   };
   const teardownState: TeardownState = {
     context: undefined,
+    browserCdp: undefined,
     launchPromise: undefined,
     launchRejected: false,
     trustProxy: undefined,
@@ -566,13 +619,14 @@ export async function launchLocalCdpBrowser(
     teardownState.context = context;
     options.signal?.addEventListener("abort", onSignalAbort, { once: true });
 
-    const { page, mobileAppliedMethods, tracker } = await wireContextBoundaries({
+    const { page, browserCdp, mobileAppliedMethods, tracker } = await wireContextBoundaries({
       context,
       sessions: teardownState.sessions,
       boundary,
       resolveHost,
       mobileEmulation: options.mobileEmulation,
     });
+    teardownState.browserCdp = browserCdp;
 
     await raceWithAbort(
       page.goto(appUrl, {

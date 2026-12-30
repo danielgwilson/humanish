@@ -23,6 +23,11 @@ import {
   type ResolvedLocalCdpDestination,
 } from "./trust.js";
 
+export interface LocalCdpTrustProxyOptions {
+  /** Optional socket dialer seam for offline unit tests of validated public-IP tunneling. */
+  readonly connectSocket?: ((ip: string, port: number) => Socket) | undefined;
+}
+
 export interface LocalCdpTrustProxy {
   readonly serverUrl: string;
   readonly port: number;
@@ -118,19 +123,16 @@ async function resolveConnectDestination(
   const targetUrl = boundary.allowedOrigins.has(httpOrigin)
     ? `ws://${hostWithPort}/`
     : `https://${formatHostHeader(parsed.host, parsed.port, 443)}/`;
-  // In loopback-only mode, refuse tunnels to non-loopback hosts outside allowedOrigins
-  // so an HTTPS loopback app cannot redirect inside TLS to a public origin.
-  return await resolveAllowedLocalCdpDestination(
-    targetUrl,
-    !boundary.allowPublicTargets,
-    boundary,
-    resolveHost,
-  );
+  // Tunnels carry public HTTPS/WSS subresources (scripts, fonts, APIs) as well as documents.
+  // Browser-level CDP Fetch fences every Document hop (including HTTPS redirects), while the
+  // proxy enforces resolved-IP, private-network, link-local and loopback boundaries below TLS.
+  return await resolveAllowedLocalCdpDestination(targetUrl, false, boundary, resolveHost);
 }
 
 interface ProxyTrackers {
   readonly sockets: Set<Socket>;
   readonly activeRequests: Set<ClientRequest>;
+  readonly dial: (ip: string, port: number) => Socket;
   isUnreffed(): boolean;
   trackSocket(socket: Socket): void;
 }
@@ -145,7 +147,7 @@ async function connectAcrossValidatedIps(
   for (const ip of ips) {
     try {
       return await new Promise<Socket>((resolve, reject) => {
-        const socket = netConnect({ host: ip, port });
+        const socket = trackers.dial(ip, port);
         trackers.trackSocket(socket);
         const onError = (err: Error) => {
           socket.destroy();
@@ -334,13 +336,17 @@ async function handleProxyUpgrade(args: {
 export async function startLocalCdpTrustProxy(
   boundary: LocalCdpTrustBoundary,
   resolveHost: HostAddressResolver = defaultHostResolver,
+  options?: LocalCdpTrustProxyOptions,
 ): Promise<LocalCdpTrustProxy> {
   const sockets = new Set<Socket>();
   const activeRequests = new Set<ClientRequest>();
+  const dial =
+    options?.connectSocket ?? ((ip: string, port: number) => netConnect({ host: ip, port }));
   let unreffed = false;
   const trackers: ProxyTrackers = {
     sockets,
     activeRequests,
+    dial,
     isUnreffed: () => unreffed,
     trackSocket(socket: Socket) {
       sockets.add(socket);

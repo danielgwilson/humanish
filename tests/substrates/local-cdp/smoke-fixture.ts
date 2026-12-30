@@ -22,6 +22,7 @@ const FIXTURE_HTML = [
   '<textarea id="multi-area"></textarea>',
   '<button id="save-btn" type="button">Save</button>',
   '<a id="pub-popup" target="_blank" href="https://public.example/" style="position:absolute;left:40px;top:320px">External</a>',
+  '<a id="pub-redirect-popup" target="_blank" href="/redirect-public-https" style="position:absolute;left:160px;top:320px">External Redirect</a>',
   '<div id="nested-scroll"><div style="height:1200px">Scrollable panel</div></div>',
   '<div id="status">Idle</div>',
   '<div style="height:2400px"></div>',
