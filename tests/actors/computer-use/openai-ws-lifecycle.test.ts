@@ -1,6 +1,11 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo, type Socket } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { Agent } from "undici";
 import { describe, expect, it, vi } from "vitest";
 import { PNG } from "pngjs";
 
@@ -410,20 +415,20 @@ describe("OpenAI Responses real undici WebSocket loopback", () => {
   });
 });
 
+const wsAccept = (key: string) =>
+  crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+
+const textFrame = (text: string): Buffer => {
+  const payload = Buffer.from(text, "utf8");
+  if (payload.length < 126) return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  const header = Buffer.alloc(4);
+  header[0] = 0x81;
+  header[1] = 126;
+  header.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([header, payload]);
+};
+
 describe("OpenAI Responses stalled TLS and mid-session close timeouts", () => {
-  const wsAccept = (key: string) =>
-    crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-
-  const textFrame = (text: string): Buffer => {
-    const payload = Buffer.from(text, "utf8");
-    if (payload.length < 126) return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
-    const header = Buffer.alloc(4);
-    header[0] = 0x81;
-    header[1] = 126;
-    header.writeUInt16BE(payload.length, 2);
-    return Buffer.concat([header, payload]);
-  };
-
   it("destroys connecting TLS sockets immediately on close and surfaces mid-session close timeouts", async () => {
     // 1. Stalled TLS handshake: server accepts TCP and never replies to TLS ClientHello.
     const acceptedSockets: Socket[] = [];
@@ -525,5 +530,113 @@ describe("OpenAI Responses stalled TLS and mid-session close timeouts", () => {
       for (const s of wsSockets) s.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe("OpenAiResponsesWsClient agent teardown without close or destroy", () => {
+  it("closes cleanly when undici Agent lacks close and destroy methods", async () => {
+    const wsSockets: Socket[] = [];
+    const server = http.createServer();
+    server.on("upgrade", (req, socket) => {
+      const sock = socket as Socket;
+      wsSockets.push(sock);
+      const key = String(req.headers["sec-websocket-key"] ?? "");
+      sock.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${wsAccept(key)}\r\n\r\n`,
+      );
+      sock.on("data", (chunk) => {
+        const opcode = chunk[0]! & 0x0f;
+        if (opcode === 0x8) {
+          sock.write(Buffer.from([0x88, 0x00]));
+          sock.end();
+          return;
+        }
+        if (opcode === 0x1) {
+          sock.write(
+            textFrame(
+              JSON.stringify({
+                type: "response.completed",
+                response: completedDone("r_no_agent_fn"),
+              }),
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const proto = Agent.prototype as unknown as Record<string, unknown>;
+    const origClose = Object.getOwnPropertyDescriptor(proto, "close");
+    const origDestroy = Object.getOwnPropertyDescriptor(proto, "destroy");
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    process.on("uncaughtException", onUncaught);
+    try {
+      Object.defineProperty(proto, "close", {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(proto, "destroy", {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+      const client = new OpenAiResponsesWsClient(
+        `http://127.0.0.1:${port}/v1/responses`,
+        "sk-loopback",
+        {
+          closeTimeoutMs: 500,
+          classifyError: (status) => ({ error: new Error(`err ${status}`), terminal: true }),
+        },
+      );
+      const res = (await client.send({ input: [] }, signal)) as { id?: string };
+      expect(res.id).toBe("r_no_agent_fn");
+      await expect(client.close()).resolves.toBeUndefined();
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      if (origClose) Object.defineProperty(proto, "close", origClose);
+      else delete proto.close;
+      if (origDestroy) Object.defineProperty(proto, "destroy", origDestroy);
+      else delete proto.destroy;
+      for (const s of wsSockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("sends and closes cleanly under Bun when Bun is installed", () => {
+    const candidates = [path.join(os.homedir(), ".bun", "bin", "bun"), "bun"];
+    const bunBin = candidates.find((bin) => {
+      if (bin.includes(path.sep) && !fs.existsSync(bin)) return false;
+      try {
+        execFileSync(bin, ["--version"], { stdio: "ignore", timeout: 5_000 });
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!bunBin) return;
+    const modulePath = path.resolve(process.cwd(), "src/actors/computer-use/openai-ws.ts");
+    const script = [
+      `import { OpenAiResponsesWsClient } from ${JSON.stringify(modulePath)};`,
+      `let authSeen = "";`,
+      `const server = Bun.serve({`,
+      `  hostname: "127.0.0.1", port: 0,`,
+      `  fetch(req, srv) { authSeen = req.headers.get("authorization") ?? ""; return srv.upgrade(req) ? undefined : new Response("no", { status: 400 }); },`,
+      `  websocket: { message(ws) { ws.send(JSON.stringify({ type: "response.completed", response: { id: "r_bun_ok", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }], usage: { input_tokens: 10, output_tokens: 5 } } })); } },`,
+      `});`,
+      `try {`,
+      `  const client = new OpenAiResponsesWsClient("http://127.0.0.1:" + server.port + "/v1/responses", "sk-bun-test", { classifyError: (s) => ({ error: new Error("err " + s), terminal: true }) });`,
+      `  const res = await client.send({ input: [] }, new AbortController().signal);`,
+      `  await client.close();`,
+      `  console.log(JSON.stringify({ id: res.id, authOk: authSeen === "Bearer sk-bun-test" }));`,
+      `} finally { server.stop(true); }`,
+    ].join("\n");
+    const out = execFileSync(bunBin, ["-e", script], {
+      encoding: "utf8",
+      timeout: 15_000,
+    }).trim();
+    expect(JSON.parse(out)).toEqual({ id: "r_bun_ok", authOk: true });
   });
 });

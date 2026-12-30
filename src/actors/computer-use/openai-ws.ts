@@ -99,6 +99,20 @@ interface ManagedSocket {
   destroy(): Promise<void>;
 }
 
+function teardownAgent(agent: Agent, method: "close" | "destroy"): Promise<void> {
+  // Under Bun, `undici` is Bun's built-in module, whose Agent exposes neither close() nor destroy().
+  const fn = (agent as unknown as Record<string, unknown>)[method];
+  if (typeof fn !== "function") return Promise.resolve();
+  try {
+    return Promise.resolve((fn as () => unknown).call(agent)).then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch {
+    return Promise.resolve();
+  }
+}
+
 function createManagedSocket(url: string, headers: Record<string, string>): ManagedSocket {
   const rawSockets = new Set<Socket>();
   let destroyed = false;
@@ -135,7 +149,7 @@ function createManagedSocket(url: string, headers: Record<string, string>): Mana
   });
   const ws = new UndiciWebSocket(url, { headers, dispatcher: agent }) as unknown as OpenAiWsLike;
   ws.addEventListener("close", () => {
-    void agent.close().catch(() => undefined);
+    void teardownAgent(agent, "close");
   });
   return {
     ws,
@@ -143,7 +157,15 @@ function createManagedSocket(url: string, headers: Record<string, string>): Mana
       destroyed = true;
       for (const sock of rawSockets) sock.destroy();
       rawSockets.clear();
-      await agent.destroy().catch(() => undefined);
+      const terminate = (ws as unknown as { terminate?: unknown }).terminate;
+      if (typeof terminate === "function") {
+        try {
+          (terminate as () => void).call(ws);
+        } catch {
+          // Terminating an already-closed socket is a no-op.
+        }
+      }
+      await teardownAgent(agent, "destroy");
     },
   };
 }

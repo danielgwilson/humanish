@@ -8,6 +8,8 @@ The Unreleased section holds the full notes for the next version until it is tag
 
 ## Unreleased
 
+- Guarded `undici.Agent` `close()` and `destroy()` teardown (and added `WebSocket.terminate()` fallback) in `src/actors/computer-use/openai-ws.ts` so in-process OpenAI Responses WebSocket runs close cleanly under Bun, whose built-in `undici` `Agent` omits those methods.
+
 ## 0.163.0: Local Chrome CDP, E2B fast daemon, Dec-2026 models, and explicit outcome labels (2026-12-30)
 
 humanish 0.163.0 adds lower-latency local and hosted desktop paths while keeping human-paced typing
