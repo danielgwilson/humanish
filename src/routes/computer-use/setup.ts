@@ -537,8 +537,8 @@ function cuaParticipantDeps(
 function callerDriving(
   input: ComputerUseRunInput,
   config: StudyConfig,
-): Pick<CuaParticipantDeps, "createProvider" | "inProcessExecutor"> {
-  const { createProvider, inProcess } = input;
+): Pick<CuaParticipantDeps, "createProvider" | "wrapProvider" | "inProcessExecutor"> {
+  const { createProvider, wrapProvider, inProcess } = input;
   return {
     ...(createProvider === undefined
       ? {}
@@ -546,6 +546,7 @@ function callerDriving(
           createProvider: (participant, executor) =>
             createProvider({ config, participant, executor }),
         }),
+    ...(wrapProvider === undefined ? {} : { wrapProvider }),
     ...(inProcess === undefined
       ? {}
       : { inProcessExecutor: (appUrl) => inProcess.executor({ config, appUrl }) }),

@@ -1,8 +1,16 @@
 import type { CuaExecutor } from "../../actors/computer-use/loop.js";
+import type { LocalCdpMediaSession } from "../../substrates/local-cdp/media.js";
 import type { DesktopParticipantRun, ParticipantRunOutcome } from "./types.js";
 import type { StudyCommsEmail, StudyCommsRecipient } from "../../study/types.js";
 import type { PreparedOutputRoot } from "../../run/contained-output.js";
 import { recipientParticipantId } from "../../study/parse/comms.js";
+
+/** Live CDP media recorder and viewport geometry attached to a voice participant desktop. */
+export interface LiveMediaAttachment {
+  readonly session: LocalCdpMediaSession;
+  readonly width: number;
+  readonly height: number;
+}
 
 /**
  * A prepared desktop supplies participant input and observation, its inbox location, and a
@@ -13,6 +21,8 @@ export interface ReadyParticipantDesktop {
   inbox?: { url: string; address?: string; receiving?: boolean };
   /** Called with the turn's number after each checkpoint screenshot; see LoopRunOptions. */
   onCheckpoint?: (turnNumber: number) => void;
+  /** Attached live CDP screencast + PCM audio session when running a voice participant. */
+  liveMedia?: LiveMediaAttachment;
 }
 
 /** Existing bundle fields. Provider-specific facts remain optional and must be measured. */

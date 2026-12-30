@@ -254,6 +254,7 @@ const apiAnalysisConfigSchema = z.object({
   timeoutMs: z.number().int().positive().max(3600000),
   maxOutputTokens: z.number().int().positive().max(128000),
   reasoningEffort: z.enum(REASONING_EFFORTS).optional(),
+  videoAnalysis: z.boolean().optional(),
 });
 
 const analysisArtifactSchema = z

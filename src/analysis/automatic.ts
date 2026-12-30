@@ -9,8 +9,10 @@ import {
   type AnalyzeDeps,
   type AnalyzeResult,
 } from "./service.js";
+import { DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL } from "./automatic-config.js";
 import { defaultAnalysisOutput, ANALYSIS_PROMPT_VERSION } from "./execute.js";
 import { captureEvidence } from "./evidence.js";
+import { NO_VIDEO_FALLBACK_WARNING, resolveVideoAnalysisTier } from "./video.js";
 import { analysisApiKey } from "../keys/key-resolution.js";
 import { loadRunTraces } from "../run/stream-trace.js";
 import { hashAnalysisValue } from "./validation.js";
@@ -46,6 +48,8 @@ export type AutomaticAnalysisDeps = Omit<AnalyzeDeps, "analysisId" | "beforeDisp
   refusal?: () => AutomaticAnalysisRefusal | undefined;
   /** Expand an omitted output limit only within the existing admission budget. */
   preferLargerOutput?: boolean;
+  /** Explicit `review.analysis.model` declared by the study, when any. */
+  explicitModel?: string;
 };
 
 const CANCELLATION_POLL_MS = 250;
@@ -146,8 +150,12 @@ async function readAutomaticSource(
   configInput: AnalysisConfig,
   deps: AutomaticAnalysisDeps,
   hasKey: boolean,
-): Promise<AutomaticAnalysisOutcome | { participantEvidence: boolean; config: AnalysisConfig }> {
+): Promise<
+  | AutomaticAnalysisOutcome
+  | { participantEvidence: boolean; config: AnalysisConfig; videoOmissions: readonly string[] }
+> {
   let config = configInput;
+  let videoOmissions: readonly string[] = [];
   try {
     const bytes = await readCompletedAnalysisSource(cwd, prepared);
     const bundle = await loadRunTraces(
@@ -159,15 +167,56 @@ async function readAutomaticSource(
     const participantEvidence = hasParticipantEvidence(bundle);
     // Bind the permanent job claim to the actual configuration before dispatch.
     // Missing-key/no-evidence skips don't need to read captured image bytes.
-    if (
-      config.provider !== "codex" &&
-      deps.preferLargerOutput &&
-      (!deps.defaultRequest || participantEvidence) &&
-      hasKey
-    ) {
-      config = defaultAnalysisOutput(await captureEvidence(prepared, bytes), config);
+    if (config.provider !== "codex" && (!deps.defaultRequest || participantEvidence) && hasKey) {
+      const needsVideoResolve =
+        config.provider !== "anthropic" &&
+        (config.videoAnalysis === true ||
+          (config.provider === "gemini" && config.videoAnalysis !== false));
+      if (needsVideoResolve || deps.preferLargerOutput) {
+        const captured = await captureEvidence(
+          prepared,
+          bytes,
+          {},
+          { includeVideos: needsVideoResolve },
+        );
+        videoOmissions = captured.videoOmissions ?? [];
+        if (needsVideoResolve) {
+          const effectiveExplicitProvider =
+            config.provider ?? (deps.apiKey !== undefined ? "openai" : undefined);
+          const tier = resolveVideoAnalysisTier({
+            hasVideos: (captured.videos?.length ?? 0) > 0,
+            explicitProvider: effectiveExplicitProvider,
+            ...(deps.explicitModel === undefined ? {} : { explicitModel: deps.explicitModel }),
+            ...(config.videoAnalysis === undefined ? {} : { videoAnalysis: config.videoAnalysis }),
+            env: process.env,
+          });
+          if (tier.tier === "openai") {
+            config = { ...config, provider: "openai", model: tier.model, videoAnalysis: true };
+          } else if (tier.tier === "gemini") {
+            config = { ...config, provider: "gemini", model: tier.model };
+          } else if (config.videoAnalysis === true) {
+            const geminiOnlyFallback =
+              effectiveExplicitProvider === undefined &&
+              deps.explicitModel === undefined &&
+              !analysisApiKey("openai", process.env).trim() &&
+              Boolean(analysisApiKey("gemini", process.env).trim());
+            config = geminiOnlyFallback
+              ? {
+                  ...config,
+                  provider: "gemini",
+                  model: DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL,
+                  videoAnalysis: false,
+                }
+              : { ...config, videoAnalysis: false };
+            if (videoOmissions.length === 0) {
+              videoOmissions = [NO_VIDEO_FALLBACK_WARNING];
+            }
+          }
+        }
+        if (deps.preferLargerOutput) config = defaultAnalysisOutput(captured, config);
+      }
     }
-    return { participantEvidence, config };
+    return { participantEvidence, config, videoOmissions };
   } catch {
     return skipped("AUTOMATIC_ANALYSIS_SOURCE_UNAVAILABLE");
   }
@@ -222,6 +271,22 @@ async function persistOutcome(
   }
 }
 
+function hasAutomaticAnalysisKey(
+  config: AnalysisConfig,
+  deps: AutomaticAnalysisDeps,
+  allowDualVideoKey: boolean,
+): boolean {
+  const key =
+    deps.apiKey ??
+    (config.provider === "codex"
+      ? undefined
+      : allowDualVideoKey && config.provider === undefined && config.videoAnalysis === true
+        ? analysisApiKey("gemini", process.env).trim() ||
+          analysisApiKey("openai", process.env).trim()
+        : analysisApiKey(config.provider ?? "openai", process.env));
+  return Boolean(key?.trim());
+}
+
 /** One permanent claim per completed run, consumed even when preparation/cancellation fails.
  * Only the original producer calls this after all recording writes return.
  * No file reader, restart recovery, Observer poll or export calls this function. */
@@ -236,24 +301,17 @@ export async function runAutomaticAnalysis(
   const prepared = await resolveAnalysisRun(cwd, runId, deps.expectedRun).catch(() => null);
   if (!prepared) return skipped("AUTOMATIC_ANALYSIS_SOURCE_UNAVAILABLE");
   cwd = physicalCwdOf(prepared);
-  const hasKey = Boolean(
-    (
-      deps.apiKey ??
-      (configInput.provider === "codex"
-        ? undefined
-        : analysisApiKey(configInput.provider ?? "openai", process.env))
-    )?.trim(),
-  );
   const source = await readAutomaticSource(
     cwd,
     prepared,
     structuredClone(configInput),
     deps,
-    hasKey,
+    hasAutomaticAnalysisKey(configInput, deps, true),
   );
   if ("state" in source) return source;
   const { participantEvidence } = source;
   let config = source.config;
+  const hasKey = hasAutomaticAnalysisKey(config, deps, false);
   // The claim digest must cover the Codex release that will run.
   if (config.provider === "codex" && (deps.detectCodexCliVersion || !deps.codexProvider))
     config = await (
@@ -318,7 +376,10 @@ export async function runAutomaticAnalysis(
       const result = await analyzeRun(
         cwd,
         runId,
-        { config },
+        {
+          config,
+          ...(source.videoOmissions.length > 0 ? { initialWarnings: source.videoOmissions } : {}),
+        },
         {
           ...deps,
           signal,

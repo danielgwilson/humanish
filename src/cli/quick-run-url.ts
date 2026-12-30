@@ -1,8 +1,14 @@
 // URL parsing, display scrubbing, and CLI option validation for zero-config quick-runs.
 
+import { stat } from "node:fs/promises";
+import path from "node:path";
 import { isReasoningEffort, type ReasoningEffort } from "../actors/reasoning-effort.js";
 import { redactText } from "../evidence/redaction.js";
 import { isLoopbackUrl } from "../study/parse/subject.js";
+import { PERSONA_ID_PATTERN, resolveCommittedPersonasForCwd } from "../study/persona-resolve.js";
+import { STUDY_SCHEMA, type StudyConfig } from "../study/types.js";
+import type { SelectedQuickBrain } from "./quick-brain.js";
+import { scrubQuickRunText, type QuickRunAnalysisSummary } from "./quick-run-format.js";
 
 export const DEFAULT_MISSION =
   "Try this web app as a first-time user. Complete the primary workflow visible on screen, verify whether controls behave as expected, and report what worked plus any broken buttons, dead ends, or workarounds you discovered.";
@@ -21,6 +27,7 @@ export interface QuickRunOptions {
   readonly persona?: string;
   readonly turns?: string;
   readonly analyze?: boolean;
+  readonly voice?: boolean;
   readonly instant?: boolean;
   readonly maxUsd?: string;
   readonly timeout?: string;
@@ -226,5 +233,138 @@ export function parseQuickRunInput(
       maxUsd,
       timeoutSec,
     },
+  };
+}
+
+function buildQuickInstructions(
+  displayUrl: string,
+  mission: string,
+  personaContext: string | undefined,
+  voice = false,
+): string {
+  return [
+    `You are testing the web app at ${displayUrl} as a candid first-time user.`,
+    ...(personaContext === undefined ? [] : [personaContext]),
+    `Mission: ${mission}`,
+    ...(voice
+      ? ["Speak your observations aloud briefly as you inspect the page and verify each step."]
+      : []),
+    "Verify every action visually on screen before assuming it worked. If a button or control appears unresponsive, notice it explicitly and try a natural workaround (such as pressing Enter) to see whether the feature works another way.",
+    "When finished, stop and give a concise plain-English summary of what worked, every bug or friction point observed, and any workaround you used.",
+  ].join("\n");
+}
+
+/** Build the local-cdp `StudyConfig` driven by a zero-config quick-run. */
+export function buildQuickStudyConfig(
+  input: ParsedQuickRunInput,
+  brain: SelectedQuickBrain,
+  personaContext: string | undefined,
+  participantTimeoutMs: number,
+): StudyConfig {
+  const scrub = (text: string) =>
+    scrubQuickRunText(text, input.navigationUrl, input.displayUrl, input.rawUrl);
+  const safePersona = personaContext === undefined ? undefined : scrub(personaContext);
+  return {
+    schema: STUDY_SCHEMA,
+    id: "quick-run",
+    route: "computer-use",
+    subject: { source: "app-url", appUrl: input.navigationUrl },
+    execution: {
+      target: "local-cdp",
+      timeoutMs: participantTimeoutMs,
+      pointer: input.paced ? "glide" : "jump",
+      desktop: { resolution: [1440, 900] },
+    },
+    actor: {
+      type: "computer-use",
+      provider: brain.vendor,
+      model: brain.model,
+      reasoningEffort: brain.effort,
+      mission: buildQuickInstructions(
+        input.displayUrl,
+        scrub(input.mission),
+        safePersona,
+        brain.voice === true,
+      ),
+    },
+    caps: { maxUsd: input.maxUsd },
+    policies: input.loopback ? {} : { allowPublicTargets: true },
+    review: { analysis: false },
+  };
+}
+
+/** Drop study-manifest boilerplate warnings that do not apply to ephemeral quick-runs. */
+export function filterQuickStudyWarnings(warnings: readonly string[]): string[] {
+  return warnings.filter(
+    (warning) =>
+      !warning.includes("study show quick-run") &&
+      !warning.includes("policies.redactScreenshots") &&
+      !warning.includes("gitignored .humanish/") &&
+      !warning.includes("Observer renders verified local evidence artifacts") &&
+      !warning.includes("Before filing public feedback"),
+  );
+}
+
+/** Scrub full navigation URLs and secrets out of nested analysis diagnostics. */
+export function scrubAnalysisSummary(
+  summary: QuickRunAnalysisSummary | undefined,
+  input: ParsedQuickRunInput,
+): QuickRunAnalysisSummary | undefined {
+  if (summary === undefined) return undefined;
+  const scrub = (text: string) =>
+    scrubQuickRunText(text, input.navigationUrl, input.displayUrl, input.rawUrl);
+  return {
+    ...summary,
+    ...(summary.headlines === undefined ? {} : { headlines: summary.headlines.map(scrub) }),
+    ...(summary.warnings === undefined ? {} : { warnings: summary.warnings.map(scrub) }),
+    ...(summary.error === undefined ? {} : { error: scrub(summary.error) }),
+  };
+}
+
+async function hasPersonasDirectory(cwd: string): Promise<boolean> {
+  for (const rel of [
+    path.join("humanish", "personas"),
+    path.join(".humanish", "local", "personas"),
+  ]) {
+    const info = await stat(path.join(cwd, rel)).catch(() => null);
+    if (info?.isDirectory()) return true;
+  }
+  return false;
+}
+
+/** Resolve an optional `--persona` flag from committed persona files or inline text. */
+export async function resolveQuickPersona(
+  cwd: string,
+  rawPersona: string | undefined,
+): Promise<{
+  readonly label?: string;
+  readonly promptContext?: string;
+  readonly warning?: string;
+}> {
+  const trimmed = rawPersona?.trim();
+  if (!trimmed) return {};
+  if (PERSONA_ID_PATTERN.test(trimmed)) {
+    try {
+      const resolved = await resolveCommittedPersonasForCwd(cwd, [trimmed], { required: false });
+      const found = resolved.personas.get(trimmed);
+      if (found !== undefined) {
+        const parts = [`Persona: ${found.name} (${found.id}).`];
+        if (found.background) parts.push(found.background);
+        return { label: found.id, promptContext: parts.join("\n") };
+      }
+    } catch {
+      // Fall back to inline persona framing when cwd has no readable persona directory.
+    }
+    if (await hasPersonasDirectory(cwd)) {
+      return {
+        label: trimmed,
+        promptContext: `Persona: ${trimmed}. Approach the app with this perspective and expectations.`,
+        warning: `Persona id "${trimmed}" was not found under humanish/personas/; using it as an inline persona description.`,
+      };
+    }
+  }
+  return {
+    label: trimmed,
+    promptContext: `Persona: ${trimmed}. Approach the app with this perspective and expectations.`,
   };
 }

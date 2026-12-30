@@ -8,6 +8,10 @@ The Unreleased section holds the full notes for the next version until it is tag
 
 ## Unreleased
 
+- Zero-config quick-runs: run `humanish <url> "<mission>"` or `humanish quick <url> [mission]` against any localhost or public URL on local Chromium over CDP without writing files into the repo, with single-key auto-brain selection (`OPENAI_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`), bare `humanish` localhost dev-server detection, `humanish observe --latest-quick`, and single-key `humanish analyze` auto-selection including Anthropic Claude (`claude-sonnet-5-6`, `claude-haiku-5-5`).
+- Gemini Live spoken think-aloud (`gemini-live-1`) and `--voice` quick-runs: stream video and 24 kHz spoken audio over `BidiGenerateContent` with a perceptual 32x18 luma-grid idle diff-gate and post-action JPEG deduplication, mux screencast video and spoken audio into playable H.264/AAC MP4 recordings on `local-cdp` (preserving `think-aloud.wav` with an install-`ffmpeg` hint whenever `ffmpeg` is absent), and default `GEMINI_API_KEY`-only quick-runs to `gemini-live-1`.
+- Two-tier native MP4 and spoken-audio post-run analysis: analyze participant MP4 recordings natively with `gemini-helium` (inline under 256 KiB or Gemini Files API with guaranteed `DELETE` cleanup) or opt-in OpenAI `gpt-6.3-astra` `video_read` via `--video-analysis`, with automatic fallback to screenshots and transcripts when no complete recording is present.
+
 ## 0.163.1: OpenAI Responses WebSocket closes cleanly under Bun (2026-12-30)
 
 humanish 0.163.1 fixes OpenAI Responses WebSocket shutdown for in-process callers running under

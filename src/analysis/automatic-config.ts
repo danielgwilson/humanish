@@ -10,6 +10,7 @@ import { analysisRequestCount, EVIDENCE_LIMITS } from "./analysis-limits.js";
 import { plural } from "../run/text.js";
 import { scanEncodedText } from "../evidence/encoded-text.js";
 import type { AnalysisConfig } from "./types.js";
+import { incompatibleOpenAiVideoModelMessage } from "./video.js";
 
 export const DEFAULT_ANALYSIS_TIMEOUT_MS = 600_000;
 const MAX_ANALYSIS_TIMEOUT_MS = 600_000;
@@ -94,12 +95,19 @@ interface StudyAnalysisSettings {
 export type StudyAnalysis = StudyAnalysisSettings &
   (
     | {
-        provider?: "openai" | "gemini" | "anthropic";
+        provider?: "openai" | "gemini" | "google" | "anthropic";
         maxCostUsd: number;
         maxOutputTokens?: number;
         reasoningEffort?: ReasoningEffort;
+        videoAnalysis?: boolean;
       }
-    | { provider: "codex"; maxCostUsd?: null; maxOutputTokens?: null; reasoningEffort?: never }
+    | {
+        provider: "codex";
+        maxCostUsd?: null;
+        maxOutputTokens?: null;
+        reasoningEffort?: never;
+        videoAnalysis?: never;
+      }
   );
 
 const FIELDS = new Set([
@@ -110,6 +118,7 @@ const FIELDS = new Set([
   "timeoutMs",
   "maxOutputTokens",
   "reasoningEffort",
+  "videoAnalysis",
 ]);
 
 const validTimeout = (value: unknown): value is number =>
@@ -149,6 +158,46 @@ function undeclaredAnalysis(participant: AnalysisParticipant | undefined): Study
     : { maxCostUsd: DEFAULT_ANALYSIS_MAX_COST_USD };
 }
 
+function resolveCodexAutomaticAnalysis(
+  value: Record<string, unknown>,
+): { ok: true; config: AnalysisConfig } | { ok: false; message: string } {
+  if (value.reasoningEffort !== undefined || value.videoAnalysis !== undefined) {
+    return {
+      ok: false,
+      message:
+        "Codex account analysis runs at its fixed low reasoning effort and does not support videoAnalysis. Omit them, or choose provider openai, gemini or anthropic.",
+    };
+  }
+  const model = value.model === undefined ? CODEX_ANALYSIS_MODEL : value.model;
+  const timeoutMs = value.timeoutMs === undefined ? DEFAULT_ANALYSIS_TIMEOUT_MS : value.timeoutMs;
+  const question = value.question === undefined ? null : value.question;
+  if (
+    model !== CODEX_ANALYSIS_MODEL ||
+    (value.maxCostUsd !== undefined && value.maxCostUsd !== null) ||
+    (value.maxOutputTokens !== undefined && value.maxOutputTokens !== null) ||
+    !validTimeout(timeoutMs) ||
+    !validQuestion(value.question)
+  ) {
+    return {
+      ok: false,
+      message: `Codex analysis requires the qualified ${CODEX_ANALYSIS_MODEL} model and timeoutMs 1–${MAX_ANALYSIS_TIMEOUT_MS}. Dollar and output-token caps are unavailable; omit them. The optional question is limited to 4000 characters.`,
+    };
+  }
+  if (question !== null && scanEncodedText(question as string).sensitive) return SENSITIVE_QUESTION;
+  return {
+    ok: true,
+    config: {
+      provider: "codex",
+      model,
+      question: question as string | null,
+      timeoutMs,
+      maxCostUsd: null,
+      maxOutputTokens: null,
+      identity: codexAnalysisIdentity(model),
+    },
+  };
+}
+
 /**
  * Called for parsed manifests and direct library configs, before participant execution. An
  * undefined `raw` is the study's default, chosen by its participant (the study's `actor`).
@@ -157,7 +206,12 @@ export function resolveAutomaticAnalysis(
   raw: unknown,
   participant?: AnalysisParticipant,
 ):
-  | { ok: true; config: AnalysisConfig | undefined; preferLargerOutput?: boolean }
+  | {
+      ok: true;
+      config: AnalysisConfig | undefined;
+      preferLargerOutput?: boolean;
+      explicitModel?: string;
+    }
   | { ok: false; message: string } {
   if (raw === false) return { ok: true, config: undefined };
   if (raw === undefined) raw = undeclaredAnalysis(participant);
@@ -178,6 +232,7 @@ export function resolveAutomaticAnalysis(
     value.provider !== undefined &&
     value.provider !== "openai" &&
     value.provider !== "gemini" &&
+    value.provider !== "google" &&
     value.provider !== "anthropic" &&
     value.provider !== "codex"
   ) {
@@ -186,48 +241,36 @@ export function resolveAutomaticAnalysis(
       message: "review.analysis.provider must be openai, gemini, anthropic or codex.",
     };
   }
-  if (value.provider === "codex") {
-    if (value.reasoningEffort !== undefined)
-      return {
-        ok: false,
-        message:
-          "Codex account analysis runs at its fixed low reasoning effort, so it takes no reasoningEffort. Omit it, or choose provider openai, gemini or anthropic to set one.",
-      };
-    const model = value.model === undefined ? CODEX_ANALYSIS_MODEL : value.model;
-    const timeoutMs = value.timeoutMs === undefined ? DEFAULT_ANALYSIS_TIMEOUT_MS : value.timeoutMs;
-    const question = value.question === undefined ? null : value.question;
-    if (
-      model !== CODEX_ANALYSIS_MODEL ||
-      (value.maxCostUsd !== undefined && value.maxCostUsd !== null) ||
-      (value.maxOutputTokens !== undefined && value.maxOutputTokens !== null) ||
-      !validTimeout(timeoutMs) ||
-      !validQuestion(value.question)
-    ) {
-      return {
-        ok: false,
-        message: `Codex analysis requires the qualified ${CODEX_ANALYSIS_MODEL} model and timeoutMs 1–${MAX_ANALYSIS_TIMEOUT_MS}. Dollar and output-token caps are unavailable; omit them. The optional question is limited to 4000 characters.`,
-      };
-    }
-    if (question !== null && scanEncodedText(question as string).sensitive)
-      return SENSITIVE_QUESTION;
+  const normalizedProvider = value.provider === "google" ? "gemini" : value.provider;
+  if (normalizedProvider === "codex") return resolveCodexAutomaticAnalysis(value);
+  if (value.videoAnalysis !== undefined && typeof value.videoAnalysis !== "boolean") {
+    return { ok: false, message: "review.analysis.videoAnalysis must be true or false." };
+  }
+  if (normalizedProvider === "anthropic" && value.videoAnalysis === true) {
     return {
-      ok: true,
-      config: {
-        provider: "codex",
-        model,
-        question: question as string | null,
-        timeoutMs,
-        maxCostUsd: null,
-        maxOutputTokens: null,
-        identity: codexAnalysisIdentity(model),
-      },
+      ok: false,
+      message:
+        "Anthropic analysis does not support native videoAnalysis. Omit videoAnalysis, or choose provider gemini or openai.",
     };
+  }
+  const inferredGeminiVideo =
+    normalizedProvider === undefined &&
+    value.videoAnalysis === true &&
+    typeof value.model === "string" &&
+    isSupportedAnalysisModel(value.model, "gemini");
+  const incompatibleVideo = incompatibleOpenAiVideoModelMessage({
+    provider: inferredGeminiVideo ? "gemini" : normalizedProvider,
+    model: typeof value.model === "string" ? value.model : undefined,
+    videoAnalysis: value.videoAnalysis === true,
+  });
+  if (incompatibleVideo !== null) {
+    return { ok: false, message: incompatibleVideo };
   }
   const { maxCostUsd } = value;
   const vendor: AnalysisApiVendor =
-    value.provider === "gemini"
+    normalizedProvider === "gemini" || inferredGeminiVideo
       ? "gemini"
-      : value.provider === "anthropic"
+      : normalizedProvider === "anthropic"
         ? "anthropic"
         : "openai";
   const model =
@@ -286,15 +329,17 @@ export function resolveAutomaticAnalysis(
       // An omitted provider, or an omitted effort on a named model, stays omitted, so the
       // configuration keeps the hash it had before the field existed. An omitted provider is the
       // OpenAI contract.
-      ...(value.provider === undefined ? {} : { provider: vendor }),
+      ...(normalizedProvider === undefined && !inferredGeminiVideo ? {} : { provider: vendor }),
       model,
       maxCostUsd,
       timeoutMs,
       maxOutputTokens,
       question: question as string | null,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      ...(value.videoAnalysis === undefined ? {} : { videoAnalysis: value.videoAnalysis }),
     },
     ...(value.maxOutputTokens === undefined ? { preferLargerOutput: true } : {}),
+    ...(typeof value.model === "string" ? { explicitModel: value.model } : {}),
   };
 }
 

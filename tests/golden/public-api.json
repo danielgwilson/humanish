@@ -2,18 +2,23 @@
   "values": [
     "ComputerUseAdmissionLimitError",
     "STUDY_SCHEMA",
+    "SyncPcmRecorder",
     "browserScorer",
     "createAnthropicMessagesProvider",
     "createGeminiComputerUseProvider",
+    "createGeminiLiveProvider",
     "createOpenAiResponsesProvider",
     "defaultRedactionHooks",
+    "hasFfmpeg",
     "loadRunBundle",
+    "muxVideoAudio",
     "parseStudy",
     "renderObserver",
     "routeOf",
     "runComputerUseLoop",
     "runStudy",
     "stableProgressKey",
+    "startLocalCdpMediaSession",
     "terminalScorer",
     "verifyRun"
   ],
@@ -35,6 +40,14 @@
     "ComputerUseTurnRequest",
     "E2BDesktopSandbox",
     "GeminiComputerUseProviderOptions",
+    "GeminiLiveMetrics",
+    "GeminiLiveProviderHandle",
+    "GeminiLiveProviderOptions",
+    "LiveTranscriptEntry",
+    "LocalCdpMediaFinalizeResult",
+    "LocalCdpMediaSession",
+    "LocalCdpMediaSessionOptions",
+    "MuxVideoAudioResult",
     "ObserverResult",
     "OpenAiResponsesProviderOptions",
     "ProviderContext",
@@ -50,6 +63,7 @@
     "StudyResult",
     "StudyRoute",
     "TerminalProductScoringContext",
-    "VerifyResult"
+    "VerifyResult",
+    "WavSummary"
   ]
 }

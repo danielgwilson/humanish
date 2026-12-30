@@ -48,6 +48,8 @@ interface AnalysisRequestSize {
   /** UTF-8 bytes of the instructions, the evidence packet and the result schema. */
   textBytes: number;
   imageTokens: number;
+  /** Conservative input tokens for attached MP4 video + audio recordings (0 when none). */
+  videoTokens?: number;
   participants: number;
   /** The request's output limit. The worst case spends all of it. */
   outputAllowance: number;
@@ -109,6 +111,7 @@ function estimateRequest(
     Math.ceil(size.textBytes / BYTES_PER_INPUT_TOKEN) +
     FRAMING_TOKENS +
     size.imageTokens +
+    (size.videoTokens ?? 0) +
     reportTokens;
   const expectedOutputTokens = Math.min(
     size.outputAllowance,

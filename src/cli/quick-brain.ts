@@ -2,6 +2,7 @@
 // one pass (honoring process env, `.humanish/local/provider.env`, and `keys.env` without spawning
 // unrelated vendor CLIs) and picks the fastest default computer-use model for the active vendor.
 
+import { DEFAULT_GEMINI_LIVE_MODEL } from "../actors/computer-use/gemini-live-wire.js";
 import { participantEffortReason, resolveParticipantModel } from "../actors/computer-use/models.js";
 import type { ParticipantVendor } from "../actors/computer-use/providers.js";
 import type { ReasoningEffort } from "../actors/reasoning-effort.js";
@@ -19,6 +20,7 @@ export interface SelectedQuickBrain {
   readonly apiKey: string;
   readonly keyName: string;
   readonly keySource: string;
+  readonly voice?: boolean;
 }
 
 type QuickBrainFailureCode = "HUMANISH_QUICK_INVALID_OPTION" | "HUMANISH_QUICK_KEYS_MISSING";
@@ -129,6 +131,59 @@ function defaultBrainForVendor(
   return { model: "claude-sonnet-5-6", effort: "low" };
 }
 
+async function selectVoiceQuickBrain(args: {
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly normalizedProvider: ParticipantVendor | undefined;
+  readonly model: string | undefined;
+  readonly effort: ReasoningEffort | undefined;
+  readonly keyDeps: KeyResolutionDeps | undefined;
+}): Promise<QuickBrainSelection> {
+  const { cwd, env, normalizedProvider, model, effort, keyDeps } = args;
+  if (normalizedProvider !== undefined && normalizedProvider !== "google") {
+    return {
+      ok: false,
+      code: "HUMANISH_QUICK_INVALID_OPTION",
+      message: `--voice requires Google Gemini Live (${DEFAULT_GEMINI_LIVE_MODEL}); omit --provider or pass --provider google.`,
+    };
+  }
+  if (model !== undefined && model !== DEFAULT_GEMINI_LIVE_MODEL) {
+    return {
+      ok: false,
+      code: "HUMANISH_QUICK_INVALID_OPTION",
+      message: `--voice uses ${DEFAULT_GEMINI_LIVE_MODEL}; omit --model or pass --model ${DEFAULT_GEMINI_LIVE_MODEL}.`,
+    };
+  }
+  const resolved = resolveParticipantModel(DEFAULT_GEMINI_LIVE_MODEL, "google");
+  if (resolved.ok) {
+    const effortError = participantEffortReason(resolved, effort, "--effort");
+    if (effortError !== undefined) {
+      return { ok: false, code: "HUMANISH_QUICK_INVALID_OPTION", message: effortError };
+    }
+  }
+  const { resolvedEnv, sources } = await resolveAvailableModelKeys(cwd, env, keyDeps);
+  const key = readKeyFromResolvedEnv(resolvedEnv, sources, "google");
+  if (!key) {
+    return {
+      ok: false,
+      code: "HUMANISH_QUICK_KEYS_MISSING",
+      message: `Voice mode (--voice / ${DEFAULT_GEMINI_LIVE_MODEL}) needs GEMINI_API_KEY (or GOOGLE_API_KEY). Export GEMINI_API_KEY or run \`${cli("keys set gemini")}\`.`,
+    };
+  }
+  return {
+    ok: true,
+    brain: {
+      vendor: "google",
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      effort: effort ?? "low",
+      apiKey: key.apiKey,
+      keyName: key.keyName,
+      keySource: key.keySource,
+      voice: true,
+    },
+  };
+}
+
 /**
  * Pick the fastest available computer-use brain from whichever single API key is configured.
  * Supports explicit `--provider`, `--model`, and `--effort` overrides and discovers model keys
@@ -140,9 +195,10 @@ export async function selectQuickBrain(options: {
   readonly provider?: string;
   readonly model?: string;
   readonly effort?: ReasoningEffort;
+  readonly voice?: boolean;
   readonly keyDeps?: KeyResolutionDeps;
 }): Promise<QuickBrainSelection> {
-  const { cwd, env, provider, model, effort, keyDeps } = options;
+  const { cwd, env, provider, model, effort, voice, keyDeps } = options;
 
   let normalizedProvider: ParticipantVendor | undefined;
   if (provider !== undefined) {
@@ -154,6 +210,10 @@ export async function selectQuickBrain(options: {
         message: `Unsupported --provider "${provider}". Use openai, google (or gemini), or anthropic.`,
       };
     }
+  }
+
+  if (voice === true) {
+    return selectVoiceQuickBrain({ cwd, env, normalizedProvider, model, effort, keyDeps });
   }
 
   if (model !== undefined) {
@@ -185,6 +245,7 @@ export async function selectQuickBrain(options: {
         apiKey: key.apiKey,
         keyName: key.keyName,
         keySource: key.keySource,
+        ...(resolved.model === DEFAULT_GEMINI_LIVE_MODEL ? { voice: true } : {}),
       },
     };
   }
@@ -222,10 +283,16 @@ export async function selectQuickBrain(options: {
   }
 
   const { resolvedEnv, sources } = await resolveAvailableModelKeys(cwd, env, keyDeps);
+  const geminiOnly =
+    readKeyFromResolvedEnv(resolvedEnv, sources, "openai") === null &&
+    readKeyFromResolvedEnv(resolvedEnv, sources, "anthropic") === null;
   for (const vendor of VENDOR_ORDER) {
     const found = readKeyFromResolvedEnv(resolvedEnv, sources, vendor);
     if (!found) continue;
-    const defaults = defaultBrainForVendor(vendor);
+    const useGeminiLiveDefault = vendor === "google" && geminiOnly;
+    const defaults = useGeminiLiveDefault
+      ? { model: DEFAULT_GEMINI_LIVE_MODEL, effort: "low" as const }
+      : defaultBrainForVendor(vendor);
     const resolved = resolveParticipantModel(defaults.model, vendor);
     if (resolved.ok) {
       const effortError = participantEffortReason(resolved, effort, "--effort");
@@ -242,6 +309,7 @@ export async function selectQuickBrain(options: {
         apiKey: found.apiKey,
         keyName: found.keyName,
         keySource: found.keySource,
+        ...(useGeminiLiveDefault ? { voice: true } : {}),
       },
     };
   }

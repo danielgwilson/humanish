@@ -4,6 +4,7 @@
 // Parsing, planning and the benchmark resolve a participant's model here and nowhere else.
 
 import { OPENAI_MODEL_EFFORTS, type ReasoningEffort } from "../reasoning-effort.js";
+import { DEFAULT_GEMINI_LIVE_MODEL, GEMINI_LIVE_EFFORTS } from "./gemini-live-wire.js";
 import { GEMINI_MODEL_EFFORTS } from "./google-wire.js";
 import {
   PARTICIPANT_VENDORS,
@@ -46,6 +47,11 @@ export const PARTICIPANT_MODELS: Readonly<Record<string, ParticipantModel>> = {
       { vendor: "google" as const, efforts },
     ]),
   ),
+  // Google Gemini Live 1 streaming video + 24 kHz spoken think-aloud (`low`/`medium`/`high` only;
+  // `minimal` collapses spatial grounding). Excels at conversational and think-aloud web UX studies
+  // (`tau-USI` 74.0), while `gpt-6.1-terra` and `claude-sonnet-5-6` remain recommended for
+  // keyboard-first accessibility studies.
+  [DEFAULT_GEMINI_LIVE_MODEL]: { vendor: "google", efforts: GEMINI_LIVE_EFFORTS },
 };
 
 /** The vendor a study with no model and no actor.provider runs on. */

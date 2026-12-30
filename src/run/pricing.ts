@@ -475,6 +475,15 @@ export const MODEL_RATES: Record<string, ModelRate> = {
     asOf: "2026-12-25",
     source: "ai.google.dev/gemini-api/docs/pricing (Gemini 4 Hydrogen, paid standard)",
   },
+  // Gemini Live 1 streaming video + 24 kHz spoken think-aloud model (read 2026-12-30).
+  // Conservative audio-aware output rate ($12.00/1M spoken audio out; $1.00/1M image/video in,
+  // $0.05/1M implicit 95% cache) so run spend caps never underprice voice sessions; live voice
+  // handles also compute exact text/thinking/audio modality splits.
+  "gemini-live-1": {
+    ...geminiPrices(1.0, 0.05, 12.0),
+    asOf: "2026-12-30",
+    source: "ai.google.dev/gemini-api/docs/pricing (Gemini Live 1, paid standard)",
+  },
   // Gemini analysis models, paid standard tier. Thinking tokens bill as output. No long-context
   // tier is published for them. Cached input is the implicit context-cache rate. On the free tier
   // these requests bill nothing, so the estimate is the paid-tier cost.

@@ -149,9 +149,31 @@ export const geminiWire: AnalysisWire = {
       systemInstruction: { parts: [{ text: request.instructions + limitText }] },
       contents: [
         {
-          // The API leaves role optional outside a multi-turn conversation.
+          // The API leaves speaker optional outside a multi-turn conversation.
           parts: [
             { text: request.evidence },
+            ...(request.videos ?? []).flatMap((video): Record<string, unknown>[] => {
+              const label = {
+                text: JSON.stringify({
+                  videoStreamId: video.streamId,
+                  durationMs: video.durationMs,
+                  hasAudio: video.hasAudio,
+                }),
+              };
+              if (video.geminiFileUri !== undefined) {
+                return [
+                  label,
+                  { fileData: { mimeType: video.mimeType, fileUri: video.geminiFileUri } },
+                ];
+              }
+              if (video.inlineBase64 !== undefined) {
+                return [
+                  label,
+                  { inlineData: { mimeType: video.mimeType, data: video.inlineBase64 } },
+                ];
+              }
+              return [];
+            }),
             ...request.images.flatMap((image) => {
               const [, type, data] = INPUT_IMAGE_DATA_URL.exec(image.dataUrl)!;
               return [

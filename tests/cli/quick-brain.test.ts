@@ -49,7 +49,7 @@ describe("single-key auto-brain selection", () => {
     });
   });
 
-  it("selects gemini-helium when only GEMINI_API_KEY or GOOGLE_API_KEY is set", async () => {
+  it("selects gemini-live-1 when only GEMINI_API_KEY or GOOGLE_API_KEY is set", async () => {
     const cwd = await makeTempDir("humanish-brain-gemini-");
     const gemini = await selectQuickBrain({
       cwd,
@@ -59,9 +59,10 @@ describe("single-key auto-brain selection", () => {
     if (!gemini.ok) return;
     expect(gemini.brain).toMatchObject({
       vendor: "google",
-      model: "gemini-helium",
+      model: "gemini-live-1",
       effort: "low",
       keyName: "GEMINI_API_KEY",
+      voice: true,
     });
 
     const google = await selectQuickBrain({
@@ -72,9 +73,10 @@ describe("single-key auto-brain selection", () => {
     if (!google.ok) return;
     expect(google.brain).toMatchObject({
       vendor: "google",
-      model: "gemini-helium",
+      model: "gemini-live-1",
       effort: "low",
       keyName: "GOOGLE_API_KEY",
+      voice: true,
     });
   });
 
