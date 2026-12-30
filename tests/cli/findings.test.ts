@@ -194,8 +194,8 @@ describe("a ready analysis", () => {
     expect(view).toMatchObject({
       state: "stale",
       reason: "ANALYSIS_SOURCE_CHANGED",
-      // The redo names the analysis's own model, so it runs the same analyst again.
-      next: "humanish analyze --run synthetic-study --model synthetic-reviewer --max-cost 10",
+      // The redo names the analysis's own provider and model, so it runs the same analyst again.
+      next: "humanish analyze --run synthetic-study --provider openai --model synthetic-reviewer --max-cost 10",
     });
     expect(view.findings).toHaveLength(1);
     expect(formatFindingsSummary(view, "humanish review --run synthetic-study")[0]).toBe(
@@ -340,7 +340,9 @@ describe("a run skipped for a missing OpenAI key", () => {
     expect(signedIn.message).toMatch(/review\.analysis\.provider: codex/);
     expect(signedIn.message).toMatch(/humanish\/studies\/survey\.yaml/);
     const signedOut = analysisFindings({ ...source(missing), codexSignedIn: false, study });
-    expect(signedOut.next).toBe("humanish analyze --run synthetic-study --max-cost 10");
+    expect(signedOut.next).toBe(
+      "humanish analyze --run synthetic-study --provider openai --max-cost 10",
+    );
     expect(signedOut.message).toMatch(/OPENAI_API_KEY/);
     expect(signedOut.message).not.toMatch(/codex/i);
   });
@@ -351,7 +353,7 @@ describe("a run skipped for a missing OpenAI key on a named model", () => {
     const missing = none(job("skipped", "AUTOMATIC_ANALYSIS_KEY_MISSING"));
     const view = analysisFindings({ ...source(missing), analyst: { model: "gpt-6-astra" } });
     expect(view.next).toBe(
-      "humanish analyze --run synthetic-study --model gpt-6-astra --max-cost 10",
+      "humanish analyze --run synthetic-study --provider openai --model gpt-6-astra --max-cost 10",
     );
   });
 
@@ -360,13 +362,13 @@ describe("a run skipped for a missing OpenAI key on a named model", () => {
     const next = (analyst: { model: string; reasoningEffort?: string }) =>
       analysisFindings({ ...source(missing), analyst }).next;
     expect(next({ model: "gpt-6.1-sol", reasoningEffort: "medium" })).toBe(
-      "humanish analyze --run synthetic-study --max-cost 10",
+      "humanish analyze --run synthetic-study --provider openai --max-cost 10",
     );
     expect(next({ model: "gpt-6.1-sol" })).toBe(
-      "humanish analyze --run synthetic-study --model gpt-6.1-sol --max-cost 10",
+      "humanish analyze --run synthetic-study --provider openai --model gpt-6.1-sol --max-cost 10",
     );
     expect(next({ model: "gpt-6-luna", reasoningEffort: "high" })).toBe(
-      "humanish analyze --run synthetic-study --model gpt-6-luna --reasoning-effort high --max-cost 10",
+      "humanish analyze --run synthetic-study --provider openai --model gpt-6-luna --reasoning-effort high --max-cost 10",
     );
   });
 });
@@ -391,6 +393,18 @@ describe("a run skipped for a missing Gemini key", () => {
       "humanish analyze --run synthetic-study --provider gemini --max-cost 10",
     );
   });
+
+  it("preserves declared reasoning effort for Anthropic and Gemini retries", () => {
+    const missingAnt = none(job("skipped", "AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING"));
+    expect(
+      analysisFindings({
+        ...source(missingAnt),
+        analyst: { provider: "anthropic", model: "claude-sonnet-5-6", reasoningEffort: "low" },
+      }).next,
+    ).toBe(
+      "humanish analyze --run synthetic-study --provider anthropic --model claude-sonnet-5-6 --reasoning-effort low --max-cost 10",
+    );
+  });
 });
 
 describe("a run without findings", () => {
@@ -408,7 +422,7 @@ describe("a run without findings", () => {
       none(job("skipped", "AUTOMATIC_ANALYSIS_KEY_MISSING")),
       "live",
       "skipped",
-      "humanish analyze --run synthetic-study --max-cost 10",
+      "humanish analyze --run synthetic-study --provider openai --max-cost 10",
     ],
     [
       "an analysis refused at admission",

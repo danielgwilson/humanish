@@ -108,7 +108,9 @@ function statusReason(result: AnalyzeResult): string | null {
 const keyMissingReason = (config: AnalysisConfig) =>
   config.provider === "gemini"
     ? ("AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING" as const)
-    : ("AUTOMATIC_ANALYSIS_KEY_MISSING" as const);
+    : config.provider === "anthropic"
+      ? ("AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING" as const)
+      : ("AUTOMATIC_ANALYSIS_KEY_MISSING" as const);
 
 function outcomeOf(result: AnalyzeResult, config: AnalysisConfig): AutomaticAnalysisOutcome {
   if (result.error?.code === "ANALYSIS_PUBLICATION_FAILED")

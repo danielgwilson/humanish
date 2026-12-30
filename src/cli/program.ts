@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { probeLocalDevServers } from "./dev-server-probe.js";
 import { formatOrientationHuman, readOrientation } from "./orientation.js";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +26,8 @@ import { registerMigrateCommand } from "./commands/migrate.js";
 import { registerNotesCommand } from "./commands/notes.js";
 import { registerObserveCommand } from "./commands/observe.js";
 import { registerPersonasCommands } from "./commands/personas.js";
+import { registerQuickCommand } from "./commands/quick-run.js";
+import { isQuickRunUrlArg } from "./quick-run-url.js";
 import {
   registerExportCommand,
   registerReclaimCommand,
@@ -228,6 +231,19 @@ class HumanishCommand extends Command {
    * first operand names no command, everything after it goes to that action as operands.
    */
   override parseOptions(argv: string[]): ParseOptionsResult {
+    if (this.parent === null) {
+      // Preserve exact token order for direct URL quick-runs (`humanish http://localhost:3000 "goal" --turns 5`)
+      // so root option parsing never detaches values from quick-run flags.
+      const urlIndex = argv.findIndex((token, index) => {
+        if (token === "--json" || token.startsWith("-")) return false;
+        return argv.slice(0, index).every((prev) => prev === "--json") && isQuickRunUrlArg(token);
+      });
+      if (urlIndex !== -1) {
+        const before = argv.slice(0, urlIndex);
+        if (before.length > 0) super.parseOptions(before);
+        return { operands: ["quick"], unknown: argv.slice(urlIndex) };
+      }
+    }
     const parsed = super.parseOptions(argv);
     const [word] = parsed.operands;
     if (this.parent !== null || word === undefined || parsed.unknown.length === 0) return parsed;
@@ -376,6 +392,7 @@ export function normalizeCliArgv(argv: string[]): string[] {
  * initialized project (tests/cli/root-help-examples.test.ts).
  */
 export const ROOT_HELP_EXAMPLES = [
+  'humanish http://localhost:3000 "Sign up and save a task"',
   "humanish init --yes",
   "humanish run first-run",
   "humanish observe --run latest --open",
@@ -400,9 +417,10 @@ export function createProgram(
   };
   const program = new HumanishCommand(undefined, cliIo);
 
-  // Bare `humanish` orients instead of printing sixteen subcommands. --help is untouched;
-  // this is only what happens when no command was chosen at all. A word that names no command
-  // (`humanish verfy`) lands here too, and gets the closest command in place of the help dump.
+  // Bare `humanish` orients instead of printing every subcommand. --help is untouched;
+  // this is only what happens when no command was chosen at all. Direct URL invocations
+  // (`humanish http://localhost:3000 "Save a task"`) are dispatched straight to `quick` in
+  // HumanishCommand.parseOptions so only one command action and telemetry event runs.
   program.action(async (options: { json?: boolean }) => {
     const [word] = program.args;
     if (word !== undefined) {
@@ -418,7 +436,9 @@ export function createProgram(
       cliIo.setExitCode(1);
       return;
     }
-    const state = await readOrientation(".");
+    const detectedServers =
+      process.env.HUMANISH_NO_DEV_PROBE === "1" ? [] : await probeLocalDevServers(".");
+    const state = await readOrientation(".", process, { detectedServers });
     if (options.json === true) {
       cliIo.writeOut(`${JSON.stringify(state, null, 2)}\n`);
     } else {
@@ -442,6 +462,10 @@ export function createProgram(
         return Help.prototype.visibleCommands
           .call(this, command)
           .filter((child) => child.name() !== "help");
+      },
+      subcommandTerm(this: Help, command: Command): string {
+        if (command.name() === "quick") return "quick <url> [mission]";
+        return Help.prototype.subcommandTerm.call(this, command);
       },
     })
     .showHelpAfterError()
@@ -474,7 +498,8 @@ export function createProgram(
       "\nDocs: https://humanish.dev/docs\nEvery command and option: https://humanish.dev/docs/cli",
     );
 
-  // --help lists commands in this order: a study's workflow first, then the supporting commands.
+  // --help lists commands in this order: zero-config quick-run and a study's workflow first, then supporting commands.
+  registerQuickCommand(program, cliIo);
   registerInitCommand(program, cliIo);
   registerDoctorCommand(program, cliIo);
   registerRunCommand(program, cliIo);

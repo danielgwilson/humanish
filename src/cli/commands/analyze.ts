@@ -1,12 +1,19 @@
 import {
   analysisRequestsText,
+  autoSelectAnalysisProvider,
+  autoSelectAnalysisProviderFromNames,
   resolveAutomaticAnalysis,
   DEFAULT_ANALYSIS_EFFORT,
   DEFAULT_ANALYSIS_MODEL,
   DEFAULT_ANALYSIS_TIMEOUT_MS,
+  DEFAULT_ANTHROPIC_ANALYSIS_MODEL,
+  DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL,
   DEFAULT_GEMINI_ANALYSIS_MODEL,
+  type AutoSelectedAnalysisProvider,
 } from "../../analysis/automatic-config.js";
 import { Command, Option } from "commander";
+import { isReasoningEffort } from "../../actors/reasoning-effort.js";
+import { listAvailableModelKeyNames, MODEL_API_KEYS } from "../../keys/key-resolution.js";
 import { forTerminal } from "../../routes/terminal/encoding.js";
 import {
   analyzeRun,
@@ -16,7 +23,12 @@ import {
 } from "../../analysis/service.js";
 import { admissionRule } from "../../analysis/admission.js";
 import type { AnalysisAdmission } from "../../analysis/execute.js";
-import { GEMINI_ANALYSIS_MODELS, SUPPORTED_ANALYSIS_MODELS } from "../../analysis/models.js";
+import {
+  ANTHROPIC_ANALYSIS_MODELS,
+  GEMINI_ANALYSIS_MODELS,
+  SUPPORTED_ANALYSIS_MODELS,
+  analysisProviderForModel,
+} from "../../analysis/models.js";
 import { CODEX_ANALYSIS_MODEL } from "../../analysis/codex-config.js";
 import { listAnalyses } from "../../analysis/store.js";
 import { listAnalysisExecutions } from "../../analysis/store-executions.js";
@@ -70,19 +82,19 @@ export function registerAnalyzeCommand(parent: Command, io: CliIo): void {
     .option("--cwd <path>", CWD_OPTION_DESCRIPTION, ".")
     .option(
       "--provider <name>",
-      "Analyst: openai (default), gemini (sends the evidence and captures to Google), or restricted codex account. No provider fallback.",
+      "Analyst: openai, gemini (sends evidence and captures to Google), anthropic (sends evidence and captures to Anthropic), or restricted codex account. When omitted with no --model, selects from whichever API key is present.",
     )
     .option(
       "--max-cost <usd>",
-      `Required for OpenAI and Gemini, also with --dry-run: an analysis is refused before it sends anything if ${admissionRule("this")}. It does not limit billing. Unsupported for Codex.`,
+      `Required for OpenAI, Gemini and Anthropic, also with --dry-run: an analysis is refused before it sends anything if ${admissionRule("this")}. It does not limit billing. Unsupported for Codex.`,
     )
     .option(
       "--model <id>",
-      `OpenAI analysis model: ${SUPPORTED_ANALYSIS_MODELS.join(", ")}; ${DEFAULT_ANALYSIS_MODEL} at ${DEFAULT_ANALYSIS_EFFORT} effort when omitted. Gemini analysis model: ${GEMINI_ANALYSIS_MODELS.join(", ")}; ${DEFAULT_GEMINI_ANALYSIS_MODEL} when omitted. Codex account analysis runs ${CODEX_ANALYSIS_MODEL} at low effort.`,
+      `OpenAI: ${SUPPORTED_ANALYSIS_MODELS.join(", ")} (${DEFAULT_ANALYSIS_MODEL} at ${DEFAULT_ANALYSIS_EFFORT} effort). Gemini: ${GEMINI_ANALYSIS_MODELS.join(", ")} (${DEFAULT_GEMINI_ANALYSIS_MODEL} with --provider gemini, ${DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL} when auto-selected). Anthropic: ${ANTHROPIC_ANALYSIS_MODELS.join(", ")} (${DEFAULT_ANTHROPIC_ANALYSIS_MODEL}). Codex: ${CODEX_ANALYSIS_MODEL} at low effort.`,
     )
     .option(
       "--reasoning-effort <level>",
-      `OpenAI reasoning.effort or Gemini thinking level, from none, minimal, low, medium, high, xhigh and max; each model takes only the levels its provider documents for it, and others are refused before any request. When omitted: ${DEFAULT_ANALYSIS_EFFORT} for the default OpenAI analyst, high with --model or --provider gemini. Unsupported for Codex.`,
+      `OpenAI reasoning.effort, Gemini thinking level or Anthropic effort, from none, minimal, low, medium, high, xhigh and max; each model takes only the levels its provider documents for it, and others are refused before any request. When omitted: ${DEFAULT_ANALYSIS_EFFORT} for the default OpenAI analyst, high with --model, --provider gemini or --provider anthropic. Unsupported for Codex.`,
     )
     .option(
       "--question <text>",
@@ -95,7 +107,7 @@ export function registerAnalyzeCommand(parent: Command, io: CliIo): void {
     )
     .option(
       "--max-output-tokens <n>",
-      "OpenAI or Gemini response-token limit including reasoning, 256–32768. Omit for a limit sized to the participants and effort. Unsupported for Codex.",
+      "OpenAI, Gemini or Anthropic response-token limit including reasoning, 256–32768. Omit for a limit sized to the participants and effort. Unsupported for Codex.",
     )
     .option(
       "--dry-run",
@@ -144,6 +156,88 @@ export function registerAnalyzeCommand(parent: Command, io: CliIo): void {
     .action((options, command) => handleAnalyzeCorrect(io, options, command));
 }
 
+/**
+ * Provider-independent pre-validation so invalid flags (such as `--max-cost nonsense`) fail
+ * immediately without reading key files or invoking key discovery.
+ */
+function hasValidProviderIndependentOptions(options: {
+  provider?: string;
+  maxCost?: string;
+  question?: string;
+  timeoutMs: string;
+  maxOutputTokens?: string;
+  reasoningEffort?: string;
+}): boolean {
+  const timeout = Number(options.timeoutMs);
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 600_000) return false;
+  if (options.question !== undefined && options.question.length > 4000) return false;
+  if (options.provider === "codex") return true;
+  const maxCost = Number(options.maxCost);
+  if (!Number.isFinite(maxCost) || maxCost <= 0 || maxCost > 1000) return false;
+  if (options.maxOutputTokens !== undefined) {
+    const tokens = Number(options.maxOutputTokens);
+    if (!Number.isSafeInteger(tokens) || tokens < 256 || tokens > 32_768) return false;
+  }
+  if (options.reasoningEffort !== undefined && !isReasoningEffort(options.reasoningEffort)) {
+    return false;
+  }
+  return true;
+}
+
+async function selectAnalyzeProvider(
+  io: CliIo,
+  options: {
+    cwd: string;
+    provider?: string;
+    model?: string;
+    maxCost?: string;
+    question?: string;
+    timeoutMs: string;
+    maxOutputTokens?: string;
+    reasoningEffort?: string;
+    dryRun?: boolean;
+  },
+): Promise<{
+  readonly chosenProvider: string | undefined;
+  readonly chosenModel: string | undefined;
+  readonly keysDiscovered: boolean;
+  readonly autoSelected: AutoSelectedAnalysisProvider | undefined;
+  readonly autoSelectionEligible: boolean;
+}> {
+  let chosenProvider = options.provider;
+  let chosenModel = options.model;
+  let keysDiscovered = false;
+  let autoSelected: AutoSelectedAnalysisProvider | undefined;
+  const autoSelectionEligible = options.provider === undefined && options.model === undefined;
+
+  if (autoSelectionEligible && hasValidProviderIndependentOptions(options)) {
+    if (options.dryRun === true) {
+      // Check key availability by name only (no values loaded, no keyDiscovery call, no `gh` spawn)
+      // so dry-run estimates match the vendor live analysis will select.
+      const availableNames = await listAvailableModelKeyNames(options.cwd, process.env);
+      autoSelected = autoSelectAnalysisProviderFromNames(availableNames);
+    } else {
+      // Discover stored model keys first so a saved OPENAI_API_KEY takes precedence over an ambient
+      // GOOGLE_API_KEY or ANTHROPIC_API_KEY set for another tool, while single-key Gemini or
+      // Anthropic setups still auto-select cleanly.
+      await discoverCliKeys({ io, cwd: options.cwd, only: MODEL_API_KEYS });
+      keysDiscovered = true;
+      autoSelected = autoSelectAnalysisProvider(process.env);
+    }
+    if (autoSelected !== undefined && autoSelected.provider !== "openai") {
+      chosenProvider = autoSelected.provider;
+      chosenModel = autoSelected.model;
+    }
+  } else if (options.provider === undefined && options.model !== undefined) {
+    const inferred = analysisProviderForModel(options.model);
+    if (inferred !== undefined && inferred !== "openai") {
+      chosenProvider = inferred;
+    }
+  }
+
+  return { chosenProvider, chosenModel, keysDiscovered, autoSelected, autoSelectionEligible };
+}
+
 async function handleAnalyze(
   io: CliIo,
   options: {
@@ -161,12 +255,15 @@ async function handleAnalyze(
   },
   command: Command,
 ): Promise<void> {
+  const { chosenProvider, chosenModel, keysDiscovered, autoSelected, autoSelectionEligible } =
+    await selectAnalyzeProvider(io, options);
+
   const selected = resolveAutomaticAnalysis({
-    ...(options.provider === undefined ? {} : { provider: options.provider }),
-    ...(options.model === undefined ? {} : { model: options.model }),
+    ...(chosenProvider === undefined ? {} : { provider: chosenProvider }),
+    ...(chosenModel === undefined ? {} : { model: chosenModel }),
     ...(options.question === undefined ? {} : { question: options.question }),
     timeoutMs: Number(options.timeoutMs),
-    ...(options.provider === "codex" && options.maxCost === undefined
+    ...(chosenProvider === "codex" && options.maxCost === undefined
       ? {}
       : { maxCostUsd: Number(options.maxCost) }),
     ...(options.maxOutputTokens === undefined
@@ -201,15 +298,21 @@ async function handleAnalyze(
     io.setExitCode(2);
     return;
   }
-  // Only a live OpenAI or Gemini analysis sends an API key. A dry run and the Codex account analyst
+  // Only a live API analysis sends a provider key. A dry run and the Codex account analyst
   // read no provider key, so they skip discovery and its `gh auth token` spawn.
-  if (options.dryRun !== true && selected.config.provider !== "codex")
-    await discoverCliKeys({ io, cwd: options.cwd });
+  if (!keysDiscovered && options.dryRun !== true && selected.config.provider !== "codex") {
+    await discoverCliKeys({ io, cwd: options.cwd, only: MODEL_API_KEYS });
+  }
+  if (autoSelectionEligible && autoSelected !== undefined) {
+    io.writeErr(
+      `Analyst: ${autoSelected.provider} ${selected.config.model} (from ${autoSelected.keyName})\n`,
+    );
+  }
   const controller = new AbortController();
   const cancel = (): void => controller.abort();
   process.once("SIGINT", cancel);
   try {
-    const result = await analyzeRun(
+    const rawResult = await analyzeRun(
       options.cwd,
       options.run,
       {
@@ -226,6 +329,17 @@ async function handleAnalyze(
           ),
       },
     );
+    const result =
+      autoSelectionEligible && rawResult.error?.code === "ANALYSIS_API_KEY_MISSING"
+        ? {
+            ...rawResult,
+            error: {
+              code: rawResult.error.code,
+              message:
+                "Set OPENAI_API_KEY, GEMINI_API_KEY (or GOOGLE_API_KEY), or ANTHROPIC_API_KEY to run analysis. --dry-run checks admission without a key or provider request.",
+            },
+          }
+        : rawResult;
     writeResult(command, io, result, (value) => {
       if (value.ok && value.dryRun && selected.config?.provider === "codex")
         return "Local evidence and configuration passed admission. Codex CLI, login and model access were not checked. Dollar cost and output-token ceiling are unknown. No provider request sent.\n";

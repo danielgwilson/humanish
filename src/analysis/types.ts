@@ -173,6 +173,10 @@ interface OpenAIAnalysisConfig {
 interface GeminiAnalysisConfig extends Omit<OpenAIAnalysisConfig, "provider"> {
   provider: "gemini";
 }
+/** The Anthropic API analyst: the same billed, capped request as OpenAI's, sent to Anthropic. */
+interface AnthropicAnalysisConfig extends Omit<OpenAIAnalysisConfig, "provider"> {
+  provider: "anthropic";
+}
 /** Required, qualified execution profile, confirmed by the launcher before a turn.
  * A failed pre-dispatch artifact does not prove this CLI/model was observed.
  * These settings participate in cache and immutable attempt identity. */
@@ -196,9 +200,13 @@ export interface CodexAnalysisConfig {
   identity: CodexAnalysisIdentity;
 }
 /** Omitted provider remains the historical OpenAI API contract, including its exact hash. */
-export type AnalysisConfig = OpenAIAnalysisConfig | GeminiAnalysisConfig | CodexAnalysisConfig;
-/** Who analyzed: an API billed by key (openai, gemini) or the restricted Codex account. */
-export type AnalysisProviderName = "openai" | "gemini" | "codex";
+export type AnalysisConfig =
+  | OpenAIAnalysisConfig
+  | GeminiAnalysisConfig
+  | AnthropicAnalysisConfig
+  | CodexAnalysisConfig;
+/** Who analyzed: an API billed by key (openai, gemini, anthropic) or the restricted Codex account. */
+export type AnalysisProviderName = "openai" | "gemini" | "anthropic" | "codex";
 export interface AnalysisUsage {
   inputTokens: number | null;
   outputTokens: number | null;

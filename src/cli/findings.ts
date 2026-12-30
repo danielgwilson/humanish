@@ -12,6 +12,7 @@ import {
   DEFAULT_ANALYSIS_MODEL,
   resolveAutomaticAnalysis,
 } from "../analysis/automatic-config.js";
+import { analysisProviderForModel } from "../analysis/models.js";
 import { ANALYSIS_USUALLY_TAKES } from "../analysis/analysis-limits.js";
 import { bySeverity } from "../analysis/finding-lead.js";
 import { loadAnalysis } from "../analysis/load.js";
@@ -217,6 +218,7 @@ export function cwdFlag(cwd: string): string {
 const KEY_MISSING_REASONS: ReadonlySet<string> = new Set([
   "AUTOMATIC_ANALYSIS_KEY_MISSING",
   "AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING",
+  "AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING",
 ]);
 
 /** An analysis provider, model and effort, as a study or an analysis record names them. */
@@ -234,19 +236,26 @@ const declaredEffort = (config: AnalysisConfig): string | undefined =>
 function analyzeCommand(source: FindingsSource, analyst: Analyst | undefined): string {
   const run = cli(`analyze --run ${source.runId}${source.cwdFlag}`);
   if (analyst?.provider === "codex") return `${run} --provider codex`;
-  if (analyst?.provider === "gemini") {
+  if (analyst?.provider === "gemini" || analyst?.provider === "anthropic") {
     const model = analyst.model === undefined ? "" : ` --model ${analyst.model}`;
-    return `${run} --provider gemini${model} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
+    const effort =
+      analyst.reasoningEffort === undefined ? "" : ` --reasoning-effort ${analyst.reasoningEffort}`;
+    return `${run} --provider ${analyst.provider}${model}${effort} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
   }
-  // A named model or effort stays in the command, so the rerun is the same analyst. The default
-  // analyst needs neither: `analyze` without flags runs it.
+  // A named model or effort stays in the command, so the rerun is the same analyst. When OpenAI
+  // is explicitly known or inferred from the model, pin `--provider openai` so single-key
+  // auto-selection never redirects the retry to another vendor.
+  const inferredProvider =
+    analyst?.provider ??
+    (analyst?.model !== undefined ? analysisProviderForModel(analyst.model) : undefined);
   const isDefault =
     (analyst?.model ?? DEFAULT_ANALYSIS_MODEL) === DEFAULT_ANALYSIS_MODEL &&
     (analyst?.model === undefined || analyst.reasoningEffort === DEFAULT_ANALYSIS_EFFORT);
+  const providerFlag = inferredProvider === "openai" ? " --provider openai" : "";
   const flags = isDefault
     ? ""
     : ` --model ${analyst!.model}${analyst!.reasoningEffort === undefined ? "" : ` --reasoning-effort ${analyst!.reasoningEffort}`}`;
-  return `${run}${flags} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
+  return `${run}${providerFlag}${flags} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
 }
 
 /** The cited items the analysis evidence resolves, each once, in citation order. */
@@ -414,17 +423,21 @@ function dryRunFindings(source: FindingsSource): AnalysisFindings {
  */
 function missingKeyFindings(source: FindingsSource, reason: string): AnalysisFindings {
   // The skip reason records which analyst's key was missing; the study file only adds its model.
-  if (reason === "AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING")
+  if (
+    reason === "AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING" ||
+    reason === "AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING"
+  ) {
+    const provider = reason === "AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING" ? "gemini" : "anthropic";
+    const keys = analysisKeyNames(provider);
+    const verb = keys.length > 1 ? "are" : "is";
     return withoutFindings(
       source,
       "skipped",
       reason,
-      `The automatic analysis was skipped because ${analysisKeyNames("gemini").join(" and ")} are not set. Store the key with ${cli("keys set gemini")}, then run the next command.`,
-      analyzeCommand(source, {
-        provider: "gemini",
-        ...(source.analyst?.provider === "gemini" ? { model: source.analyst.model } : {}),
-      }),
+      `The automatic analysis was skipped because ${keys.join(" and ")} ${verb} not set. Store the key with ${cli(`keys set ${provider}`)}, then run the next command.`,
+      analyzeCommand(source, source.analyst?.provider === provider ? source.analyst : { provider }),
     );
+  }
   const opening = "The automatic analysis was skipped because OPENAI_API_KEY is not set.";
   if (source.codexSignedIn !== true)
     return withoutFindings(
@@ -432,7 +445,12 @@ function missingKeyFindings(source: FindingsSource, reason: string): AnalysisFin
       "skipped",
       reason,
       `${opening} Set it with ${cli("keys set openai")}, then run the next command.`,
-      analyzeCommand(source, source.analyst?.provider === "gemini" ? undefined : source.analyst),
+      analyzeCommand(source, {
+        ...(source.analyst?.provider === "gemini" || source.analyst?.provider === "anthropic"
+          ? {}
+          : source.analyst),
+        provider: "openai",
+      }),
     );
   const file = source.study?.path === undefined ? "the study file" : source.study.path;
   return withoutFindings(

@@ -16,6 +16,7 @@
 import { listStudyManifests } from "../study/discover.js";
 import { listRuns } from "../run/stored-runs.js";
 import { plural } from "../run/text.js";
+import type { DetectedDevServer } from "./dev-server-probe.js";
 import { supportsLocalBrowser } from "./first-run-path.js";
 import { PRODUCT_SENTENCE } from "./product-sentence.js";
 import { cli } from "./invocation.js";
@@ -33,6 +34,8 @@ export interface OrientationState {
   /** Runs already on disk, and the most recent one if there is one. */
   runCount: number;
   latestRunId?: string;
+  /** Running localhost dev servers detected during bare CLI orientation. */
+  detectedServers?: DetectedDevServer[];
   /** The commands that make sense from here, most useful first. */
   nextCommands: OrientationCommand[];
 }
@@ -49,6 +52,7 @@ interface OrientationCommand {
 export async function readOrientation(
   cwd: string,
   host: { platform: NodeJS.Platform; arch: string } = process,
+  options: { readonly detectedServers?: readonly DetectedDevServer[] } = {},
 ): Promise<OrientationState> {
   const [found, runs] = await Promise.all([
     listStudyManifests(cwd).catch(() => undefined),
@@ -71,6 +75,10 @@ export async function readOrientation(
     (found?.studies ?? []).some((study) => study.origin === "committed") ||
     studyIds.length > 0 ||
     retiredFiles.length > 0;
+  const detectedServers =
+    options.detectedServers && options.detectedServers.length > 0
+      ? [...options.detectedServers]
+      : undefined;
 
   return {
     schema: ORIENTATION_SCHEMA,
@@ -79,12 +87,14 @@ export async function readOrientation(
     studyIds: studyIds.slice(0, 3),
     runCount: runIds.length,
     ...(latest === undefined ? {} : { latestRunId: latest }),
+    ...(detectedServers === undefined ? {} : { detectedServers }),
     nextCommands: nextCommandsFor({
       initialized,
       studyIds,
       retired,
       hasRun: runIds.length > 0,
       host,
+      ...(detectedServers === undefined ? {} : { detectedServers }),
     }),
   };
 }
@@ -103,6 +113,7 @@ function nextCommandsFor(args: {
   retired: { v2: number; moved: number };
   hasRun: boolean;
   host: { platform: NodeJS.Platform; arch: string };
+  detectedServers?: readonly DetectedDevServer[];
 }): OrientationCommand[] {
   const { v2, moved } = args.retired;
   const fixes: OrientationCommand[] = [
@@ -123,9 +134,28 @@ function nextCommandsFor(args: {
           },
         ]),
   ];
+  const primaryServer = args.detectedServers?.[0];
+  const quickStart: OrientationCommand[] =
+    primaryServer === undefined
+      ? []
+      : [
+          {
+            command: cli(`${primaryServer.url} "<goal>"`),
+            why: "run a zero-config local browser study against your running app (writes no repo files)",
+          },
+        ];
   // A fix that is already `study list` replaces the plain suggestion of the same command.
-  const named = new Set(fixes.map((fix) => fix.command));
-  return [...fixes, ...nextCommandsForStudies(args).filter((next) => !named.has(next.command))];
+  const named = new Set([...fixes, ...quickStart].map((fix) => fix.command));
+  const studyNext =
+    primaryServer !== undefined && !args.initialized
+      ? [
+          {
+            command: cli("init --yes"),
+            why: "optional: save committed studies and personas in this project",
+          },
+        ]
+      : nextCommandsForStudies(args);
+  return [...fixes, ...quickStart, ...studyNext.filter((next) => !named.has(next.command))];
 }
 
 function nextCommandsForStudies(args: {
@@ -199,6 +229,21 @@ export function formatOrientationHuman(state: OrientationState): string {
     lines.push(
       `This project has ${studies} and ${runs}${state.latestRunId ? ` (latest: ${state.latestRunId})` : ""}.`,
     );
+  }
+
+  const primaryServer = state.detectedServers?.[0];
+  if (primaryServer !== undefined) {
+    const label = primaryServer.title ? ` (${primaryServer.title})` : "";
+    lines.push(
+      `Detected app on ${primaryServer.url}${label}: run ${cli(`${primaryServer.url} "<goal>"`)}`,
+    );
+    if ((state.detectedServers?.length ?? 0) > 1) {
+      const others = state
+        .detectedServers!.slice(1)
+        .map((server) => server.url)
+        .join(", ");
+      lines.push(`Other local apps listening: ${others}`);
+    }
   }
 
   lines.push("");

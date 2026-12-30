@@ -482,10 +482,12 @@ async function probeDoctorKeys(
     const { PARTICIPANT_VENDORS } = await import("../actors/computer-use/providers.js");
     const participant = resolved.ok ? actorParticipantModel(resolved.config.actor) : undefined;
     if (participant?.ok === true) keyNames.add(PARTICIPANT_VENDORS[participant.vendor].keyName);
-    // A study analyzed on Gemini reads the Gemini key, which no other study needs.
+    // A study analyzed on Gemini or Anthropic reads that vendor's key, which no other study needs.
     const analysis = resolved.ok ? resolved.config.review?.analysis : undefined;
     if (typeof analysis === "object" && analysis !== null && analysis.provider === "gemini")
       keyNames.add(analysisKeyNames("gemini")[0]!);
+    if (typeof analysis === "object" && analysis !== null && analysis.provider === "anthropic")
+      keyNames.add(analysisKeyNames("anthropic")[0]!);
     if (resolved.ok && resolved.config.comms?.email?.kind === "real") {
       const { receivingRequiredKey } = await import("../comms/setup.js");
       receivingKey = await receivingRequiredKey(cwd, resolved.config.comms.email.connection);

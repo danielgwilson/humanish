@@ -23,6 +23,7 @@ humanish [options] [command]
 | `--json` | Print machine-readable JSON responses where supported. |
 | `-h, --help` | Show help for this command. |
 
+- [humanish quick](#humanish-quick): Run a zero-config browser study against a URL.
 - [humanish init](#humanish-init): Set up starter studies and personas in this project.
 - [humanish doctor](#humanish-doctor): Check what this project and machine need for a run.
 - [humanish run](#humanish-run): Run a study, as a dry run or with live participants.
@@ -45,6 +46,35 @@ humanish [options] [command]
 - [humanish keys](#humanish-keys): Check and store your provider keys.
 - [humanish telemetry](#humanish-telemetry): Show or change anonymous usage collection.
 - [humanish tui](#humanish-tui): Browse studies and runs in a terminal UI for people.
+
+## humanish quick
+
+Run a zero-config local browser study against a URL using local Chromium over CDP. Stores bundles under $XDG_CACHE_HOME/humanish/quick-runs (or ~/.cache/humanish/quick-runs, retaining the newest 20 runs) and writes zero files to the current repo.
+
+```text
+humanish quick [options] <url> [mission]
+```
+
+| Argument | Description |
+| --- | --- |
+| `url` | Target app URL (for example http://localhost:3000 or :3000). |
+| `mission` | Plain-English task for the participant to attempt. |
+
+| Option | Description |
+| --- | --- |
+| `--provider <vendor>` | Override the auto-selected vendor (openai, google, anthropic). |
+| `--model <id>` | Override the auto-selected participant model. |
+| `--effort <level>` | Override the reasoning effort (levels accepted by the chosen model). |
+| `--persona <persona>` | Optional persona id (from humanish/personas/) or description. |
+| `--turns <n>` | Maximum model turns before stopping (1-200). |
+| `--analyze` | Run post-run analysis on the quick-run bundle using the active key. |
+| `--instant` | Disable paced human pointer glide for faster mouse jumps between targets. |
+| `--max-usd <usd>` | Combined spend cap in USD. (default: "0.5") |
+| `--timeout <sec>` | Browser session timeout in seconds. (default: "90") |
+| `--open` | Open the Observer HTML in the default browser after the run. |
+| `--no-open` | Do not open a browser after the run. |
+| `--json` | Print a machine-readable JSON response. |
+| `-h, --help` | Show help for this command. |
 
 ## humanish init
 
@@ -162,6 +192,7 @@ humanish observe [options]
 | Option | Description |
 | --- | --- |
 | `--run <id>` | Run id, or latest. |
+| `--latest-quick` | Open the most recent ephemeral quick-run from the user cache directory. |
 | `--all` | Serve the whole run library, with optional tunnel-edge exposure. |
 | `--port <port>` | Port to listen on at 127.0.0.1. (default: a free port) |
 | `--cwd <path>` | Project directory. (default: ".") |
@@ -222,13 +253,13 @@ humanish analyze [options] [command]
 | --- | --- |
 | `--run <id>` | Run id, or latest. (default: "latest") |
 | `--cwd <path>` | Project directory. (default: ".") |
-| `--provider <name>` | Analyst: openai (default), gemini (sends the evidence and captures to Google), or restricted codex account. No provider fallback. |
-| `--max-cost <usd>` | Required for OpenAI and Gemini, also with --dry-run: an analysis is refused before it sends anything if both its worst case and its expected cost plus a 10% margin are over this. It does not limit billing. Unsupported for Codex. |
-| `--model <id>` | OpenAI analysis model: gpt-6.3-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6-luna, gpt-5.5, gpt-5.6, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna; gpt-6.1-sol at medium effort when omitted. Gemini analysis model: gemini-3.8-flash; gemini-3.8-flash when omitted. Codex account analysis runs gpt-6-astra at low effort. |
-| `--reasoning-effort <level>` | OpenAI reasoning.effort or Gemini thinking level, from none, minimal, low, medium, high, xhigh and max; each model takes only the levels its provider documents for it, and others are refused before any request. When omitted: medium for the default OpenAI analyst, high with --model or --provider gemini. Unsupported for Codex. |
+| `--provider <name>` | Analyst: openai, gemini (sends evidence and captures to Google), anthropic (sends evidence and captures to Anthropic), or restricted codex account. When omitted with no --model, selects from whichever API key is present. |
+| `--max-cost <usd>` | Required for OpenAI, Gemini and Anthropic, also with --dry-run: an analysis is refused before it sends anything if both its worst case and its expected cost plus a 10% margin are over this. It does not limit billing. Unsupported for Codex. |
+| `--model <id>` | OpenAI: gpt-6.3-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6-luna, gpt-5.5, gpt-5.6, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna (gpt-6.1-sol at medium effort). Gemini: gemini-3.8-flash, gemini-helium (gemini-3.8-flash with --provider gemini, gemini-helium when auto-selected). Anthropic: claude-sonnet-5-6, claude-haiku-5-5 (claude-sonnet-5-6). Codex: gpt-6-astra at low effort. |
+| `--reasoning-effort <level>` | OpenAI reasoning.effort, Gemini thinking level or Anthropic effort, from none, minimal, low, medium, high, xhigh and max; each model takes only the levels its provider documents for it, and others are refused before any request. When omitted: medium for the default OpenAI analyst, high with --model, --provider gemini or --provider anthropic. Unsupported for Codex. |
 | `--question <text>` | Additional reviewer question; does not change participant instructions. |
 | `--timeout-ms <ms>` | Request timeout, at most 600000 ms. (default: "600000") |
-| `--max-output-tokens <n>` | OpenAI or Gemini response-token limit including reasoning, 256–32768. Omit for a limit sized to the participants and effort. Unsupported for Codex. |
+| `--max-output-tokens <n>` | OpenAI, Gemini or Anthropic response-token limit including reasoning, 256–32768. Omit for a limit sized to the participants and effort. Unsupported for Codex. |
 | `--dry-run` | Capture and validate local input and estimate admission; no request or analysis artifact. |
 | `--rerun` | Create a new immutable version even when the same input and configuration were analyzed. |
 | `--json` | Print a machine-readable JSON response. |

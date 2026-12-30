@@ -32,6 +32,8 @@ async function runCli(args: string[]) {
 
 // Examples that cannot simply run to exit 0 in a test, and why. Every other example must.
 const NOT_RUN: Record<string, string> = {
+  'humanish http://localhost:3000 "Sign up and save a task"':
+    "starts a live local browser quick-run against a dev server",
   "humanish observe --run latest --open": "serves the Observer until Ctrl-C",
   "humanish run try-live": "starts a live study on an E2B desktop",
   // Its exit code reports this machine's readiness; the lab it names must still exist.

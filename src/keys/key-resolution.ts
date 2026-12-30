@@ -129,7 +129,19 @@ function keyNames(name: string): readonly string[] {
 }
 
 /** The key each API analyst reads, under its first spelling. */
-const ANALYSIS_KEYS = { openai: "OPENAI_API_KEY", gemini: "GEMINI_API_KEY" } as const;
+const ANALYSIS_KEYS = {
+  openai: "OPENAI_API_KEY",
+  gemini: "GEMINI_API_KEY",
+  anthropic: "ANTHROPIC_API_KEY",
+} as const;
+
+/** The model API key names used by computer-use participants and API analysts (no CLI logins). */
+export const MODEL_API_KEYS: ReadonlySet<string> = new Set([
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "ANTHROPIC_API_KEY",
+]);
 
 /** The env names an API analyst's key may have, in the order they are read. */
 export const analysisKeyNames = (vendor: keyof typeof ANALYSIS_KEYS): readonly string[] =>
@@ -315,8 +327,10 @@ export async function discoverProviderKeys(args: {
   announce: (line: string) => void;
   deps?: KeyResolutionDeps;
   announced?: ReadonlySet<string>;
+  /** When provided, only inspect and fill keys in this set (skipping unrelated vendor CLI logins). */
+  only?: ReadonlySet<string>;
 }): Promise<ResolvedKeyFill[]> {
-  const { cwd, env, announce, announced } = args;
+  const { cwd, env, announce, announced, only } = args;
   const deps = args.deps ?? {};
   if (env.HUMANISH_STRICT_KEYS?.trim() === "1") return [];
   const fills: ResolvedKeyFill[] = [];
@@ -327,8 +341,11 @@ export async function discoverProviderKeys(args: {
   // discovery: a repo overlay's GOOGLE_API_KEY must not stand beside, and outrank, an exported
   // GEMINI_API_KEY. Spellings that discovery itself fills may stand together.
   const explicit = new Set(Object.keys(env).filter((name) => env[name] !== undefined));
+  const wanted = (name: string): boolean => only === undefined || only.has(name);
   const fillable = (name: string): boolean =>
-    env[name] === undefined && keyNames(name).every((spelling) => !explicit.has(spelling));
+    wanted(name) &&
+    env[name] === undefined &&
+    keyNames(name).every((spelling) => !explicit.has(spelling));
   const fill = (name: string, value: string, source: string): void => {
     env[name] = value;
     fills.push({ name, source });
@@ -376,7 +393,7 @@ export async function discoverProviderKeys(args: {
   // Rung 3c: the gh CLI's credential chain. Only consulted when neither GitHub env name is
   // present; fills GH_TOKEN (the name humanish reads first). gh runs without any provider key in
   // its environment, so the keys the rungs above just filled stay in this process.
-  if (keyNames("GH_TOKEN").every((name) => env[name] === undefined)) {
+  if (wanted("GH_TOKEN") && keyNames("GH_TOKEN").every((name) => env[name] === undefined)) {
     const exec = deps.execText ?? defaultExecText;
     const token = await exec("gh", ["auth", "token"], 3_000, withoutProviderKeys(env));
     if (token !== null) fill("GH_TOKEN", token, "gh auth token");
@@ -405,6 +422,69 @@ export async function discoverProviderKeys(args: {
       `humanish keys: ignored ${name}, which is not a provider key. Discovery loads provider keys only; pass the file with --dotenv to load every name in it.`,
     );
   return fills;
+}
+
+/** Extract model key names that have a non-empty assignment in `filePath` without retaining values. */
+function readNonEmptyModelKeyNames(filePath: string): ReadonlySet<string> {
+  const names = new Set<string>();
+  if (!isRegularFile(filePath) || dirIsSymlink(filePath)) return names;
+  let text: string;
+  try {
+    text = readFileSync(filePath, "utf8");
+  } catch {
+    return names;
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const withoutExport = trimmed.startsWith("export ") ? trimmed.slice(7).trimStart() : trimmed;
+    const sep = withoutExport.indexOf("=");
+    if (sep <= 0) continue;
+    const name = withoutExport.slice(0, sep).trim();
+    if (!MODEL_API_KEYS.has(name)) continue;
+    const rhs = withoutExport
+      .slice(sep + 1)
+      .trim()
+      .replace(/^(['"])(.*)\1$/, "$2")
+      .trim();
+    if (rhs.length > 0) names.add(name);
+  }
+  return names;
+}
+
+/**
+ * Inspect which model API key names exist across `env`, the project-local overlay, and the user
+ * store without returning secret values, mutating `env`, loading credential maps, or spawning
+ * external CLIs. Honors `HUMANISH_STRICT_KEYS=1` and explicit empty-string env overrides so
+ * `--dry-run` selects the same vendor as a live run.
+ */
+export async function listAvailableModelKeyNames(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+  deps: KeyResolutionDeps = {},
+): Promise<ReadonlySet<string>> {
+  const available = new Set<string>();
+  const explicit = new Set(Object.keys(env).filter((name) => env[name] !== undefined));
+  for (const name of MODEL_API_KEYS) {
+    if ((env[name]?.trim() ?? "") !== "") available.add(name);
+  }
+  if (env.HUMANISH_STRICT_KEYS?.trim() === "1") return available;
+
+  const fillable = (name: string): boolean =>
+    MODEL_API_KEYS.has(name) &&
+    !available.has(name) &&
+    keyNames(name).every((spelling) => !explicit.has(spelling));
+
+  const overlayPath = path.resolve(cwd, PROJECT_OVERLAY_RELATIVE);
+  for (const name of readNonEmptyModelKeyNames(overlayPath)) {
+    if (fillable(name)) available.add(name);
+  }
+
+  const storePath = userKeyStorePath(env as NodeJS.ProcessEnv, deps);
+  for (const name of readNonEmptyModelKeyNames(storePath)) {
+    if (fillable(name)) available.add(name);
+  }
+  return available;
 }
 
 /** True when the file's parent directory is (or traverses) a symlink at its last component:

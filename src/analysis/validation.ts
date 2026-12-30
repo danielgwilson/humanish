@@ -271,6 +271,7 @@ const analysisArtifactSchema = z
     config: z.union([
       apiAnalysisConfigSchema.extend({ provider: z.literal("openai").optional() }).strict(),
       apiAnalysisConfigSchema.extend({ provider: z.literal("gemini") }).strict(),
+      apiAnalysisConfigSchema.extend({ provider: z.literal("anthropic") }).strict(),
       z
         .object({
           provider: z.literal("codex"),
@@ -295,7 +296,7 @@ const analysisArtifactSchema = z
         .strict(),
     ]),
     promptVersion: label,
-    provider: z.enum(["openai", "gemini", "codex"]),
+    provider: z.enum(["openai", "gemini", "anthropic", "codex"]),
     usage: z
       .object({
         cacheWriteInputTokens: z.number().int().min(0).max(1e12).nullable(),

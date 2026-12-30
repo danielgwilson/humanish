@@ -67,6 +67,10 @@ export interface AnalyzeOptions {
   rerun?: boolean;
   /** Set when the output limit was defaulted; an explicit limit is always used exactly. */
   preferLargerOutput?: boolean;
+  /** False disables output-limit retries so a single admitted request bounds worst-case spend. */
+  allowOutputRetry?: boolean;
+  /** True requires the captured input's worst-case cost estimate to fit `config.maxCostUsd`. */
+  enforceWorstCaseCap?: boolean;
 }
 export interface AnalyzeResult {
   schema: typeof ANALYZE_RESULT_SCHEMA;
@@ -139,7 +143,7 @@ const messages: Record<string, string> = {
   ANALYSIS_HISTORY_UNAVAILABLE:
     "Analysis history is unavailable or full. No request was sent. Inspect this run's analysis and analysis-attempts storage before retrying.",
   ANALYSIS_CONFIG_INVALID:
-    "OpenAI and Gemini analysis need a supported model of that provider, a positive USD admission limit and 256–32768 output tokens. Codex account analysis uses its qualified model and null dollar/output-token caps. All require timeout 1–600000 ms.",
+    "OpenAI, Gemini and Anthropic analysis need a supported model of that provider, a positive USD admission limit and 256–32768 output tokens. Codex account analysis uses its qualified model and null dollar/output-token caps. All require timeout 1–600000 ms.",
   ANALYSIS_QUESTION_UNSAFE:
     "The reviewer question matched a sensitive-text pattern. Remove sensitive details before retrying.",
   ANALYSIS_API_KEY_MISSING:
@@ -424,6 +428,22 @@ async function executeAnalysis(attempt: AnalyzeAttempt): Promise<AnalyzeResult> 
     admission,
     warnings: [] as string[],
   };
+  if (
+    options.enforceWorstCaseCap &&
+    admission.allowed &&
+    config.provider !== "codex" &&
+    (admission.worstCaseCostUsd === null || admission.worstCaseCostUsd > config.maxCostUsd)
+  ) {
+    return {
+      ...base,
+      ok: false,
+      admission: { ...admission, allowed: false, error: "analysis_cost_limit_exceeded" },
+      error: {
+        code: "analysis_cost_limit_exceeded",
+        message: `Analysis worst-case estimate ($${admission.worstCaseCostUsd === null ? "unknown" : admission.worstCaseCostUsd.toFixed(4)}) exceeds the $${config.maxCostUsd.toFixed(4)} cap. No provider request was sent.`,
+      },
+    };
+  }
   if (!admission.allowed || dryRun) return admissionOnlyResult(base, config);
   // The report, its reuse key and the launcher all name the release that will run.
   if (
@@ -453,7 +473,9 @@ async function executeAnalysis(attempt: AnalyzeAttempt): Promise<AnalyzeResult> 
         "ANALYSIS_API_KEY_MISSING",
         config.provider === "gemini"
           ? `Gemini analysis needs ${analysisKeyNames("gemini").join(" or ")}: ${missingKeyHint(analysisKeyNames("gemini")[0]!)}. --dry-run checks admission without a key or provider request.`
-          : undefined,
+          : config.provider === "anthropic"
+            ? `Anthropic analysis needs ${analysisKeyNames("anthropic").join(" or ")}: ${missingKeyHint(analysisKeyNames("anthropic")[0]!)}. --dry-run checks admission without a key or provider request.`
+            : undefined,
       ),
       admission,
     };
@@ -470,6 +492,9 @@ async function executeAnalysis(attempt: AnalyzeAttempt): Promise<AnalyzeResult> 
     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     ...(deps.onProgress === undefined ? {} : { onProgress: deps.onProgress }),
     ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
+    ...(options.allowOutputRetry === undefined
+      ? {}
+      : { allowOutputRetry: options.allowOutputRetry }),
     warnings: base.warnings,
     onRejectedOutput: (output) => {
       rejection.output = output;

@@ -112,18 +112,30 @@ CLI/model qualification and setup limits.
 To analyze on Gemini, the user stores a key with `npx humanish keys set gemini`
 (`GEMINI_API_KEY`; `GOOGLE_API_KEY` is read only when `GEMINI_API_KEY` is
 unset), then sets `review.analysis: {provider: gemini, maxCostUsd: <n>}` or
-passes `analyze --provider gemini --max-cost <n>`. The supported model is
-`gemini-3.8-flash`. This sends the evidence packet and
-captures to Google. Admission, the cost cap and priced usage work as on OpenAI,
-and a missing Gemini key never falls back to OpenAI. On a free-tier key, Google
-may use the content to improve its products; tell the user before a study with
-private evidence runs on one.
+passes `analyze --provider gemini --max-cost <n>`. Supported models are
+`gemini-3.8-flash` (default with `--provider gemini`) and `gemini-helium`
+(used when `analyze` auto-selects Gemini from a single key). This sends the
+evidence packet and captures to Google. Admission, the cost cap and priced
+usage work as on OpenAI, and an explicit `--provider gemini` with a missing
+Gemini key never falls back to OpenAI. On a free-tier key, Google may use the
+content to improve its products; tell the user before a study with private
+evidence runs on one.
+
+To analyze on Anthropic, the user stores `ANTHROPIC_API_KEY` with
+`npx humanish keys set anthropic`, then sets
+`review.analysis: {provider: anthropic, maxCostUsd: <n>}` or passes
+`analyze --provider anthropic --max-cost <n>`. Supported models are
+`claude-sonnet-5-6` (default) and `claude-haiku-5-5`. This sends the evidence
+packet and captures to Anthropic's Messages API. When `humanish analyze` is
+called with neither `--provider` nor `--model`, it checks configured model keys
+in vendor order (`OPENAI_API_KEY`, then `GEMINI_API_KEY`/`GOOGLE_API_KEY`, then
+`ANTHROPIC_API_KEY`) and selects that vendor automatically.
 
 `review.analysis.reasoningEffort` (or `analyze --reasoning-effort <level>`)
-sets an OpenAI or Gemini analyst's reasoning effort. When unset it is `medium`
-for the default analyst, which names no model, and `high` for a named model.
-Each model takes only the levels its provider documents, and `analyze` refuses
-the others before any request with the levels the model takes.
+sets an OpenAI, Gemini or Anthropic analyst's reasoning effort. When unset it
+is `medium` for the default analyst, which names no model, and `high` for a
+named model. Each model takes only the levels its provider documents, and
+`analyze` refuses the others before any request with the levels the model takes.
 
 When post-run analysis is refused for its cost, the run output and `humanish
 review` give its expected cost, its worst case and the command that runs it,
