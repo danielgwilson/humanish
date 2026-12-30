@@ -1,0 +1,295 @@
+// Whole-payload witness validation against raw JSON Schema for sent requests and replies.
+// Complements per-field diagnostics in protocol-compat.ts by catching arbitrary-depth branch
+// splits and root, property, array-item or nested `oneOf` conflicts directly on the raw schema.
+import type { ProtocolPrimitive, ProtocolSentField, ProtocolValue } from "./protocol-contract.js";
+import {
+  accepts,
+  alternatives,
+  fixedValues,
+  kindOf,
+  list,
+  record,
+  typesOf,
+  type Kind,
+  type ProtocolSchema,
+  type Schema,
+} from "./protocol-schema.js";
+
+type Witness =
+  | { readonly kind: "concrete"; readonly value: ProtocolValue }
+  | { readonly kind: "any"; readonly type: Kind }
+  | { readonly kind: "object"; readonly props: ReadonlyMap<string, Witness> }
+  | { readonly kind: "array"; readonly items: readonly Witness[] };
+
+interface EvalState {
+  readonly possible: boolean;
+  readonly certain: boolean;
+  readonly conflict: boolean;
+}
+
+const NO_MATCH: EvalState = { possible: false, certain: false, conflict: false };
+const CONFLICT: EvalState = { possible: false, certain: false, conflict: true };
+const MAX_WITNESSES = 64;
+
+const UNMODELED_CONSTRAINTS = [
+  "not",
+  "if",
+  "then",
+  "else",
+  "pattern",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "minProperties",
+  "maxProperties",
+  "format",
+  "dependentRequired",
+  "dependencies",
+  "patternProperties",
+  "propertyNames",
+  "multipleOf",
+  "uniqueItems",
+  "contains",
+] as const;
+
+function witnessType(witness: Witness): Kind {
+  if (witness.kind === "concrete") return kindOf(witness.value);
+  if (witness.kind === "any") return witness.type;
+  return witness.kind;
+}
+
+function combineEvaluations(
+  ownState: EvalState,
+  node: Record<string, unknown>,
+  evalBranch: (branch: Schema) => EvalState,
+): EvalState {
+  if (!ownState.possible) return ownState;
+  let certain = ownState.certain;
+  for (const member of list(node.allOf)) {
+    const state = evalBranch(member as Schema);
+    if (!state.possible) return state;
+    certain = certain && state.certain;
+  }
+  const anyOf = list(node.anyOf);
+  if (anyOf.length > 0) {
+    const states = anyOf.map((branch) => evalBranch(branch as Schema));
+    if (!states.some((state) => state.possible))
+      return states.some((state) => state.conflict) ? CONFLICT : NO_MATCH;
+    certain = certain && states.some((state) => state.certain);
+  }
+  const oneOf = list(node.oneOf);
+  if (oneOf.length > 0) {
+    const states = oneOf.map((branch) => evalBranch(branch as Schema));
+    const possibleCount = states.filter((state) => state.possible).length;
+    const certainCount = states.filter((state) => state.certain).length;
+    if (certainCount > 1) return CONFLICT;
+    if (possibleCount === 0) return states.some((state) => state.conflict) ? CONFLICT : NO_MATCH;
+    certain = certain && possibleCount === 1 && certainCount === 1;
+  }
+  return { possible: true, certain, conflict: false };
+}
+
+/** Check one plain schema object (without combinators) against one symbolic witness value. */
+function evalOwnSchema(
+  schema: ProtocolSchema,
+  own: Record<string, unknown>,
+  witness: Witness,
+  seen: Set<string>,
+): EvalState {
+  const hasUnmodeled = UNMODELED_CONSTRAINTS.some((key) => key in own);
+  if (witness.kind === "any" && witness.type === "any") {
+    const feasible = alternatives(schema, own, seen).length > 0;
+    return feasible ? { possible: true, certain: false, conflict: false } : NO_MATCH;
+  }
+  const wType = witnessType(witness) as ProtocolPrimitive;
+  if (own.type !== undefined && !accepts(typesOf({ type: own.type }), wType)) return NO_MATCH;
+  const fixed = fixedValues(own);
+  if (witness.kind === "concrete") {
+    if (fixed !== undefined && !fixed.includes(witness.value)) return NO_MATCH;
+    return { possible: true, certain: !hasUnmodeled, conflict: false };
+  }
+  if (witness.kind === "any") {
+    if (fixed !== undefined) {
+      const ok = fixed.some((item) => accepts(new Set([wType]), kindOf(item) as ProtocolPrimitive));
+      return ok ? { possible: true, certain: false, conflict: false } : NO_MATCH;
+    }
+    if (wType === "object") {
+      const alts = alternatives(schema, own, seen);
+      if (!alts.some((alt) => accepts(typesOf(alt), "object"))) return NO_MATCH;
+      const narrows =
+        own.properties !== undefined ||
+        own.required !== undefined ||
+        (own.additionalProperties !== undefined && own.additionalProperties !== true);
+      return { possible: true, certain: !hasUnmodeled && !narrows, conflict: false };
+    }
+    if (wType === "array") {
+      const narrows = own.items !== undefined;
+      return { possible: true, certain: !hasUnmodeled && !narrows, conflict: false };
+    }
+    return { possible: true, certain: !hasUnmodeled, conflict: false };
+  }
+  if (fixed !== undefined) return NO_MATCH;
+  if (witness.kind === "array") {
+    if (own.items === undefined) return { possible: true, certain: !hasUnmodeled, conflict: false };
+    let certain = !hasUnmodeled;
+    for (const item of witness.items) {
+      const state = evalSchema(schema, own.items as Schema, item, seen);
+      if (!state.possible) return state;
+      certain = certain && state.certain;
+    }
+    return { possible: true, certain, conflict: false };
+  }
+  // WitnessObject: evaluate required, properties and additionalProperties on this schema directly.
+  for (const req of list(own.required))
+    if (typeof req === "string" && !witness.props.has(req)) return NO_MATCH;
+  let certain = !hasUnmodeled;
+  const props = record(own.properties);
+  for (const [name, value] of witness.props) {
+    if (Object.hasOwn(props, name)) {
+      const state = evalSchema(schema, props[name] as Schema, value, seen);
+      if (!state.possible) return state;
+      certain = certain && state.certain;
+    } else if (own.additionalProperties === false) {
+      return NO_MATCH;
+    } else if (typeof own.additionalProperties === "object" && own.additionalProperties !== null) {
+      const state = evalSchema(schema, own.additionalProperties as Schema, value, seen);
+      if (!state.possible) return state;
+      certain = certain && state.certain;
+    }
+  }
+  return { possible: true, certain, conflict: false };
+}
+
+/** Evaluate raw schema `node` directly against a symbolic witness, respecting JSON Schema combinators. */
+function evalSchema(
+  schema: ProtocolSchema,
+  node: Schema,
+  witness: Witness,
+  seen = new Set<string>(),
+): EvalState {
+  if (typeof node === "boolean") return { possible: node, certain: node, conflict: false };
+  if (typeof node.$ref === "string") {
+    const name = node.$ref.split("/").pop()!;
+    const target = schema.definitions.get(name);
+    if (target === undefined || seen.has(name)) return NO_MATCH;
+    return evalSchema(schema, target, witness, new Set([...seen, name]));
+  }
+  const own: Record<string, unknown> = { ...node };
+  delete own.allOf;
+  delete own.anyOf;
+  delete own.oneOf;
+  const ownState = evalOwnSchema(schema, own, witness, seen);
+  return combineEvaluations(ownState, node, (branch) => evalSchema(schema, branch, witness, seen));
+}
+
+function scalarWitnesses(rule: ProtocolSentField): Witness[] {
+  if (rule.expects !== undefined && rule.expects.length > 0)
+    return rule.expects.map((value) => ({ kind: "concrete", value }));
+  const out: Witness[] = [];
+  for (const type of rule.sends) {
+    if (type === "boolean") {
+      out.push({ kind: "concrete", value: true }, { kind: "concrete", value: false });
+    } else if (type === "null") {
+      out.push({ kind: "concrete", value: null });
+    } else {
+      out.push({ kind: "any", type });
+    }
+  }
+  return out;
+}
+
+function cartesian<T>(lists: readonly (readonly T[])[]): T[][] {
+  let acc: T[][] = [[]];
+  for (const choices of lists) {
+    const next: T[][] = [];
+    for (const prefix of acc) {
+      for (const choice of choices) {
+        next.push([...prefix, choice]);
+        if (next.length >= MAX_WITNESSES) return next;
+      }
+    }
+    acc = next;
+  }
+  return acc;
+}
+
+/** Construct symbolic witness values for the sent payload at `prefix` from the contract rules. */
+function buildWitnesses(
+  prefix: string,
+  rules: readonly ProtocolSentField[],
+  fixedProps?: ReadonlyMap<string, ProtocolValue>,
+): Witness[] {
+  const self = rules.find((rule) => rule.path === prefix);
+  const arrayPrefix = `${prefix}[]`;
+  const hasArrayChildren = rules.some(
+    (rule) => rule.path === arrayPrefix || rule.path.startsWith(`${arrayPrefix}.`),
+  );
+  if (hasArrayChildren) {
+    const branchRegex = new RegExp(
+      `^${arrayPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.\\{([A-Za-z_]+)=([A-Za-z0-9_/-]+)\\}`,
+    );
+    const branches = new Map<string, [string, string]>();
+    for (const rule of rules) {
+      const match = branchRegex.exec(rule.path);
+      if (match) branches.set(`${match[1]}=${match[2]}`, [match[1]!, match[2]!]);
+    }
+    if (branches.size > 0) {
+      const itemGroups = [...branches.values()].map(([disc, val]) =>
+        buildWitnesses(`${arrayPrefix}.{${disc}=${val}}`, rules, new Map([[disc, val]])),
+      );
+      return cartesian(itemGroups).map((items) => ({ kind: "array", items }));
+    }
+    const itemVariants = buildWitnesses(arrayPrefix, rules);
+    return itemVariants.map((item) => ({ kind: "array", items: [item] }));
+  }
+  if (self?.fields !== undefined) {
+    const fieldNames = self.fields;
+    const fieldVariants = fieldNames.map((field): Witness[] => {
+      if (fixedProps?.has(field)) return [{ kind: "concrete", value: fixedProps.get(field)! }];
+      const childPath = prefix === "" ? field : `${prefix}.${field}`;
+      const hasChild = rules.some(
+        (rule) =>
+          rule.path === childPath ||
+          rule.path.startsWith(`${childPath}.`) ||
+          rule.path.startsWith(`${childPath}[`),
+      );
+      return hasChild ? buildWitnesses(childPath, rules) : [{ kind: "any", type: "any" }];
+    });
+    return cartesian(fieldVariants).map((values) => ({
+      kind: "object",
+      props: new Map(fieldNames.map((name, index) => [name, values[index]!])),
+    }));
+  }
+  if (self !== undefined) return scalarWitnesses(self);
+  return [{ kind: "any", type: "any" }];
+}
+
+/**
+ * Soundness check for a sent request or reply whose per-field checks passed: validate every
+ * symbolic witness directly against the raw schema to catch deep branch splits and `oneOf`
+ * conflicts across root, property, array-item and nested combinators.
+ */
+export function witnessIncompatibility(
+  schema: ProtocolSchema,
+  owner: string,
+  definition: string,
+  rules: readonly ProtocolSentField[],
+): string | undefined {
+  const root = schema.definitions.get(definition);
+  if (root === undefined || rules.length === 0) return undefined;
+  const witnesses = buildWitnesses("", rules);
+  for (const witness of witnesses) {
+    const state = evalSchema(schema, root, witness);
+    if (!state.possible) {
+      return state.conflict
+        ? `${owner} matches multiple oneOf branches`
+        : `${owner} has no single schema branch accepting all fields humanish sends`;
+    }
+  }
+  return undefined;
+}

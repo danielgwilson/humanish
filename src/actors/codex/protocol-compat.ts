@@ -4,7 +4,6 @@
 import type {
   ProtocolContract,
   ProtocolFieldRule,
-  ProtocolPrimitive,
   ProtocolSentField,
   ProtocolValue,
 } from "./protocol-contract.js";
@@ -13,12 +12,9 @@ import {
   allows,
   alternatives,
   fixedValues,
-  kindOf,
   list,
   loadProtocolSchema,
   property,
-  rawNodesAt,
-  record,
   resolveField,
   typesOf,
   walk,
@@ -27,6 +23,7 @@ import {
   type ProtocolSchema,
   type Schema,
 } from "./protocol-schema.js";
+import { witnessIncompatibility } from "./protocol-witness.js";
 
 export { loadProtocolSchema, resolveField, type ProtocolSchema };
 
@@ -50,41 +47,6 @@ interface DescendantRule {
   readonly relPath: string;
   readonly rule: ProtocolSentField;
 }
-
-interface MatchState {
-  readonly possible: boolean;
-  readonly certain: boolean;
-  readonly conflict: boolean;
-}
-
-const NO_MATCH: MatchState = { possible: false, certain: false, conflict: false };
-const CONFLICT: MatchState = { possible: false, certain: false, conflict: true };
-
-const UNMODELED_CONSTRAINTS = [
-  "not",
-  "if",
-  "then",
-  "else",
-  "pattern",
-  "minimum",
-  "maximum",
-  "exclusiveMinimum",
-  "exclusiveMaximum",
-  "minLength",
-  "maxLength",
-  "minItems",
-  "maxItems",
-  "minProperties",
-  "maxProperties",
-  "format",
-  "dependentRequired",
-  "dependencies",
-  "patternProperties",
-  "propertyNames",
-  "multipleOf",
-  "uniqueItems",
-  "contains",
-] as const;
 
 /** String values offered at a field, or undefined when an alternative allows any string. */
 function offeredStrings(nodes: Schema[]): string[] | undefined {
@@ -169,8 +131,8 @@ function acceptsFieldName(schema: ProtocolSchema, node: Schema, field: string): 
 }
 
 /**
- * Concrete value variants of a sent rule set: a non-array scalar rule with multiple `expects`
- * values represents distinct payloads that may match different union branches.
+ * Expand multi-value `expects` or multi-type `sends` on non-array scalar rules into separate
+ * payload scenarios so a union split across distinct scalar values or types still matches.
  */
 function sentScenarios(descendants: readonly DescendantRule[]): DescendantRule[][] {
   let scenarios: DescendantRule[][] = [[]];
@@ -181,6 +143,17 @@ function sentScenarios(descendants: readonly DescendantRule[]): DescendantRule[]
         expects.map((value) => [
           ...prefix,
           { ...entry, rule: { ...entry.rule, expects: [value] } },
+        ]),
+      );
+    } else if (
+      !entry.relPath.includes("[]") &&
+      (expects === undefined || expects.length === 0) &&
+      entry.rule.sends.length > 1
+    ) {
+      scenarios = scenarios.flatMap((prefix) =>
+        entry.rule.sends.map((type) => [
+          ...prefix,
+          { ...entry, rule: { ...entry.rule, sends: [type] } },
         ]),
       );
     } else {
@@ -194,7 +167,6 @@ function nodesAcceptRuleShape(
   schema: ProtocolSchema,
   nodes: Schema[],
   rule: ProtocolSentField,
-  requireNestedRequired: boolean,
 ): boolean {
   if (nodes.length === 0) return false;
   for (const type of rule.sends)
@@ -204,10 +176,8 @@ function nodesAcceptRuleShape(
   if (rule.fields !== undefined) {
     const objectNodes = nodes.filter((node) => accepts(typesOf(node), "object"));
     if (
-      !objectNodes.some(
-        (node) =>
-          rule.fields!.every((field) => acceptsFieldName(schema, node, field)) &&
-          (!requireNestedRequired || unsentFields(node, rule.fields!).length === 0),
+      !objectNodes.some((node) =>
+        rule.fields!.every((field) => acceptsFieldName(schema, node, field)),
       )
     )
       return false;
@@ -220,142 +190,10 @@ function branchAcceptsScenario(
   node: Schema,
   fields: readonly string[],
   scenario: readonly DescendantRule[],
-  requireNestedRequired: boolean,
 ): boolean {
   if (!fields.every((field) => acceptsFieldName(schema, node, field))) return false;
   return scenario.every(({ relPath, rule }) =>
-    nodesAcceptRuleShape(
-      schema,
-      walkNodes(schema, [node], relPath).nodes,
-      rule,
-      requireNestedRequired,
-    ),
-  );
-}
-
-/** Combine `allOf`, `anyOf` and `oneOf` match states while enforcing recursive `oneOf` exclusivity. */
-function combineRaw(
-  ownState: MatchState,
-  node: Record<string, unknown>,
-  evalBranch: (branch: Schema) => MatchState,
-): MatchState {
-  if (!ownState.possible) return ownState;
-  let certain = ownState.certain;
-  for (const member of list(node.allOf)) {
-    const state = evalBranch(member as Schema);
-    if (!state.possible) return state;
-    certain = certain && state.certain;
-  }
-  const anyOf = list(node.anyOf);
-  if (anyOf.length > 0) {
-    const states = anyOf.map((branch) => evalBranch(branch as Schema));
-    if (!states.some((state) => state.possible))
-      return states.some((state) => state.conflict) ? CONFLICT : NO_MATCH;
-    certain = certain && states.some((state) => state.certain);
-  }
-  const oneOf = list(node.oneOf);
-  if (oneOf.length > 0) {
-    const states = oneOf.map((branch) => evalBranch(branch as Schema));
-    const possibleCount = states.filter((state) => state.possible).length;
-    const certainCount = states.filter((state) => state.certain).length;
-    if (certainCount > 1) return CONFLICT;
-    if (possibleCount === 0) return states.some((state) => state.conflict) ? CONFLICT : NO_MATCH;
-    certain = certain && possibleCount === 1 && certainCount === 1;
-  }
-  return { possible: true, certain, conflict: false };
-}
-
-/** Whether raw schema `node` accepts a scalar type or fixed value under `oneOf` exclusivity. */
-function rawValueState(
-  schema: ProtocolSchema,
-  node: Schema,
-  target: { type: ProtocolPrimitive; value?: ProtocolValue },
-  seen = new Set<string>(),
-): MatchState {
-  if (typeof node === "boolean") return { possible: node, certain: node, conflict: false };
-  if (typeof node.$ref === "string") {
-    const name = node.$ref.split("/").pop()!;
-    const targetNode = schema.definitions.get(name);
-    if (targetNode === undefined || seen.has(name)) return NO_MATCH;
-    return rawValueState(schema, targetNode, target, new Set([...seen, name]));
-  }
-  const own: Record<string, unknown> = { ...node };
-  delete own.allOf;
-  delete own.anyOf;
-  delete own.oneOf;
-  const matches =
-    target.value !== undefined ? allows(own, target.value) : accepts(typesOf(own), target.type);
-  if (!matches) return NO_MATCH;
-  const hasUnmodeled = UNMODELED_CONSTRAINTS.some((key) => key in own);
-  const narrowsUnpinned = target.value === undefined && fixedValues(own) !== undefined;
-  return combineRaw(
-    { possible: true, certain: !hasUnmodeled && !narrowsUnpinned, conflict: false },
-    node,
-    (branch) => rawValueState(schema, branch, target, seen),
-  );
-}
-
-/** Whether a single raw schema object matches a concrete sent payload scenario under `oneOf`. */
-function rawObjectState(
-  schema: ProtocolSchema,
-  node: Schema,
-  fields: readonly string[],
-  scenario: readonly DescendantRule[],
-  allRules: readonly ProtocolSentField[],
-  seen = new Set<string>(),
-): MatchState {
-  if (typeof node === "boolean") return { possible: node, certain: node, conflict: false };
-  if (typeof node.$ref === "string") {
-    const name = node.$ref.split("/").pop()!;
-    const target = schema.definitions.get(name);
-    if (target === undefined || seen.has(name)) return NO_MATCH;
-    return rawObjectState(schema, target, fields, scenario, allRules, new Set([...seen, name]));
-  }
-  const own: Record<string, unknown> = { ...node };
-  delete own.allOf;
-  delete own.anyOf;
-  delete own.oneOf;
-  if (!accepts(typesOf(own), "object") || unsentFields(own, fields).length > 0) return NO_MATCH;
-  const props = record(own.properties);
-  for (const field of fields) {
-    if (Object.hasOwn(props, field)) {
-      if (property(schema, own, field).length === 0) return NO_MATCH;
-    } else if (own.additionalProperties === false) {
-      return NO_MATCH;
-    }
-  }
-  let certain = !UNMODELED_CONSTRAINTS.some((key) => key in own);
-  for (const { relPath, rule } of scenario) {
-    if (relPath.startsWith("{")) continue;
-    const rootProp = relPath.split(".")[0]!.replace(/\[\]$/, "");
-    if (!Object.hasOwn(props, rootProp) && own.additionalProperties === undefined) continue;
-    const targets = rawNodesAt(schema, [own], relPath);
-    if (targets.length === 0) return NO_MATCH;
-    if (rule.fields !== undefined) {
-      const childScenarios = sentScenarios(descendantsOf(rule.path, allRules));
-      for (const childScenario of childScenarios) {
-        const states = targets.map((t) =>
-          rawObjectState(schema, t, rule.fields!, childScenario, allRules, seen),
-        );
-        if (!states.some((state) => state.possible))
-          return states.some((state) => state.conflict) ? CONFLICT : NO_MATCH;
-        certain = certain && states.some((state) => state.certain);
-      }
-      continue;
-    }
-    const checks: Array<{ type: ProtocolPrimitive; value?: ProtocolValue }> =
-      rule.expects !== undefined && rule.expects.length > 0
-        ? rule.expects.map((value) => ({ type: kindOf(value) as ProtocolPrimitive, value }))
-        : rule.sends.map((type) => ({ type }));
-    for (const check of checks) {
-      const states = targets.map((t) => rawValueState(schema, t, check, seen));
-      if (!states.some((state) => state.possible))
-        return states.some((state) => state.conflict) ? CONFLICT : NO_MATCH;
-      certain = certain && states.some((state) => state.certain);
-    }
-  }
-  return combineRaw({ possible: true, certain, conflict: false }, node, (branch) =>
-    rawObjectState(schema, branch, fields, scenario, allRules, seen),
+    nodesAcceptRuleShape(schema, walkNodes(schema, [node], relPath).nodes, rule),
   );
 }
 
@@ -375,19 +213,17 @@ function checkSentObject(
   schema: ProtocolSchema,
   where: string,
   objectNodes: Schema[],
-  rawTargets: Schema[],
   rule: ProtocolSentField,
   allRules: readonly ProtocolSentField[],
   found: Findings,
-): { validBranches: Schema[]; matchingBranches: Schema[]; fullyValid: boolean } {
+): { validBranches: Schema[]; matchingBranches: Schema[] } {
   const fields = rule.fields!;
   const descendants = descendantsOf(rule.path, allRules);
   const scenarios = sentScenarios(descendants);
   const matchingPerScenario = scenarios.map((scenario) =>
-    objectNodes.filter((node) => branchAcceptsScenario(schema, node, fields, scenario, false)),
+    objectNodes.filter((node) => branchAcceptsScenario(schema, node, fields, scenario)),
   );
-  const emptyScenario = matchingPerScenario.some((branches) => branches.length === 0);
-  if (emptyScenario) {
+  if (matchingPerScenario.some((branches) => branches.length === 0)) {
     const uncoveredMissing = fields.filter((field) => {
       const covered = descendants.some(
         ({ relPath }) =>
@@ -401,17 +237,17 @@ function checkSentObject(
       objectNodes.some((node) => acceptsFieldName(schema, node, field)),
     );
     const descendantsPassGlobally = descendants.every(({ relPath, rule: child }) =>
-      nodesAcceptRuleShape(schema, walkNodes(schema, objectNodes, relPath).nodes, child, false),
+      nodesAcceptRuleShape(schema, walkNodes(schema, objectNodes, relPath).nodes, child),
     );
     if (allFieldsAcceptedSomewhere && descendantsPassGlobally) {
       found.incompatibilities.add(
         `${where} has no single schema branch accepting all fields humanish sends`,
       );
-      return { validBranches: [], matchingBranches: [], fullyValid: false };
+      return { validBranches: [], matchingBranches: [] };
     }
     const unsentSets = objectNodes.map((node) => unsentFields(node, fields));
     if (unsentSets.every((missing) => missing.length > 0)) reportUnsent(where, unsentSets, found);
-    return { validBranches: [], matchingBranches: [], fullyValid: false };
+    return { validBranches: [], matchingBranches: [] };
   }
   const validPerScenario = matchingPerScenario.map((branches) =>
     branches.filter((node) => unsentFields(node, fields).length === 0),
@@ -423,78 +259,12 @@ function checkSentObject(
       failing.map((node) => unsentFields(node, fields)),
       found,
     );
-    return {
-      validBranches: [],
-      matchingBranches: [...new Set(matchingPerScenario.flat())],
-      fullyValid: false,
-    };
+    return { validBranches: [], matchingBranches: [...new Set(matchingPerScenario.flat())] };
   }
-  const rawBlocked = scenarios.some((scenario) => {
-    if (rawTargets.length === 0) return false;
-    const states = rawTargets.map((target) =>
-      rawObjectState(schema, target, fields, scenario, allRules),
-    );
-    return !states.some((state) => state.possible) && states.some((state) => state.conflict);
-  });
-  if (rawBlocked) {
-    found.incompatibilities.add(`${where} matches multiple oneOf branches`);
-  }
-  const fullyValid = scenarios.every((scenario, index) =>
-    validPerScenario[index]!.some((node) =>
-      branchAcceptsScenario(schema, node, fields, scenario, true),
-    ),
-  );
   return {
     validBranches: [...new Set(validPerScenario.flat())],
     matchingBranches: [...new Set(matchingPerScenario.flat())],
-    fullyValid,
   };
-}
-
-/** Validate a request or reply's sent fields together, scoping nested rules to valid root branches. */
-function checkSends(
-  schema: ProtocolSchema,
-  owner: string,
-  definition: string,
-  rules: readonly ProtocolSentField[],
-  found: Findings,
-): void {
-  const rootSchema = schema.definitions.get(definition);
-  const rootNodes = rootSchema === undefined ? [] : alternatives(schema, rootSchema);
-  const rootRule = rules.find((rule) => rule.path === "");
-  let scopedNodes = rootNodes;
-  let rootNeedsSingleFullBranch = false;
-
-  if (rootRule !== undefined) {
-    const res = checkSingleSent(
-      schema,
-      owner,
-      rootNodes,
-      rootSchema === undefined ? [] : [rootSchema],
-      rootRule,
-      rules,
-      found,
-    );
-    if (res.validBranches.length > 0) {
-      scopedNodes = res.validBranches;
-      rootNeedsSingleFullBranch = !res.fullyValid;
-    } else if (res.matchingBranches.length > 0) {
-      scopedNodes = res.matchingBranches;
-    }
-  }
-
-  const beforeChildren = found.incompatibilities.size;
-  for (const rule of rules) {
-    if (rule.path === "") continue;
-    const nodes = walkNodes(schema, scopedNodes, rule.path).nodes;
-    const rawTargets = rawNodesAt(schema, scopedNodes, rule.path);
-    checkSingleSent(schema, owner, nodes, rawTargets, rule, rules, found);
-  }
-  if (rootNeedsSingleFullBranch && found.incompatibilities.size === beforeChildren) {
-    found.incompatibilities.add(
-      `${owner} has no single schema branch accepting all fields humanish sends`,
-    );
-  }
 }
 
 /** A sent field: some alternative still accepts each type and value humanish sends there. */
@@ -502,45 +272,59 @@ function checkSingleSent(
   schema: ProtocolSchema,
   owner: string,
   nodes: Schema[],
-  rawTargets: Schema[],
   rule: ProtocolSentField,
   allRules: readonly ProtocolSentField[],
   found: Findings,
-): { validBranches: Schema[]; matchingBranches: Schema[]; fullyValid: boolean } {
+): { validBranches: Schema[]; matchingBranches: Schema[] } {
   const where = rule.path === "" ? owner : `${owner} ${rule.path}`;
   if (nodes.length === 0) {
     found.incompatibilities.add(`${where} is no longer accepted`);
-    return { validBranches: [], matchingBranches: [], fullyValid: false };
+    return { validBranches: [], matchingBranches: [] };
   }
-  let scalarOk = true;
   for (const type of rule.sends)
-    if (!nodes.some((node) => accepts(typesOf(node), type))) {
+    if (!nodes.some((node) => accepts(typesOf(node), type)))
       found.incompatibilities.add(`${where} no longer accepts ${type}`);
-      scalarOk = false;
-    }
   for (const value of rule.expects ?? [])
-    if (!nodes.some((node) => allows(node, value))) {
+    if (!nodes.some((node) => allows(node, value)))
       found.incompatibilities.add(`${where} no longer accepts ${show(value)}`);
-      scalarOk = false;
-    }
   if (rule.fields !== undefined) {
     const objectNodes = nodes.filter((node) => accepts(typesOf(node), "object"));
-    if (objectNodes.length === 0)
-      return { validBranches: [], matchingBranches: [], fullyValid: false };
-    return checkSentObject(schema, where, objectNodes, rawTargets, rule, allRules, found);
+    if (objectNodes.length === 0) return { validBranches: [], matchingBranches: [] };
+    return checkSentObject(schema, where, objectNodes, rule, allRules, found);
   }
-  if (scalarOk && rawTargets.length > 0) {
-    const checks: Array<{ type: ProtocolPrimitive; value?: ProtocolValue }> =
-      rule.expects !== undefined && rule.expects.length > 0
-        ? rule.expects.map((value) => ({ type: kindOf(value) as ProtocolPrimitive, value }))
-        : rule.sends.map((type) => ({ type }));
-    const blocked = checks.some((check) => {
-      const states = rawTargets.map((target) => rawValueState(schema, target, check));
-      return !states.some((state) => state.possible) && states.some((state) => state.conflict);
-    });
-    if (blocked) found.incompatibilities.add(`${where} matches multiple oneOf branches`);
+  return { validBranches: [], matchingBranches: [] };
+}
+
+/** Validate a request or reply's sent fields, then verify whole-payload witnesses on the raw schema. */
+function checkSends(
+  schema: ProtocolSchema,
+  owner: string,
+  definition: string,
+  rules: readonly ProtocolSentField[],
+  found: Findings,
+): void {
+  const before = found.incompatibilities.size;
+  const rootSchema = schema.definitions.get(definition);
+  const rootNodes = rootSchema === undefined ? [] : alternatives(schema, rootSchema);
+  const rootRule = rules.find((rule) => rule.path === "");
+  let scopedNodes = rootNodes;
+
+  if (rootRule !== undefined) {
+    const res = checkSingleSent(schema, owner, rootNodes, rootRule, rules, found);
+    if (res.validBranches.length > 0) scopedNodes = res.validBranches;
+    else if (res.matchingBranches.length > 0) scopedNodes = res.matchingBranches;
   }
-  return { validBranches: [], matchingBranches: [], fullyValid: true };
+
+  for (const rule of rules) {
+    if (rule.path === "") continue;
+    const nodes = walkNodes(schema, scopedNodes, rule.path).nodes;
+    checkSingleSent(schema, owner, nodes, rule, rules, found);
+  }
+
+  if (found.incompatibilities.size === before) {
+    const witnessIssue = witnessIncompatibility(schema, owner, definition, rules);
+    if (witnessIssue !== undefined) found.incompatibilities.add(witnessIssue);
+  }
 }
 
 function checkReads(

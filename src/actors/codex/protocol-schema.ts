@@ -127,48 +127,10 @@ function restrictByAdditional(prop: unknown, otherAdditional: unknown): unknown 
   return prop;
 }
 
-/**
- * Two schemas a value must both satisfy, as one: types and fixed values intersect, required fields
- * add up, and a property, items or additionalProperties both constrain becomes their `allOf`.
- * A side with `additionalProperties: false` forbids properties declared only on the other side,
- * and an object-only contradiction drops only `object` when scalar types remain valid.
- * False when nothing satisfies both.
- */
-function intersect(a: Schema, b: Schema): Schema {
-  if (a === false || b === false) return false;
-  if (a === true) return b;
-  if (b === true) return a;
-  const out: Record<string, unknown> = { ...a };
-  for (const [key, value] of Object.entries(b)) {
-    if (key === "properties") continue;
-    if (!(key in out)) out[key] = value;
-    else if (key === "required")
-      out.required = [...new Set([...list(out.required), ...list(value)])];
-    else if (key === "type") out.type = sharedTypes(out.type, value);
-    else if (key === "enum") out.enum = list(out.enum).filter((item) => list(value).includes(item));
-    else if (key === "const") {
-      if (out.const !== value) out.enum = [];
-    } else if (key === "additionalProperties") {
-      if (out.additionalProperties === false || value === false) out.additionalProperties = false;
-      else if (out.additionalProperties === true) out.additionalProperties = value;
-      else if (value !== true)
-        out.additionalProperties = { allOf: [out.additionalProperties, value] };
-    } else if (key === "items") out[key] = { allOf: [out[key], value] };
-    else out[key] = value;
-  }
-  const aProps = a.properties !== undefined ? record(a.properties) : undefined;
-  const bProps = b.properties !== undefined ? record(b.properties) : undefined;
-  if (aProps !== undefined || bProps !== undefined) {
-    const merged: Record<string, unknown> = {};
-    for (const name of new Set([...Object.keys(aProps ?? {}), ...Object.keys(bProps ?? {})])) {
-      const inA = aProps !== undefined && Object.hasOwn(aProps, name);
-      const inB = bProps !== undefined && Object.hasOwn(bProps, name);
-      if (inA && inB) merged[name] = { allOf: [aProps[name], bProps[name]] };
-      else if (inA) merged[name] = restrictByAdditional(aProps[name], b.additionalProperties);
-      else merged[name] = restrictByAdditional(bProps![name], a.additionalProperties);
-    }
-    out.properties = merged;
-  }
+/** Normalize `type`, `const` and `enum` on one plain schema, dropping impossible combinations. */
+function normalizeTypeAndFixed(node: Schema): Schema {
+  if (typeof node === "boolean") return node;
+  const out: Record<string, unknown> = { ...node };
   if ("const" in out && "enum" in out) {
     out.enum = list(out.enum).filter((item) => item === out.const);
     delete out.const;
@@ -191,25 +153,78 @@ function intersect(a: Schema, b: Schema): Schema {
     }
   }
   const empty = (key: string) => Array.isArray(out[key]) && list(out[key]).length === 0;
-  if (empty("type") || empty("enum")) return false;
+  return empty("type") || empty("enum") ? false : out;
+}
+
+/** Drop `object` from an intersection whose `required` fields contradict `false` properties or `additionalProperties: false`. */
+function pruneImpossibleObject(node: Schema): Schema {
+  if (typeof node === "boolean") return node;
+  const out: Record<string, unknown> = { ...node };
   const props = out.properties !== undefined ? record(out.properties) : undefined;
   const objectImpossible = list(out.required).some((req) => {
     if (typeof req !== "string") return false;
     if (props !== undefined && Object.hasOwn(props, req)) return props[req] === false;
     return out.additionalProperties === false;
   });
-  if (objectImpossible) {
-    const allowed = typesOf(out);
-    const remaining: Kind[] = allowed.has("any")
-      ? ["string", "number", "boolean", "array", "null"]
-      : [...allowed].filter((type) => type !== "object");
-    if (remaining.length === 0) return false;
-    out.type = remaining.length === 1 ? remaining[0] : remaining;
-    delete out.properties;
-    delete out.required;
-    delete out.additionalProperties;
-  }
+  if (!objectImpossible) return out;
+  // Only an explicit `type` restricts non-object values; `properties` alone does not reject
+  // scalars in JSON Schema, so an untyped object contradiction leaves all non-object types open.
+  const remaining: Kind[] =
+    out.type !== undefined
+      ? [...typesOf({ type: out.type })].filter((type) => type !== "object")
+      : ["string", "number", "boolean", "array", "null"];
+  if (remaining.length === 0) return false;
+  out.type = remaining.length === 1 ? remaining[0] : remaining;
+  delete out.properties;
+  delete out.required;
+  delete out.additionalProperties;
   return out;
+}
+
+/**
+ * Two schemas a value must both satisfy, as one: types and fixed values intersect, required fields
+ * add up, and a property, items or additionalProperties both constrain becomes their `allOf`.
+ * A side with `additionalProperties: false` forbids properties declared only on the other side.
+ * False when nothing satisfies both.
+ */
+function intersect(a: Schema, b: Schema): Schema {
+  const left = normalizeTypeAndFixed(a);
+  const right = normalizeTypeAndFixed(b);
+  if (left === false || right === false) return false;
+  if (left === true) return right;
+  if (right === true) return left;
+  const out: Record<string, unknown> = { ...left };
+  for (const [key, value] of Object.entries(right)) {
+    if (key === "properties") continue;
+    if (!(key in out)) out[key] = value;
+    else if (key === "required")
+      out.required = [...new Set([...list(out.required), ...list(value)])];
+    else if (key === "type") out.type = sharedTypes(out.type, value);
+    else if (key === "enum") out.enum = list(out.enum).filter((item) => list(value).includes(item));
+    else if (key === "const") {
+      if (out.const !== value) out.enum = [];
+    } else if (key === "additionalProperties") {
+      if (out.additionalProperties === false || value === false) out.additionalProperties = false;
+      else if (out.additionalProperties === true) out.additionalProperties = value;
+      else if (value !== true)
+        out.additionalProperties = { allOf: [out.additionalProperties, value] };
+    } else if (key === "items") out[key] = { allOf: [out[key], value] };
+    else out[key] = value;
+  }
+  const aProps = left.properties !== undefined ? record(left.properties) : undefined;
+  const bProps = right.properties !== undefined ? record(right.properties) : undefined;
+  if (aProps !== undefined || bProps !== undefined) {
+    const merged: Record<string, unknown> = {};
+    for (const name of new Set([...Object.keys(aProps ?? {}), ...Object.keys(bProps ?? {})])) {
+      const inA = aProps !== undefined && Object.hasOwn(aProps, name);
+      const inB = bProps !== undefined && Object.hasOwn(bProps, name);
+      if (inA && inB) merged[name] = { allOf: [aProps[name], bProps[name]] };
+      else if (inA) merged[name] = restrictByAdditional(aProps[name], right.additionalProperties);
+      else merged[name] = restrictByAdditional(bProps![name], left.additionalProperties);
+    }
+    out.properties = merged;
+  }
+  return pruneImpossibleObject(normalizeTypeAndFixed(out));
 }
 
 /**
@@ -235,7 +250,9 @@ export function alternatives(
   delete own.anyOf;
   delete own.oneOf;
   delete own.allOf;
-  let result: Schema[] = [own];
+  const baseOwn = normalizeTypeAndFixed(own);
+  if (baseOwn === false) return [];
+  let result: Schema[] = [baseOwn];
   for (const member of list(node.allOf)) {
     const parts = alternatives(schema, member as Schema, seen);
     result = result
@@ -322,40 +339,4 @@ export function resolveField(
   fieldPath: string,
 ): Schema[] {
   return walk(schema, definition, fieldPath).nodes;
-}
-
-/** Raw (unexpanded) schema nodes at `fieldPath`, preserving `oneOf` on the target field itself. */
-export function rawNodesAt(
-  schema: ProtocolSchema,
-  start: readonly Schema[],
-  fieldPath: string,
-): Schema[] {
-  let nodes: Schema[] = [...start];
-  for (const segment of fieldPath === "" ? [] : fieldPath.split(".")) {
-    const branch = /^\{([A-Za-z_]+)=([A-Za-z0-9_/-]+)\}$/.exec(segment);
-    if (branch) {
-      nodes = nodes
-        .flatMap((node) => alternatives(schema, node))
-        .filter((node) => selects(schema, node, branch[1]!, branch[2]!));
-      continue;
-    }
-    const array = segment.endsWith("[]");
-    const name = array ? segment.slice(0, -2) : segment;
-    nodes = nodes
-      .flatMap((node) => alternatives(schema, node))
-      .flatMap((alt) => {
-        if (typeof alt !== "object") return [];
-        const props = record(alt.properties);
-        if (Object.hasOwn(props, name)) return [props[name] as Schema];
-        const extra = alt.additionalProperties;
-        return extra === true || typeof extra === "object" ? [extra as Schema] : [];
-      });
-    if (array)
-      nodes = nodes
-        .flatMap((node) => alternatives(schema, node))
-        .flatMap((alt) =>
-          typeof alt === "object" && alt.items !== undefined ? [alt.items as Schema] : [],
-        );
-  }
-  return nodes;
 }

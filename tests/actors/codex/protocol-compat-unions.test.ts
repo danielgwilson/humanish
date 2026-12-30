@@ -217,7 +217,85 @@ describe("app-server protocol check: oneOf exclusivity", () => {
     });
     expect(propConflict.incompatibilities).toEqual([
       "item/tool/call reply matches multiple oneOf branches",
-      "item/tool/call reply success matches multiple oneOf branches",
+    ]);
+
+    const arrayItemConflict = await check((d) => {
+      const inputText = structuredClone(branch(d, "DynamicToolCallOutputContentItem", "inputText"));
+      (d.DynamicToolCallOutputContentItem!.oneOf as unknown[]).push(inputText);
+    });
+    expect(arrayItemConflict.incompatibilities).toEqual([
+      "item/tool/call reply matches multiple oneOf branches",
+    ]);
+
+    const partialArrayOneOfConflict = await check((d) => {
+      d.DynamicToolCallContentItems = structuredClone(d.DynamicToolCallResponse!);
+      d.DynamicToolCallResponse = {
+        anyOf: [{ $ref: "#/definitions/DynamicToolCallContentItems" }],
+        oneOf: [{ required: ["success"] }, { properties: { contentItems: { type: "array" } } }],
+      };
+    });
+    expect(partialArrayOneOfConflict.incompatibilities).toEqual([
+      "item/tool/call reply matches multiple oneOf branches",
+    ]);
+
+    const exhaustiveBoolContract = {
+      ...contract,
+      messages: contract.messages.map((message) =>
+        message.method === "item/tool/call" && message.reply
+          ? {
+              ...message,
+              reply: {
+                ...message.reply,
+                sends: message.reply.sends.map((rule) =>
+                  rule.path === "success" ? { path: rule.path, sends: rule.sends } : rule,
+                ),
+              },
+            }
+          : message,
+      ),
+    };
+    const exhaustiveBoolConflict = checkProtocol(
+      await changed((d) => {
+        properties(d.DynamicToolCallResponse!).success = {
+          oneOf: [{ type: "boolean" }, { enum: [true, false] }],
+        };
+      }),
+      exhaustiveBoolContract,
+    );
+    expect(exhaustiveBoolConflict.incompatibilities).toEqual([
+      "item/tool/call reply matches multiple oneOf branches",
+    ]);
+
+    const nestedMultiExpectsContract = {
+      ...contract,
+      requests: contract.requests.map((request) =>
+        request.method === "initialize"
+          ? {
+              ...request,
+              params: request.params.map((rule) =>
+                rule.path === "clientInfo.name" ? { ...rule, expects: ["A", "B"] } : rule,
+              ),
+            }
+          : request,
+      ),
+    };
+    const nestedMultiExpectsConflict = checkProtocol(
+      await changed((d) => {
+        const makeBranch = (name: string) => {
+          const copy = structuredClone(d.InitializeParams!);
+          properties(copy).clientInfo = {
+            type: "object",
+            properties: { name: { const: name, type: "string" }, version: { type: "string" } },
+            required: ["name", "version"],
+          };
+          return copy;
+        };
+        d.InitializeParams = { oneOf: [makeBranch("A"), makeBranch("A"), makeBranch("B")] };
+      }),
+      nestedMultiExpectsContract,
+    );
+    expect(nestedMultiExpectsConflict.incompatibilities).toEqual([
+      "initialize request matches multiple oneOf branches",
     ]);
 
     const nestedFail = await check((d) => {
@@ -238,7 +316,9 @@ describe("app-server protocol check: oneOf exclusivity", () => {
       "item/tool/call reply matches multiple oneOf branches",
     ]);
   });
+});
 
+describe("app-server protocol check: oneOf non-conflicts", () => {
   it("avoids false oneOf refusals on nested invalid siblings and disjoint const branches", async () => {
     const nestedPass = await check((d) => {
       const valid = structuredClone(d.DynamicToolCallResponse!);
@@ -300,6 +380,128 @@ describe("app-server protocol check: oneOf exclusivity", () => {
         splitContract,
       ),
     ).toEqual({ incompatibilities: [], additions: [] });
+
+    // Opaque object and array splits (sent as type-only object/array without fields/items rules)
+    // must not trigger false oneOf conflicts.
+    const opaqueSplit = await check((d) => {
+      const a = structuredClone(d.ThreadStartParams!);
+      properties(a).config = {
+        type: "object",
+        properties: { kind: { const: "a", type: "string" } },
+        required: ["kind"],
+      };
+      const b = structuredClone(d.ThreadStartParams!);
+      properties(b).config = {
+        type: "object",
+        properties: { kind: { const: "b", type: "string" } },
+        required: ["kind"],
+      };
+      d.ThreadStartParams = { oneOf: [a, b] };
+      properties(d.TurnStartParams!).environments = {
+        oneOf: [
+          { type: "array", items: { type: "string" } },
+          { type: "array", items: { type: "integer" } },
+        ],
+      };
+    });
+    expect(opaqueSplit).toEqual({ incompatibilities: [], additions: [] });
+
+    // Multi-type sends split across root oneOf branches (e.g. string | null).
+    const multiTypeContract = {
+      ...contract,
+      requests: contract.requests.map((request) =>
+        request.method === "initialize"
+          ? {
+              ...request,
+              params: request.params.map((rule) =>
+                rule.path === "clientInfo.name"
+                  ? { path: rule.path, sends: ["string", "null"] as const }
+                  : rule,
+              ),
+            }
+          : request,
+      ),
+    };
+    const multiTypePass = checkProtocol(
+      await changed((d) => {
+        const strBranch = structuredClone(d.InitializeParams!);
+        properties(strBranch).clientInfo = {
+          type: "object",
+          properties: { name: { type: "string" }, version: { type: "string" } },
+          required: ["name", "version"],
+        };
+        const nullBranch = structuredClone(d.InitializeParams!);
+        properties(nullBranch).clientInfo = {
+          type: "object",
+          properties: { name: { type: "null" }, version: { type: "string" } },
+          required: ["name", "version"],
+        };
+        d.InitializeParams = { oneOf: [strBranch, nullBranch] };
+      }),
+      multiTypeContract,
+    );
+    expect(multiTypePass).toEqual({ incompatibilities: [], additions: [] });
+  });
+});
+
+describe("app-server protocol check: deep branch splits", () => {
+  it("refuses deep multi-level branch splits where no single nested branch accepts the payload", async () => {
+    const deepContract = {
+      ...contract,
+      requests: contract.requests.map((request) =>
+        request.method === "initialize"
+          ? {
+              ...request,
+              params: [
+                { path: "", sends: ["object"] as const, fields: ["child"] },
+                { path: "child", sends: ["object"] as const, fields: ["kind", "data"] },
+                { path: "child.kind", sends: ["string"] as const, expects: ["A"] },
+                { path: "child.data", sends: ["object"] as const, fields: ["x"] },
+                { path: "child.data.x", sends: ["string"] as const },
+              ],
+            }
+          : request,
+      ),
+    };
+    const deepSchema = await changed((d) => {
+      d.InitializeParams = {
+        type: "object",
+        required: ["child"],
+        properties: {
+          child: {
+            anyOf: [
+              {
+                type: "object",
+                required: ["kind", "data"],
+                properties: {
+                  kind: { const: "A", type: "string" },
+                  data: {
+                    type: "object",
+                    required: ["x", "id"],
+                    properties: { x: { type: "string" }, id: { type: "string" } },
+                  },
+                },
+              },
+              {
+                type: "object",
+                required: ["kind", "data"],
+                properties: {
+                  kind: { const: "B", type: "string" },
+                  data: {
+                    type: "object",
+                    required: ["x"],
+                    properties: { x: { type: "string" } },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      };
+    });
+    expect(checkProtocol(deepSchema, deepContract).incompatibilities).toEqual([
+      "initialize request has no single schema branch accepting all fields humanish sends",
+    ]);
   });
 });
 
@@ -377,8 +579,30 @@ describe("app-server protocol check: combinator intersections and diagnostics", 
       };
     });
     expect(scalarSurvives).toEqual({ incompatibilities: [], additions: [] });
-  });
 
+    // Order independence when an untyped object contradiction precedes a union type declaration,
+    // and standalone normalization of contradictory type + const with allOf: [true].
+    const reversedOrder = await check((d) => {
+      properties(d.DynamicToolCallResponse!).success = {
+        allOf: [{ properties: { x: false }, required: ["x"] }, { type: ["object", "boolean"] }],
+      };
+    });
+    expect(reversedOrder).toEqual({ incompatibilities: [], additions: [] });
+
+    const impossibleConstWithTrueAllOf = await check((d) => {
+      properties(d.DynamicToolCallResponse!).success = {
+        type: "boolean",
+        const: 1,
+        allOf: [true],
+      };
+    });
+    expect(impossibleConstWithTrueAllOf.incompatibilities).toEqual([
+      "item/tool/call reply success is no longer accepted",
+    ]);
+  });
+});
+
+describe("app-server protocol check: union diagnostics and fallback cases", () => {
   it("formats tied alternative required fields and handles closed empty branches, shared refs, uncovered fields and non-object replies", async () => {
     const tied = await check((d) => {
       const a = structuredClone(d.DynamicToolCallResponse!);
