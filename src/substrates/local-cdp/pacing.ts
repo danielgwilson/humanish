@@ -40,11 +40,11 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
-/** Deterministic per-character typing cadence in ms so typing feels human without randomness. */
+/** Deterministic per-character typing cadence in ms (roughly 95 to 130 words per minute). */
 export function pacedCharDelayMs(char: string, index: number): number {
-  const base = char === " " ? 46 : char === "\n" ? 54 : 36;
-  const jitter = ((char.charCodeAt(0) * 13 + index * 7) % 19) - 6;
-  return Math.max(24, Math.min(68, base + jitter));
+  const base = char === " " ? 108 : char === "\n" ? 118 : 92;
+  const jitter = ((char.charCodeAt(0) * 13 + index * 7) % 35) - 17;
+  return Math.max(75, Math.min(125, base + jitter));
 }
 
 /** Normalize model-supplied key names to Playwright / W3C KeyboardEvent key names. */

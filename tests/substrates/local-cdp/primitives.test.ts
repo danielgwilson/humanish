@@ -149,8 +149,8 @@ describe("local CDP pacing primitives, drag interpolation and glide timing", () 
   it("computes bounded delays, modifier masks, button masks and abortable sleeps", async () => {
     const first = pacedCharDelayMs("a", 0);
     expect(first).toBe(pacedCharDelayMs("a", 0));
-    expect(first).toBeGreaterThanOrEqual(24);
-    expect(first).toBeLessThanOrEqual(68);
+    expect(first).toBeGreaterThanOrEqual(75);
+    expect(first).toBeLessThanOrEqual(125);
     expect(normalizePlaywrightKey("ctrl")).toBe("Control");
     expect(normalizePlaywrightKey("cmd")).toBe("Meta");
     expect(normalizePlaywrightKey("esc")).toBe("Escape");

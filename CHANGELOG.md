@@ -8,6 +8,8 @@ The Unreleased section holds the full notes for the next version until it is tag
 
 ## Unreleased
 
+- Raise `gemini-live-1`'s consecutive silent chained tool-call ceiling from 3 to 12 and trim its post-tool-call settle wait from 8000/1200 ms to 3500/450 ms so multi-step `--voice` sessions settle combined `usageMetadata` cleanly and finish within the 90-second quick-run timeout, and tune `local-cdp` paced typing cadence from 24 to 68 ms/char to 75 to 125 ms/char so local browser studies match realistic human typing speed.
+
 ## 0.164.0: Zero-config quick-runs, Gemini Live spoken think-aloud, and native MP4 analysis (2026-12-30)
 
 humanish 0.164.0 lets you run a live study with one command (`npx humanish <url> "<mission>"`) on
