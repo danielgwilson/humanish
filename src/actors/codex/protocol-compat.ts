@@ -127,8 +127,9 @@ function intersect(a: Schema, b: Schema): Schema {
 
 /**
  * A field's schema as the alternatives it may take: `$ref`s followed, `allOf` intersected, and
- * `anyOf` and `oneOf` expanded, so that each alternative is one plain schema. `false` (no value)
- * is dropped; `true` (any value) stays.
+ * `anyOf` and `oneOf` expanded (intersected with each other when both appear on one schema), so
+ * that each alternative is one plain schema. `false` (no value) is dropped; `true` (any value)
+ * stays.
  */
 function alternatives(schema: ProtocolSchema, node: Schema, seen = new Set<string>()): Schema[] {
   if (typeof node === "boolean") return node ? [true] : [];
@@ -146,15 +147,21 @@ function alternatives(schema: ProtocolSchema, node: Schema, seen = new Set<strin
   let result: Schema[] = [own];
   for (const member of list(node.allOf)) {
     const parts = alternatives(schema, member as Schema, seen);
-    result = result.flatMap((base) => parts.map((part) => intersect(base, part)));
+    result = result
+      .flatMap((base) => parts.map((part) => intersect(base, part)))
+      .filter((part) => part !== false);
   }
-  const union = [...list(node.anyOf), ...list(node.oneOf)];
-  if (union.length > 0)
-    result = result.flatMap((base) =>
-      union.flatMap((branch) =>
-        alternatives(schema, branch as Schema, seen).map((part) => intersect(base, part)),
-      ),
-    );
+  for (const keyword of ["anyOf", "oneOf"] as const) {
+    const branches = list(node[keyword]);
+    if (branches.length > 0)
+      result = result
+        .flatMap((base) =>
+          branches.flatMap((branch) =>
+            alternatives(schema, branch as Schema, seen).map((part) => intersect(base, part)),
+          ),
+        )
+        .filter((part) => part !== false);
+  }
   return result.filter((part) => part !== false);
 }
 
@@ -352,10 +359,24 @@ function checkSent(
       found.incompatibilities.add(`${where} no longer accepts ${show(value)}`);
   const fields = rule.fields;
   if (fields === undefined) return;
-  const required = nodes.flatMap((node) => (typeof node === "object" ? list(node.required) : []));
-  const unsent = [...new Set(required)].filter(
-    (field): field is string => typeof field === "string" && !fields.includes(field),
-  );
+  const objectNodes = nodes.filter((node) => accepts(typesOf(node), "object"));
+  if (objectNodes.length === 0) return;
+  const acceptsSentFields = (node: Schema): boolean => {
+    if (typeof node !== "object") return node;
+    if (node.properties === undefined && node.additionalProperties === undefined) return true;
+    return fields.every((field) => property(schema, node, field).length > 0);
+  };
+  const unsentFor = (node: Schema): string[] =>
+    typeof node === "object"
+      ? list(node.required).filter(
+          (field): field is string => typeof field === "string" && !fields.includes(field),
+        )
+      : [];
+  if (objectNodes.some((node) => acceptsSentFields(node) && unsentFor(node).length === 0)) return;
+  const matching = objectNodes.filter(acceptsSentFields);
+  const candidates = (matching.length > 0 ? matching : objectNodes).map(unsentFor);
+  const minUnsent = Math.min(...candidates.map((missing) => missing.length));
+  const unsent = [...new Set(candidates.filter((missing) => missing.length === minUnsent).flat())];
   if (unsent.length > 0)
     found.incompatibilities.add(
       `${where} now requires ${unsent.join(", ")}, which humanish does not send`,

@@ -8,6 +8,15 @@ The Unreleased section holds the full notes for the next version until it is tag
 
 ## Unreleased
 
+- The Codex app-server protocol check now intersects sibling `anyOf` and `oneOf` schemas and
+  validates sent object replies against the union branch carrying the fields humanish sends, so
+  Codex CLI 0.180.0's union `item/tool/call` reply schema passes launch checks while still refusing
+  newly required fields on the matching branch.
+- The closing-line directive for computer-use and shared-world participants now defines
+  `REACHED THE GOAL.`, `DID NOT REACH THE GOAL.` and `BLOCKED.` so participants that hit a blocking
+  defect, lost work or a workaround report `DID NOT REACH THE GOAL.` even when they finished
+  evaluating the app. This changes the prompt digest of computer-use and shared-world participants.
+
 ## 0.162.0: Every command reads a run's state the same way, and a remote run reports like a local one (2026-12-13)
 
 humanish 0.162.0 makes each command give the same answer about a run. `runs`, `review`, `stats`,

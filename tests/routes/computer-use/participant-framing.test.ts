@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  CLOSING_LINE_DIRECTIVE,
   composeParticipantInstructions,
   DEFAULT_MISSION,
   SHARED_WORLD_MISSION,
@@ -36,6 +37,19 @@ describe("participant framing in harness-authored prompt text", () => {
     });
     expect(instructions).toContain("the settings page");
     expect(instructions).not.toMatch(TESTER_FRAMING);
+  });
+
+  it("defines each closing-line outcome label without tester framing or behavioral directives", () => {
+    expect(CLOSING_LINE_DIRECTIVE).toBe(
+      "When you stop, make the FIRST line of your last message exactly one of these three, on its own line: " +
+        "REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. " +
+        "REACHED THE GOAL means you completed what you came to do cleanly without a blocking defect or workaround and would keep using the app for it. " +
+        "DID NOT REACH THE GOAL means a defect, lost work, or repeated friction forced a workaround or made you stop without keeping the app, even if you finished evaluating it. " +
+        "BLOCKED means something prevented you from even trying the core task. " +
+        "Then, from the next line, say what you did, what confused you, and where you hesitated.",
+    );
+    expect(CLOSING_LINE_DIRECTIVE).not.toMatch(TESTER_FRAMING);
+    expect(CLOSING_LINE_DIRECTIVE).not.toMatch(/never|always|do not (type|click|use)/i);
   });
 
   it.each([

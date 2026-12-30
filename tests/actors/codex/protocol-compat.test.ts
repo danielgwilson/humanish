@@ -283,6 +283,100 @@ describe("app-server protocol check: fields humanish sends", () => {
     expect(result.incompatibilities).toEqual([incompatibility].flat());
     expect(result.additions).toEqual([]);
   });
+
+  it("accepts a union reply when one alternative accepts the fields humanish sends", async () => {
+    const result = await check((d) => {
+      d.DynamicToolCallContentItems = structuredClone(d.DynamicToolCallResponse!);
+      d.DynamicToolCallResponse = {
+        anyOf: [
+          { $ref: "#/definitions/DynamicToolCallContentItems" },
+          {
+            type: "object",
+            properties: { structuredContent: true, success: { type: "boolean" } },
+            required: ["structuredContent", "success"],
+          },
+          {
+            type: "object",
+            properties: {
+              errorMessage: { type: "string" },
+              success: { const: false, type: "boolean" },
+            },
+            required: ["errorMessage", "success"],
+          },
+        ],
+        oneOf: [
+          { required: ["contentItems"] },
+          { required: ["structuredContent"] },
+          { required: ["errorMessage"] },
+        ],
+      };
+    });
+    expect(result).toEqual({ incompatibilities: [], additions: [] });
+  });
+
+  it("still refuses a union reply when the matching alternative adds a required unsent field", async () => {
+    const result = await check((d) => {
+      const contentItems = structuredClone(d.DynamicToolCallResponse!);
+      (contentItems.required as string[]).push("protocolVersion");
+      properties(contentItems).protocolVersion = { type: "integer" };
+      d.DynamicToolCallContentItems = contentItems;
+      d.DynamicToolCallResponse = {
+        anyOf: [
+          { $ref: "#/definitions/DynamicToolCallContentItems" },
+          {
+            type: "object",
+            properties: { structuredContent: true, success: { type: "boolean" } },
+            required: ["structuredContent", "success"],
+          },
+        ],
+        oneOf: [{ required: ["contentItems"] }, { required: ["structuredContent"] }],
+      };
+    });
+    expect(result.incompatibilities).toEqual([
+      "item/tool/call reply now requires protocolVersion, which humanish does not send",
+    ]);
+    expect(result.additions).toEqual([]);
+  });
+
+  it("intersects sibling anyOf and oneOf instead of treating them as independent unions", async () => {
+    const result = await check((d) => {
+      d.DynamicToolCallContentItems = structuredClone(d.DynamicToolCallResponse!);
+      d.DynamicToolCallResponse = {
+        anyOf: [
+          { $ref: "#/definitions/DynamicToolCallContentItems" },
+          {
+            type: "object",
+            properties: { structuredContent: true, success: { type: "boolean" } },
+            required: ["structuredContent", "success"],
+          },
+        ],
+        oneOf: [{ required: ["structuredContent"] }],
+      };
+    });
+    expect(result.incompatibilities).toEqual([
+      "item/tool/call reply now requires structuredContent, which humanish does not send",
+    ]);
+    expect(result.additions).toEqual([]);
+  });
+
+  it("does not let a closed empty-object union branch mask a newly required field on the matching branch", async () => {
+    const result = await check((d) => {
+      const contentItems = structuredClone(d.DynamicToolCallResponse!);
+      (contentItems.required as string[]).push("protocolVersion");
+      properties(contentItems).protocolVersion = { type: "integer" };
+      d.DynamicToolCallContentItems = contentItems;
+      d.DynamicToolCallResponse = {
+        anyOf: [
+          { $ref: "#/definitions/DynamicToolCallContentItems" },
+          { type: "object", additionalProperties: false },
+        ],
+      };
+    });
+    expect(result.incompatibilities).toEqual([
+      "item/tool/call reply now requires protocolVersion, which humanish does not send",
+    ]);
+    expect(result.additions).toEqual([]);
+  });
 });
 
 describe("app-server protocol schema files and messages", () => {

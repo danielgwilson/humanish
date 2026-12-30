@@ -45,7 +45,7 @@
             500,
             896
           ],
-          "instructionDigest": "ca7aa9aa5b1fc2b6"
+          "instructionDigest": "b7d6cee4c5c70cc6"
         },
         {
           "id": "small-skimmer",
@@ -56,7 +56,7 @@
             500,
             740
           ],
-          "instructionDigest": "4981e988da85b790"
+          "instructionDigest": "7dd38de7d98e2b6e"
         },
         {
           "id": "desktop-power",
@@ -67,7 +67,7 @@
             1440,
             950
           ],
-          "instructionDigest": "f38f8a8c5284a797"
+          "instructionDigest": "c5a609f4138ece3b"
         },
         {
           "id": "wide-researcher",
@@ -78,7 +78,7 @@
             1920,
             1080
           ],
-          "instructionDigest": "5e56818bbcae3410"
+          "instructionDigest": "8a175d3d7b3ed8ff"
         }
       ]
     },
@@ -273,10 +273,10 @@
   "<stderr>": [
     "humanish computer-use fan-out plan (fanout-proof): 4 participants, strategy per-lane-worlds, concurrency 1, 4 waves.",
     "  session budget 60s per participant; worst-case ~44 sandbox-minutes total.",
-    "  - mobile-newcomer: persona=first-time-visitor device=mobile 500x896 prompt#ca7aa9aa5b1fc2b6",
-    "  - small-skimmer: persona=impatient-skimmer device=small-mobile 500x740 prompt#4981e988da85b790",
-    "  - desktop-power: persona=power-user device=desktop 1440x950 prompt#f38f8a8c5284a797",
-    "  - wide-researcher: persona=comparison-shopper device=wide 1920x1080 prompt#5e56818bbcae3410",
+    "  - mobile-newcomer: persona=first-time-visitor device=mobile 500x896 prompt#b7d6cee4c5c70cc6",
+    "  - small-skimmer: persona=impatient-skimmer device=small-mobile 500x740 prompt#7dd38de7d98e2b6e",
+    "  - desktop-power: persona=power-user device=desktop 1440x950 prompt#c5a609f4138ece3b",
+    "  - wide-researcher: persona=comparison-shopper device=wide 1920x1080 prompt#8a175d3d7b3ed8ff",
     "humanish computer-use [mobile-newcomer]: Chrome DevTools answered on 127.0.0.1:9222 ([ms])",
     "humanish computer-use [small-skimmer]: Chrome DevTools answered on 127.0.0.1:9222 ([ms])",
     "humanish computer-use [desktop-power]: Chrome DevTools answered on 127.0.0.1:9222 ([ms])",
@@ -323,7 +323,7 @@
         "redacted": false,
         "sourceDigest": "28dae3e80640"
       },
-      "promptDigest": "ca7aa9aa5b1fc2b6"
+      "promptDigest": "b7d6cee4c5c70cc6"
     },
     "redaction": {
       "status": "passed",
@@ -513,7 +513,7 @@
         "redacted": false,
         "sourceDigest": "62c82171fe3e"
       },
-      "promptDigest": "4981e988da85b790"
+      "promptDigest": "7dd38de7d98e2b6e"
     },
     "redaction": {
       "status": "passed",
@@ -703,7 +703,7 @@
         "redacted": false,
         "sourceDigest": "4d51481e59a8"
       },
-      "promptDigest": "f38f8a8c5284a797"
+      "promptDigest": "c5a609f4138ece3b"
     },
     "redaction": {
       "status": "passed",
@@ -894,7 +894,7 @@
         "redacted": false,
         "sourceDigest": "6e4b4db6d8dc"
       },
-      "promptDigest": "5e56818bbcae3410"
+      "promptDigest": "8a175d3d7b3ed8ff"
     },
     "redaction": {
       "status": "passed",
@@ -1072,14 +1072,14 @@
         "id": "first-time-visitor",
         "name": "Computer-use fan-out (4 participants)",
         "source": "study:fanout-proof",
-        "sourceDigest": "ca7aa9aa5b1fc2b6"
+        "sourceDigest": "b7d6cee4c5c70cc6"
       },
       "scenario": {
         "id": "cua-fanout-proof",
         "title": "Fan-out proof",
-        "goal": "Persona: first-time-visitor.\n\nYou have moderate patience: you will work through some friction, but may stop if further effort no longer seems worthwhile.\n\nYou have moderate technical confidence and generally use straightforward paths through the product.\n\nYou are a mobile user on a mobile device (414x896 @3x). Expect a mobile/touch layout.\n\nExplore the app and stop.\n\nWhen you type into a chat or a search box in the app, type as this person would at their own keyboard when nobody is grading them. People type little there: a few plain words, often without a greeting or a thank-you, one thing at a time, and only as much of a search as it takes for the result to show up. Anything else you write in the app (a task, a note, a post, an answer on a form) is as long as this person would really make it.\n\nYour focus: Sign up from a phone.\n\nWhen you stop, make the FIRST line of your last message exactly one of these three, on its own line: REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. Then, from the next line, say what you did, what confused you, and where you hesitated.",
+        "goal": "Persona: first-time-visitor.\n\nYou have moderate patience: you will work through some friction, but may stop if further effort no longer seems worthwhile.\n\nYou have moderate technical confidence and generally use straightforward paths through the product.\n\nYou are a mobile user on a mobile device (414x896 @3x). Expect a mobile/touch layout.\n\nExplore the app and stop.\n\nWhen you type into a chat or a search box in the app, type as this person would at their own keyboard when nobody is grading them. People type little there: a few plain words, often without a greeting or a thank-you, one thing at a time, and only as much of a search as it takes for the result to show up. Anything else you write in the app (a task, a note, a post, an answer on a form) is as long as this person would really make it.\n\nYour focus: Sign up from a phone.\n\nWhen you stop, make the FIRST line of your last message exactly one of these three, on its own line: REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. REACHED THE GOAL means you completed what you came to do cleanly without a blocking defect or workaround and would keep using the app for it. DID NOT REACH THE GOAL means a defect, lost work, or repeated friction forced a workaround or made you stop without keeping the app, even if you finished evaluating it. BLOCKED means something prevented you from even trying the core task. Then, from the next line, say what you did, what confused you, and where you hesitated.",
         "source": "study:fanout-proof",
-        "sourceDigest": "ca7aa9aa5b1fc2b6"
+        "sourceDigest": "b7d6cee4c5c70cc6"
       },
       "packageName": "humanish",
       "redaction": {
@@ -1266,14 +1266,14 @@
       "id": "first-time-visitor",
       "name": "Computer-use fan-out (4 participants)",
       "source": "study:fanout-proof",
-      "sourceDigest": "ca7aa9aa5b1fc2b6"
+      "sourceDigest": "b7d6cee4c5c70cc6"
     },
     "scenario": {
       "id": "cua-fanout-proof",
       "title": "Fan-out proof",
-      "goal": "Persona: first-time-visitor.\n\nYou have moderate patience: you will work through some friction, but may stop if further effort no longer seems worthwhile.\n\nYou have moderate technical confidence and generally use straightforward paths through the product.\n\nYou are a mobile user on a mobile device (414x896 @3x). Expect a mobile/touch layout.\n\nExplore the app and stop.\n\nWhen you type into a chat or a search box in the app, type as this person would at their own keyboard when nobody is grading them. People type little there: a few plain words, often without a greeting or a thank-you, one thing at a time, and only as much of a search as it takes for the result to show up. Anything else you write in the app (a task, a note, a post, an answer on a form) is as long as this person would really make it.\n\nYour focus: Sign up from a phone.\n\nWhen you stop, make the FIRST line of your last message exactly one of these three, on its own line: REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. Then, from the next line, say what you did, what confused you, and where you hesitated.",
+      "goal": "Persona: first-time-visitor.\n\nYou have moderate patience: you will work through some friction, but may stop if further effort no longer seems worthwhile.\n\nYou have moderate technical confidence and generally use straightforward paths through the product.\n\nYou are a mobile user on a mobile device (414x896 @3x). Expect a mobile/touch layout.\n\nExplore the app and stop.\n\nWhen you type into a chat or a search box in the app, type as this person would at their own keyboard when nobody is grading them. People type little there: a few plain words, often without a greeting or a thank-you, one thing at a time, and only as much of a search as it takes for the result to show up. Anything else you write in the app (a task, a note, a post, an answer on a form) is as long as this person would really make it.\n\nYour focus: Sign up from a phone.\n\nWhen you stop, make the FIRST line of your last message exactly one of these three, on its own line: REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. REACHED THE GOAL means you completed what you came to do cleanly without a blocking defect or workaround and would keep using the app for it. DID NOT REACH THE GOAL means a defect, lost work, or repeated friction forced a workaround or made you stop without keeping the app, even if you finished evaluating it. BLOCKED means something prevented you from even trying the core task. Then, from the next line, say what you did, what confused you, and where you hesitated.",
       "source": "study:fanout-proof",
-      "sourceDigest": "ca7aa9aa5b1fc2b6"
+      "sourceDigest": "b7d6cee4c5c70cc6"
     },
     "lifecycle": [
       {
@@ -1440,7 +1440,7 @@
               "redacted": false,
               "sourceDigest": "28dae3e80640"
             },
-            "promptDigest": "ca7aa9aa5b1fc2b6"
+            "promptDigest": "b7d6cee4c5c70cc6"
           },
           "redaction": {
             "status": "passed",
@@ -1634,7 +1634,7 @@
               "redacted": false,
               "sourceDigest": "62c82171fe3e"
             },
-            "promptDigest": "4981e988da85b790"
+            "promptDigest": "7dd38de7d98e2b6e"
           },
           "redaction": {
             "status": "passed",
@@ -1823,7 +1823,7 @@
               "redacted": false,
               "sourceDigest": "4d51481e59a8"
             },
-            "promptDigest": "f38f8a8c5284a797"
+            "promptDigest": "c5a609f4138ece3b"
           },
           "redaction": {
             "status": "passed",
@@ -2013,7 +2013,7 @@
               "redacted": false,
               "sourceDigest": "6e4b4db6d8dc"
             },
-            "promptDigest": "5e56818bbcae3410"
+            "promptDigest": "8a175d3d7b3ed8ff"
           },
           "redaction": {
             "status": "passed",
@@ -2135,7 +2135,7 @@
         "at": "[ts]",
         "level": "info",
         "type": "cua-lab.fanout.plan",
-        "message": "Fan-out plan: 4 participants (per-lane-worlds), concurrency 1, 4 waves; session budget 60s per participant; worst-case ~44 sandbox-minutes. Participants: mobile-newcomer: persona=first-time-visitor device=mobile 500x896 prompt#ca7aa9aa5b1fc2b6, small-skimmer: persona=impatient-skimmer device=small-mobile 500x740 prompt#4981e988da85b790, desktop-power: persona=power-user device=desktop 1440x950 prompt#f38f8a8c5284a797, wide-researcher: persona=comparison-shopper device=wide 1920x1080 prompt#5e56818bbcae3410."
+        "message": "Fan-out plan: 4 participants (per-lane-worlds), concurrency 1, 4 waves; session budget 60s per participant; worst-case ~44 sandbox-minutes. Participants: mobile-newcomer: persona=first-time-visitor device=mobile 500x896 prompt#b7d6cee4c5c70cc6, small-skimmer: persona=impatient-skimmer device=small-mobile 500x740 prompt#7dd38de7d98e2b6e, desktop-power: persona=power-user device=desktop 1440x950 prompt#c5a609f4138ece3b, wide-researcher: persona=comparison-shopper device=wide 1920x1080 prompt#8a175d3d7b3ed8ff."
       },
       {
         "id": "event-002-subject-mobile-newcomer",
