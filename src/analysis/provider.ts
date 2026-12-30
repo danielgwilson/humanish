@@ -12,6 +12,7 @@ import { INPUT_IMAGE_DATA_URL } from "./image-tokens.js";
 import { anthropicWire } from "./anthropic-wire.js";
 import { geminiWire } from "./gemini-wire.js";
 import { openaiWire } from "./openai-wire.js";
+import type { PreparedVideoAttachment } from "./video.js";
 
 /** Deliberately separate from the stateful computer-use actor: one request, no tools or retries. */
 export interface AnalysisProviderRequest {
@@ -19,6 +20,8 @@ export interface AnalysisProviderRequest {
   instructions: string;
   evidence: string;
   images: { evidenceId: string; dataUrl: string }[];
+  /** Optional prepared participant video references (Gemini Files/inline or OpenAI file_id). */
+  videos?: readonly PreparedVideoAttachment[];
   schema: Record<string, unknown>;
   maxOutputTokens: number | null;
   /** The effort the analysis runs at (models.ts analysisEffort). The Codex account analyst runs
@@ -158,7 +161,7 @@ export interface AnalysisWire {
   url(model: string): string;
   headers(apiKey: string): Record<string, string>;
   body(request: AnalysisProviderRequest): unknown;
-  parse(raw: unknown): AnalysisProviderResult;
+  parse(raw: unknown, request?: AnalysisProviderRequest): AnalysisProviderResult;
 }
 
 const WIRES: Readonly<Record<AnalysisApiVendor, AnalysisWire>> = {
@@ -258,7 +261,7 @@ export function createAnalysisProvider(options: {
           timedOut ? "timed_out" : "cancelled",
         );
       try {
-        return wire.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown);
+        return wire.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown, request);
       } catch {
         return failure("invalid_response", true);
       }

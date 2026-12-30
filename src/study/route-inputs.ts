@@ -33,6 +33,7 @@ export function computerUseInput(
     ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.prepareDesktop === undefined ? {} : { prepareDesktop: options.prepareDesktop }),
     ...(options.createProvider === undefined ? {} : { createProvider: options.createProvider }),
+    ...(options.wrapProvider === undefined ? {} : { wrapProvider: options.wrapProvider }),
     ...(options.inProcess === undefined ? {} : { inProcess: options.inProcess }),
     ...(options.localVm === undefined ? {} : { localVm: options.localVm }),
     ...observersOf(options, emit),

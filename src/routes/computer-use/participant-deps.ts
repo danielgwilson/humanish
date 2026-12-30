@@ -54,6 +54,7 @@ type DesktopRouteOverrides = {
     K in
       | "createDesktop"
       | "createProvider"
+      | "wrapProvider"
       | "inProcessExecutor"
       | "localTreeArchiveBuffer"
       | "desktopFiles"

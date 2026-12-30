@@ -41,12 +41,15 @@ export async function completeAutomaticAnalysis<
   {
     trigger = "explicit",
     preferLargerOutput = false,
+    explicitModel,
     refusal,
   }: {
     /** "default" when the study declared no analysis; its missing-key skip is not a failure. */
     trigger?: "default" | "explicit";
     /** The study omitted an output limit, so a larger one may be used within the admission budget. */
     preferLargerOutput?: boolean;
+    /** Explicit `review.analysis.model` declared by the study, when any. */
+    explicitModel?: string;
     /** The route's reason not to analyze this run; see AutomaticAnalysisDeps.refusal. */
     refusal?: AutomaticAnalysisDeps["refusal"];
   } = {},
@@ -111,6 +114,7 @@ export async function completeAutomaticAnalysis<
         ...(signal === undefined ? {} : { signal }),
         ...(refusal === undefined ? {} : { refusal }),
         preferLargerOutput,
+        ...(explicitModel === undefined ? {} : { explicitModel }),
         ...(trigger === "default" ? { defaultRequest: true } : {}),
         expectedRun: prepared,
       },

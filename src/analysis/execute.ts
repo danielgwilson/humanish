@@ -32,9 +32,11 @@ import {
 import { analysisCohorts, analysisRequestCount, EVIDENCE_LIMITS } from "./analysis-limits.js";
 import {
   checkMergedResponse,
+  cohortFailureWarning,
   cohortInputs,
   mergePacket,
   mergeResultJsonSchema,
+  requestName,
 } from "./cohorts.js";
 import {
   checkProviderAnalysis,
@@ -44,9 +46,16 @@ import {
   type CheckedProviderAnalysis,
 } from "./responses.js";
 import { mapWithConcurrency } from "../run/concurrency.js";
+import type { RunSecrets } from "../run/secrets.js";
 import type { RejectedAnalysisOutput } from "./diagnostics.js";
 import { outputRetries } from "./output-retry.js";
 import { DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS, defaultOutputTokens } from "./output-limit.js";
+import {
+  cohortVideoRequestFields,
+  cohortVideoTokenField,
+  type PreparedVideoAttachment,
+} from "./video.js";
+import { executeCohortWithVideos, type VideoApiFetch } from "./video-transport.js";
 
 export const ANALYSIS_PROMPT_VERSION = "study-evidence-8";
 const MAX_EVIDENCE_BYTES = 1024 * 1024;
@@ -330,6 +339,7 @@ function analysisCost(
   rate: ModelRate,
 ): AnalysisCostEstimate {
   const { maxOutputTokens } = config;
+  const vendor = config.provider ?? "openai";
   return estimateAnalysisCost(rate, {
     cohorts: cohortInputs(input).map((cohort) => {
       const request = cohortRequest(cohort, config);
@@ -339,13 +349,14 @@ function analysisCost(
           (sum, image) => sum + highDetailImageTokens(config.model, image.dataUrl),
           0,
         ),
+        ...cohortVideoTokenField(config, cohort.videos),
         participants: cohort.participants.length,
         outputAllowance: maxOutputTokens,
       };
     }),
     // Without reports: estimateAnalysisCost prices them at the cohorts' output allowances.
     mergeTextBytes: requestBytes(mergeRequest(input, config, [])),
-    outputScale: EXPECTED_OUTPUT_SCALE[config.provider ?? "openai"],
+    outputScale: EXPECTED_OUTPUT_SCALE[vendor],
   });
 }
 
@@ -358,6 +369,7 @@ interface AnalysisRequest {
   instructions: string;
   evidence: string;
   images: AnalysisInput["images"];
+  videos?: AnalysisInput["videos"];
   schema: Record<string, unknown>;
   /** Parse, scrub and validate the completed response. */
   check: (output: unknown) => CheckedProviderAnalysis;
@@ -365,9 +377,8 @@ interface AnalysisRequest {
 
 /** What one cohort's request sends, and the check of its report. */
 const cohortRequest = (cohort: AnalysisInput, config: AnalysisConfig): AnalysisRequest => ({
-  instructions: instructions(config),
+  ...cohortVideoRequestFields(cohort, config, instructions(config)),
   evidence: evidenceText(cohort),
-  images: cohort.images,
   schema: analysisResultJsonSchema,
   check: (output) => checkProviderAnalysis(cohort, output),
 });
@@ -525,6 +536,12 @@ interface RunAnalysisOptions {
   signal?: AbortSignal;
   onProgress?: (progress: AnalysisProgress) => void;
   fetch?: AnalysisFetch;
+  /** Test hook for Gemini/OpenAI Files API upload, poll and delete calls during video analysis. */
+  videoFetch?: VideoApiFetch;
+  /** Override inline base64 byte threshold for Gemini video attachments. */
+  videoInlineMaxBytes?: number;
+  /** Optional RunSecrets instance that scrubs known secrets during video preparation. */
+  secrets?: RunSecrets;
   /** Set by automatic analysis to its job attempt id, claimed before any provider call. */
   analysisId?: string;
   beforeDispatch?: (context: AnalysisDispatchContext) => Promise<void>;
@@ -666,33 +683,6 @@ async function requestReport(
   );
 }
 
-/** Request `index` of an attempt at the start of a sentence, numbered as requestReport numbers it. */
-function requestName(cohorts: readonly AnalysisInput[], index: number): string {
-  if (cohorts.length === 1) return "The analysis request";
-  if (index === cohorts.length)
-    return `The request that merges the ${cohorts.length} cohort reports`;
-  const total = cohorts.reduce((sum, cohort) => sum + cohort.participants.length, 0);
-  return `The request for one cohort (${cohorts[index]!.participants.length} of the ${total} participants)`;
-}
-
-/**
- * Why a run analysed in cohorts has no report, for the attempt's warnings. Null for one request,
- * whose error code says it all.
- */
-function cohortFailureWarning(
-  cohorts: readonly AnalysisInput[],
-  failed: AnalysisInput | undefined,
-  error: string,
-): string | null {
-  if (cohorts.length === 1) return null;
-  const total = cohorts.reduce((sum, cohort) => sum + cohort.participants.length, 0);
-  const which =
-    failed === undefined
-      ? `the request that merges the ${cohorts.length} cohort reports ended with ${error}`
-      : `the request for one cohort (${failed.participants.length} of the ${total} participants) ended with ${error}, so no merge request was sent`;
-  return `The participants were analysed in ${cohorts.length} cohorts, and ${which}. This attempt has no findings. Its usage counts every request sent.`;
-}
-
 /** Explicit invocation or an opted-in post-run owner; Observer readers never call this. */
 export async function runAnalysis(
   input: AnalysisInput,
@@ -767,13 +757,18 @@ export async function runAnalysis(
           (index) => requestName(cohorts, index),
           options.warnings,
         );
-  const dispatch = async (request: AnalysisRequest, part: AnalysisInput) => {
+  const dispatch = async (
+    request: AnalysisRequest,
+    part: AnalysisInput,
+    preparedVideos?: readonly PreparedVideoAttachment[],
+  ) => {
     progress("requesting", part);
     const response = await provider({
       model: config.model,
       instructions: request.instructions,
       evidence: request.evidence,
       images: request.images,
+      ...(preparedVideos && preparedVideos.length > 0 ? { videos: preparedVideos } : {}),
       schema: request.schema,
       maxOutputTokens: config.maxOutputTokens,
       reasoningEffort: analysisEffort(config),
@@ -787,26 +782,24 @@ export async function runAnalysis(
         options.warnings?.push(warning);
     return response;
   };
-  const send = async (
-    request: AnalysisRequest,
-    part: AnalysisInput,
-    index: number,
-  ): Promise<RequestOutcome> => {
-    let response = await dispatch(request, part);
-    // A request that ran out of output is sent once more while the cap admits it.
-    while (!options.signal?.aborted && retries?.retry(index, response, artifact.usage))
-      response = await dispatch(request, part);
-    retries?.settle(index);
-    if (response.status !== "completed")
-      return {
-        ok: false,
-        status: response.status === "cancelled" ? "cancelled" : "failed",
-        error: `analysis_${response.errorCode ?? "provider_failed"}`,
-      };
-    progress("validating", part);
-    const checked = request.check(response.output);
-    return checked.ok ? checked : { ...checked, status: "failed" };
-  };
+  const send = (request: AnalysisRequest, part: AnalysisInput, index: number) =>
+    executeCohortWithVideos({
+      config,
+      videos: request.videos,
+      apiKey: options.apiKey,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.videoInlineMaxBytes === undefined
+        ? {}
+        : { inlineMaxBytes: options.videoInlineMaxBytes }),
+      ...(options.secrets === undefined ? {} : { secrets: options.secrets }),
+      ...(options.videoFetch === undefined ? {} : { videoFetch: options.videoFetch }),
+      ...(options.warnings === undefined ? {} : { warnings: options.warnings }),
+      dispatch: (preparedVideos) => dispatch(request, part, preparedVideos),
+      shouldRetry: (response) => retries?.retry(index, response, artifact.usage) ?? false,
+      settleRetries: () => retries?.settle(index),
+      onValidating: () => progress("validating", part),
+      check: request.check,
+    });
   const outcome = await requestReport(cohorts, input, config, send, options.signal);
   if ("notSent" in outcome) return cancel();
   if (!outcome.ok) {

@@ -344,3 +344,51 @@ describe("quick-run provider proxy and post-run analysis limits", () => {
     expect(exhausted.error).toContain("--max-usd limit was already reached");
   });
 });
+
+describe("wrapQuickProvider continuing-turn usage tracking", () => {
+  it("keeps usage incomplete while providerRequestPending is open and completes once settled usage arrives", async () => {
+    let callIdx = 0;
+    const continuingInner: CuaProvider = {
+      id: "synthetic-gemini-live",
+      version: "gemini-live-1",
+      capabilities: API_COMPUTER_USE_CAPABILITIES,
+      async nextTurn() {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return {
+            actions: [{ kind: "click", x: 10, y: 10 }],
+            pendingSafetyChecks: [],
+            done: false,
+            providerRequestPending: true,
+          };
+        }
+        if (callIdx === 2) {
+          return {
+            actions: [{ kind: "click", x: 15, y: 15 }],
+            pendingSafetyChecks: [],
+            done: false,
+            usage: { input: 20, output: 10 },
+            providerRequestPending: true,
+          };
+        }
+        return {
+          actions: [{ kind: "click", x: 20, y: 20 }],
+          pendingSafetyChecks: [],
+          done: false,
+          usage: { input: 30, output: 10 },
+        };
+      },
+    };
+    const contWrapped = wrapQuickProvider(continuingInner, { maxTurns: 4, onStep: () => {} });
+    const req = {} as Parameters<CuaProvider["nextTurn"]>[0];
+    const sig = new AbortController().signal;
+    await contWrapped.provider.nextTurn(req, sig);
+    expect(contWrapped.isUsageComplete()).toBe(false);
+    await contWrapped.provider.nextTurn(req, sig);
+    expect(contWrapped.isUsageComplete()).toBe(false);
+    expect(contWrapped.getUsage()).toEqual({ input: 20, output: 10 });
+    await contWrapped.provider.nextTurn(req, sig);
+    expect(contWrapped.isUsageComplete()).toBe(true);
+    expect(contWrapped.getUsage()).toEqual({ input: 50, output: 20 });
+  });
+});

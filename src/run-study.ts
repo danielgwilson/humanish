@@ -5,6 +5,7 @@
 // returns the route's run. prepareStudy is the same path in two steps, so the CLI can present either
 // refusal before it loads a declared review scorer.
 
+import type { CuaProvider } from "./actors/computer-use/loop.js";
 import { personaBackgroundWarnings } from "./study/warnings.js";
 import { resolveStudyPersonas, routeSendsPersonas } from "./study/persona-resolve.js";
 import type { LocalVmInput } from "./routes/computer-use/types.js";
@@ -329,6 +330,8 @@ interface RunStudyInternals {
   scorerProvenance?: RunScorerProvenance;
   /** The local VM study's desktop, analysis gate and signal, for a local browser study. */
   localVm?: LocalVmInput;
+  /** Optional internal hook wrapping a Gemini Live provider constructed by `startParticipantModel`. */
+  wrapProvider?: (provider: CuaProvider) => CuaProvider;
   /**
    * The run key its sandboxes carry, chosen by the process that launched this run on a remote
    * machine (the CLI's hidden `--owner-key`). Requires `runId`.

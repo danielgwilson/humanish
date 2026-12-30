@@ -20,6 +20,7 @@ import {
 import { runIsLive } from "../run/prune.js";
 import { RUN_STATUS_FILE } from "../run/status.js";
 import { isNodeError, isRecord } from "../run/type-guards.js";
+import { missingFfmpegAudioHint } from "../substrates/local-cdp/media.js";
 
 /** Naming contract for minted quick-run IDs and their cache subdirectories. */
 const QUICK_RUN_ID_PATTERN = /^quick-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z-[0-9a-f]{6}$/;
@@ -496,4 +497,61 @@ export async function findLatestQuickRun(
   }
 
   return best === null ? null : { cacheDir: best.cacheDir, runId: best.runId };
+}
+
+export interface QuickRunMediaArtifacts {
+  readonly recordingPath?: string;
+  readonly audioPath?: string;
+  readonly ffmpegMissing?: boolean;
+  readonly audioHint?: string;
+}
+
+/** Resolve any published MP4 recording or preserved WAV audio fallback inside a quick-run bundle. */
+export async function resolveQuickRunMediaArtifacts(args: {
+  readonly bundleDir: string;
+  readonly participantId: string;
+  readonly recordingRelPath?: string;
+  readonly warnings: readonly string[];
+}): Promise<QuickRunMediaArtifacts> {
+  const { bundleDir, participantId, recordingRelPath, warnings } = args;
+  const recordingsDir = path.join(bundleDir, "recordings");
+  const participantDir = path.join(recordingsDir, participantId);
+  if (recordingRelPath) {
+    const abs = path.resolve(bundleDir, recordingRelPath);
+    if (
+      isPathInside(bundleDir, abs) &&
+      (await checkNonSymlinkDir(recordingsDir)) === "dir" &&
+      (await checkNonSymlinkDir(path.dirname(abs))) === "dir"
+    ) {
+      const info = await lstat(abs).catch(() => null);
+      if (info && !info.isSymbolicLink() && info.isFile()) {
+        return { recordingPath: abs };
+      }
+    }
+  }
+  const wavAbs = path.resolve(participantDir, "think-aloud.wav");
+  if (
+    !isPathInside(bundleDir, wavAbs) ||
+    (await checkNonSymlinkDir(recordingsDir)) !== "dir" ||
+    (await checkNonSymlinkDir(participantDir)) !== "dir"
+  ) {
+    return {};
+  }
+  const wavInfo = await lstat(wavAbs).catch(() => null);
+  if (!wavInfo || wavInfo.isSymbolicLink() || !wavInfo.isFile()) return {};
+  const ffmpegMissing = warnings.some((w) =>
+    w.includes("install ffmpeg to mux video+audio into MP4"),
+  );
+  const muxFailed = warnings.some(
+    (w) => w.includes("video mux failed") || w.includes("MP4 publication failed"),
+  );
+  return {
+    audioPath: wavAbs,
+    ...(ffmpegMissing ? { ffmpegMissing: true } : {}),
+    audioHint: ffmpegMissing
+      ? missingFfmpegAudioHint(wavAbs)
+      : muxFailed
+        ? `Saved spoken audio to ${wavAbs}; video mux failed.`
+        : `Saved spoken audio to ${wavAbs}.`,
+  };
 }

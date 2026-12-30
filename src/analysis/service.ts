@@ -4,6 +4,13 @@ import {
 } from "../actors/codex/codex-admission.js";
 import { validCodexAnalysisConfig } from "./codex-config.js";
 import type { AnalysisFetch, AnalysisProvider } from "./provider.js";
+import type { RunSecrets } from "../run/secrets.js";
+import {
+  NO_VIDEO_FALLBACK_WARNING,
+  incompatibleOpenAiVideoModelMessage,
+  resolveVideoAnalysisTier,
+} from "./video.js";
+import type { VideoApiFetch } from "./video-transport.js";
 import { analysisApiKey, analysisKeyNames, missingKeyHint } from "../keys/key-resolution.js";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
@@ -71,6 +78,16 @@ export interface AnalyzeOptions {
   allowOutputRetry?: boolean;
   /** True requires the captured input's worst-case cost estimate to fit `config.maxCostUsd`. */
   enforceWorstCaseCap?: boolean;
+  /** Enable 2-tier automatic video-analysis routing when the run contains a participant MP4. */
+  videoAnalysisAutoTier?: {
+    readonly explicitProvider?: string;
+    readonly explicitModel?: string;
+    readonly explicitEffort?: string;
+    readonly videoAnalysis?: boolean;
+    readonly allowProviderSwitch?: boolean;
+  };
+  /** Pre-collected omission warnings preserved across screenshot-only fallback. */
+  initialWarnings?: readonly string[];
 }
 export interface AnalyzeResult {
   schema: typeof ANALYZE_RESULT_SCHEMA;
@@ -97,6 +114,12 @@ export interface AnalyzeDeps {
   onProgress?: (progress: AnalysisProgress) => void;
   /** Request boundary only: evidence capture, admission, validation and writes remain real. */
   fetch?: AnalysisFetch;
+  /** Test seam for video file upload, poll and delete calls during MP4 analysis. */
+  videoFetch?: VideoApiFetch;
+  /** Override inline base64 threshold for Gemini video attachments. */
+  videoInlineMaxBytes?: number;
+  /** Optional RunSecrets instance for scrubbing secrets during video preparation. */
+  secrets?: RunSecrets;
   /** Set by automatic analysis: analyze this prepared run instead of resolving `run` again. */
   expectedRun?: PreparedRunArtifactPaths;
   /** Set by automatic analysis to its job attempt id; never from an Observer request. */
@@ -271,11 +294,23 @@ export async function readCompletedAnalysisSource(
 }
 
 /** The refusal code for a configuration analyzeRun cannot run, before any run file is read. */
-function analyzeConfigRefusal(config: AnalysisConfig): string | null {
+function analyzeConfigRefusal(config: AnalysisConfig, options: AnalyzeOptions): string | null {
+  const autoPromotesModel =
+    options.videoAnalysisAutoTier !== undefined &&
+    options.videoAnalysisAutoTier.explicitModel === undefined;
   if (
     config.provider === "codex"
       ? !validCodexAnalysisConfig(config)
-      : !Number.isFinite(config.maxCostUsd) || config.maxCostUsd <= 0 || config.maxCostUsd > 1000
+      : !Number.isFinite(config.maxCostUsd) ||
+        config.maxCostUsd <= 0 ||
+        config.maxCostUsd > 1000 ||
+        (config.provider === "anthropic" && config.videoAnalysis === true) ||
+        (!autoPromotesModel &&
+          incompatibleOpenAiVideoModelMessage({
+            provider: config.provider,
+            model: config.model,
+            videoAnalysis: config.videoAnalysis,
+          }) !== null)
   )
     return "ANALYSIS_CONFIG_INVALID";
   if (config.question !== null && scanEncodedText(config.question).sensitive)
@@ -410,39 +445,122 @@ interface AnalyzeAttempt {
   dryRun: boolean;
 }
 
+function applyAutoVideoTier(
+  config: AnalysisConfig,
+  input: AnalysisInput,
+  autoTier: AnalyzeOptions["videoAnalysisAutoTier"],
+  dryRun: boolean,
+): AnalysisConfig {
+  if (!autoTier || config.provider === "codex" || config.provider === "anthropic") return config;
+  const tier = resolveVideoAnalysisTier({
+    hasVideos: (input.videos?.length ?? 0) > 0,
+    explicitProvider: autoTier.explicitProvider,
+    explicitModel: autoTier.explicitModel,
+    videoAnalysis: autoTier.videoAnalysis,
+    allowProviderSwitch: autoTier.allowProviderSwitch,
+    dryRun,
+    env: process.env,
+  });
+  if (tier.tier === "gemini") {
+    return {
+      ...config,
+      provider: "gemini",
+      model: tier.model,
+      ...(autoTier.explicitEffort === undefined && tier.defaultSwitched
+        ? { reasoningEffort: "medium" }
+        : {}),
+    };
+  }
+  if (tier.tier === "openai") {
+    return {
+      ...config,
+      provider: "openai",
+      model: tier.model,
+      videoAnalysis: true,
+      ...(autoTier.explicitEffort === undefined && tier.defaultSwitched
+        ? { reasoningEffort: "medium" }
+        : {}),
+    };
+  }
+  if (autoTier.videoAnalysis === true) {
+    return { ...config, videoAnalysis: false };
+  }
+  return config;
+}
+
+function worstCaseCapRefusal(
+  base: AnalyzeBase,
+  admission: AnalysisAdmission,
+  config: AnalysisConfig,
+): AnalyzeResult | null {
+  if (
+    !admission.allowed ||
+    config.provider === "codex" ||
+    (admission.worstCaseCostUsd !== null && admission.worstCaseCostUsd <= config.maxCostUsd)
+  ) {
+    return null;
+  }
+  return {
+    ...base,
+    ok: false,
+    admission: { ...admission, allowed: false, error: "analysis_cost_limit_exceeded" },
+    error: {
+      code: "analysis_cost_limit_exceeded",
+      message: `Analysis worst-case estimate ($${admission.worstCaseCostUsd === null ? "unknown" : admission.worstCaseCostUsd.toFixed(4)}) exceeds the $${config.maxCostUsd.toFixed(4)} cap. No provider request was sent.`,
+    },
+  };
+}
+
 /** One attempt, under the run's analysis lock unless it is a dry run. */
 async function executeAnalysis(attempt: AnalyzeAttempt): Promise<AnalyzeResult> {
   const { cwd, run, prepared, options, deps, dryRun } = attempt;
   let config = attempt.config;
   if (deps.signal?.aborted) return fail(run, dryRun, "ANALYSIS_CANCELLED");
   const bytes = await readCompletedAnalysisSource(cwd, prepared);
-  const input = await captureEvidence(prepared, bytes);
+  const autoTier = options.videoAnalysisAutoTier;
+  const includeVideos =
+    config.provider !== "codex" &&
+    config.provider !== "anthropic" &&
+    config.videoAnalysis !== false &&
+    (config.provider === "gemini" ||
+      config.videoAnalysis === true ||
+      autoTier?.videoAnalysis === true ||
+      autoTier?.explicitProvider === "gemini" ||
+      autoTier?.explicitProvider === "google" ||
+      autoTier?.allowProviderSwitch === true);
+  const input = await captureEvidence(prepared, bytes, {}, { includeVideos });
   if (input.evidence.length === 0) return fail(input.runId, dryRun, "ANALYSIS_NO_PARTICIPANTS");
+  config = applyAutoVideoTier(config, input, autoTier, dryRun);
+  if (
+    config.provider !== "codex" &&
+    config.videoAnalysis === true &&
+    (input.videos?.length ?? 0) === 0
+  ) {
+    config = { ...config, videoAnalysis: false };
+  }
   if (options.preferLargerOutput) config = defaultAnalysisOutput(input, config);
   const admission = estimateAnalysisAdmission(input, config);
+  const videoWarnings = includeVideos ? [...(input.videoOmissions ?? [])] : [];
+  if (
+    (autoTier?.videoAnalysis === true ||
+      (attempt.config.provider !== "codex" && attempt.config.videoAnalysis === true)) &&
+    (input.videos?.length ?? 0) === 0 &&
+    videoWarnings.length === 0
+  ) {
+    videoWarnings.push(NO_VIDEO_FALLBACK_WARNING);
+  }
+  const mergedWarnings = [...new Set([...(options.initialWarnings ?? []), ...videoWarnings])];
   const base: AnalyzeBase = {
     schema: ANALYZE_RESULT_SCHEMA as typeof ANALYZE_RESULT_SCHEMA,
     run: input.runId,
     dryRun,
     reused: false,
     admission,
-    warnings: [] as string[],
+    warnings: mergedWarnings,
   };
-  if (
-    options.enforceWorstCaseCap &&
-    admission.allowed &&
-    config.provider !== "codex" &&
-    (admission.worstCaseCostUsd === null || admission.worstCaseCostUsd > config.maxCostUsd)
-  ) {
-    return {
-      ...base,
-      ok: false,
-      admission: { ...admission, allowed: false, error: "analysis_cost_limit_exceeded" },
-      error: {
-        code: "analysis_cost_limit_exceeded",
-        message: `Analysis worst-case estimate ($${admission.worstCaseCostUsd === null ? "unknown" : admission.worstCaseCostUsd.toFixed(4)}) exceeds the $${config.maxCostUsd.toFixed(4)} cap. No provider request was sent.`,
-      },
-    };
+  if (options.enforceWorstCaseCap) {
+    const worstCaseRefused = worstCaseCapRefusal(base, admission, config);
+    if (worstCaseRefused !== null) return worstCaseRefused;
   }
   if (!admission.allowed || dryRun) return admissionOnlyResult(base, config);
   // The report, its reuse key and the launcher all name the release that will run.
@@ -495,6 +613,11 @@ async function executeAnalysis(attempt: AnalyzeAttempt): Promise<AnalyzeResult> 
     ...(options.allowOutputRetry === undefined
       ? {}
       : { allowOutputRetry: options.allowOutputRetry }),
+    ...(deps.videoFetch === undefined ? {} : { videoFetch: deps.videoFetch }),
+    ...(deps.videoInlineMaxBytes === undefined
+      ? {}
+      : { videoInlineMaxBytes: deps.videoInlineMaxBytes }),
+    ...(deps.secrets === undefined ? {} : { secrets: deps.secrets }),
     warnings: base.warnings,
     onRejectedOutput: (output) => {
       rejection.output = output;
@@ -547,7 +670,7 @@ export async function analyzeRun(
   const refusal = await dryRunBundleRefusal(cwd, run, dryRun, deps.expectedRun);
   if (refusal) return refusal;
   const config = structuredClone(options.config);
-  const configRefusal = analyzeConfigRefusal(config);
+  const configRefusal = analyzeConfigRefusal(config, options);
   if (configRefusal) return fail(run, dryRun, configRefusal);
   try {
     const prepared = await resolveAnalysisRun(cwd, run, deps.expectedRun);

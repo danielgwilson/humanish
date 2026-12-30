@@ -74,6 +74,19 @@ export interface AnalysisParticipantInput {
     }> | null;
   };
 }
+/** Ephemeral participant MP4 recording discovered from a run bundle; never persisted in analysis.json. */
+export interface AnalysisVideoInput {
+  readonly streamId: string;
+  readonly path: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly mimeType: "video/mp4";
+  readonly durationMs: number | null;
+  readonly hasAudio: boolean;
+  /** Raw MP4 bytes (ephemeral, never serialized into analysis artifacts). */
+  readonly data?: Uint8Array;
+}
+
 export interface AnalysisInput {
   runId: string;
   sourceRunSha256: string;
@@ -85,6 +98,10 @@ export interface AnalysisInput {
   evidence: AnalysisEvidence[];
   /** Ephemeral input only: never persisted in the analysis artifact. */
   images: { evidenceId: string; dataUrl: string }[];
+  /** Ephemeral participant MP4 recordings; absent for screenshot-only runs. */
+  videos?: AnalysisVideoInput[];
+  /** Ephemeral video-discovery omissions; surfaced only when video analysis is active. */
+  videoOmissions?: string[];
 }
 interface AnalysisQuote {
   evidenceId: string;
@@ -168,6 +185,9 @@ interface OpenAIAnalysisConfig {
   /** Present only when the study or command declared it, so an omitted effort keeps the hash of
    * every configuration before the field. An analysis without it ran at high (models.ts). */
   reasoningEffort?: ReasoningEffort | undefined;
+  /** Opt in (`true`) or opt out (`false`) of native MP4 video+audio analysis when videos exist.
+   * Present only when explicitly declared so historical configuration hashes stay unchanged. */
+  videoAnalysis?: boolean | undefined;
 }
 /** The Gemini API analyst: the same billed, capped request as OpenAI's, sent to Google. */
 interface GeminiAnalysisConfig extends Omit<OpenAIAnalysisConfig, "provider"> {

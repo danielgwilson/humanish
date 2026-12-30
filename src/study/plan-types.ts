@@ -74,6 +74,8 @@ export interface PlannedAnalysis {
   /** "default" when the study declared no review.analysis. */
   readonly trigger: "default" | "explicit";
   readonly preferLargerOutput: boolean;
+  /** Present when the study explicitly declared `review.analysis.model`. */
+  readonly explicitModel?: string;
 }
 
 interface PlanBase {

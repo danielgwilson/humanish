@@ -96,7 +96,7 @@ export async function runCuaParticipant(
   try {
     await desktop.prepare();
     const ready = await desktop.openSession();
-    model = await startParticipantModel(spec, deps, ready.executor);
+    model = await startParticipantModel(spec, deps, ready.executor, ready.liveMedia);
     deps.signalReady?.();
     // The latch may have tripped while this desktop was set up: its first request would only fail.
     if (deps.credits?.notStartedReason() !== undefined) notStarted = DESKTOP_CLOSED_FOR_CREDITS;

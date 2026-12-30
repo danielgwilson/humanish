@@ -55,6 +55,9 @@ export async function admitRoute<R extends ShellRoute, I extends AnalysisInput, 
     completeAutomaticAnalysis(result, finished, shell.analysis?.config, input, {
       ...(shell.analysis === undefined ? {} : { trigger: shell.analysis.trigger }),
       preferLargerOutput: shell.analysis?.preferLargerOutput === true,
+      ...(shell.analysis?.explicitModel === undefined
+        ? {}
+        : { explicitModel: shell.analysis.explicitModel }),
       ...(shell.analysisRefusal === undefined ? {} : { refusal: shell.analysisRefusal }),
     });
   const admission = await shell.admit();

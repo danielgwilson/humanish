@@ -138,6 +138,8 @@ export interface ComputerUseRunInput {
   onStream?: NonNullable<RunStudyHomes["onStream"]>;
   /** The caller's brain for each participant, in place of the study's own. */
   createProvider?: ProviderFactory;
+  /** Optional internal wrapper applied to a Gemini Live provider constructed by `startParticipantModel`. */
+  wrapProvider?: (provider: CuaProvider) => CuaProvider;
   /** Drives an app-url or local-app subject in this process, with no desktop. Needs createProvider. */
   inProcess?: InProcessDriver;
   /** Reports the plan and subject phases to onEvent; built by normalizeRunStudyOptions. */
@@ -526,6 +528,8 @@ export interface E2BDesktopDeps {
 export interface ParticipantModelDeps {
   /** The caller's createProvider with the run's config bound. Absent, the plan's brain drives. */
   createProvider?: (participant: ParticipantRef, executor: CuaExecutor) => Promise<CuaProvider>;
+  /** Optional internal wrapper applied to a Gemini Live provider constructed by `startParticipantModel`. */
+  wrapProvider?: (provider: CuaProvider) => CuaProvider;
   /** The plan's spend caps; maxUsd is each participant's own. */
   caps: ComputerUsePlan["caps"];
   /** The plan's brain: the model and, for a local agent, which signed-in CLI drives the participant. */

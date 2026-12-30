@@ -71,6 +71,11 @@ const ALLOWED: readonly { file: string; path: string; reason: string }[] = [
     reason: "the key table stops at review.analysis; resolveAutomaticAnalysis checks its keys",
   },
   {
+    file: "src/analysis/automatic-config.ts",
+    path: "review.analysis.videoAnalysis",
+    reason: "the key table stops at review.analysis; resolveAutomaticAnalysis checks its keys",
+  },
+  {
     file: "src/cli/findings.ts",
     path: "review.analysis.provider",
     reason: "the key table stops at review.analysis; resolveAutomaticAnalysis checks its keys",

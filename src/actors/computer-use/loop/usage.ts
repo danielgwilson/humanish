@@ -122,6 +122,8 @@ export class UsageLedger {
   readonly requests: ActorProviderRequest[] = [];
   /** A continuing request returned actions and has not settled yet. */
   private requestPending = false;
+  /** A streaming interaction turn returned `providerRequestPending` and has not settled yet. */
+  private turnPending = false;
   /** A request did not confirm cleanup; no further request or action is admitted. */
   cleanupUnconfirmed = false;
   /** Some usage was reported; the trace records tokenUsage only then. */
@@ -146,9 +148,11 @@ export class UsageLedger {
   constructor(private readonly provider: CuaProvider) {}
 
   record(turn: CuaTurn, kind: "interaction" | "debrief"): void {
-    if (turn.providerRequestPending === true) return;
+    const pending = turn.providerRequestPending === true;
     const interaction = kind === "interaction";
+    if (interaction) this.turnPending = pending;
     const raw = turn.usage;
+    if (pending && raw === undefined) return;
     const turns = raw?.turns === undefined ? undefined : normalizedUsageTurns(raw);
     if (interaction && (!isCompleteTurnUsage(raw) || turn.providerRequest?.usageComplete === false))
       this.sawIncompleteUsage = true;
@@ -241,6 +245,7 @@ export class UsageLedger {
     )
       this.mayHaveUnreportedUsage = true;
     this.requestPending = false;
+    this.turnPending = false;
     return settledKind;
   }
 
@@ -351,6 +356,7 @@ export class UsageLedger {
   interactionUsageIncomplete(capDeclared: boolean): boolean {
     return (
       this.requestPending ||
+      this.turnPending ||
       this.hasUnreportedUsage() ||
       this.reservations.length > 0 ||
       (capDeclared && this.sawIncompleteUsage)

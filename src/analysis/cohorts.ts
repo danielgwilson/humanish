@@ -20,8 +20,10 @@ export function cohortInputs(input: AnalysisInput): AnalysisInput[] {
     const members = new Set(streamIds);
     const evidence = input.evidence.filter((entry) => members.has(entry.streamId));
     const ids = new Set(evidence.map((entry) => entry.id));
+    const cohortVideos = input.videos?.filter((video) => members.has(video.streamId));
+    const { videos: _allVideos, ...restInput } = input;
     return {
-      ...input,
+      ...restInput,
       participants: input.participants.filter((participant) => members.has(participant.streamId)),
       coverage: {
         ...input.coverage,
@@ -31,6 +33,7 @@ export function cohortInputs(input: AnalysisInput): AnalysisInput[] {
       },
       evidence,
       images: input.images.filter((image) => ids.has(image.evidenceId)),
+      ...(cohortVideos && cohortVideos.length > 0 ? { videos: cohortVideos } : {}),
     };
   });
 }
@@ -92,4 +95,31 @@ export function checkMergedResponse(
   if (findingEvidence(checked.result).every((id) => cited.has(id))) return checked;
   const error = "analysis_validation_failed_merge_reference_invalid";
   return { ok: false, error, rejected: { error, errors: [], output: checked.result } };
+}
+
+/** Request `index` of an attempt at the start of a sentence, numbered as requestReport numbers it. */
+export function requestName(cohorts: readonly AnalysisInput[], index: number): string {
+  if (cohorts.length === 1) return "The analysis request";
+  if (index === cohorts.length)
+    return `The request that merges the ${cohorts.length} cohort reports`;
+  const total = cohorts.reduce((sum, cohort) => sum + cohort.participants.length, 0);
+  return `The request for one cohort (${cohorts[index]!.participants.length} of the ${total} participants)`;
+}
+
+/**
+ * Why a run analysed in cohorts has no report, for the attempt's warnings. Null for one request,
+ * whose error code says it all.
+ */
+export function cohortFailureWarning(
+  cohorts: readonly AnalysisInput[],
+  failed: AnalysisInput | undefined,
+  error: string,
+): string | null {
+  if (cohorts.length === 1) return null;
+  const total = cohorts.reduce((sum, cohort) => sum + cohort.participants.length, 0);
+  const which =
+    failed === undefined
+      ? `the request that merges the ${cohorts.length} cohort reports ended with ${error}`
+      : `the request for one cohort (${failed.participants.length} of the ${total} participants) ended with ${error}, so no merge request was sent`;
+  return `The participants were analysed in ${cohorts.length} cohorts, and ${which}. This attempt has no findings. Its usage counts every request sent.`;
 }

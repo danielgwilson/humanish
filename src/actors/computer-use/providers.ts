@@ -11,6 +11,7 @@ import {
   createAnthropicMessagesProvider,
 } from "./anthropic-provider.js";
 import { ANTHROPIC_EFFORTS, frameSizeReason } from "./anthropic-wire.js";
+import { DEFAULT_GEMINI_LIVE_MODEL, createGeminiLiveProvider } from "./gemini-live-provider.js";
 import { createGeminiComputerUseProvider } from "./google-provider.js";
 import {
   DEFAULT_GEMINI_CU_EFFORT,
@@ -94,6 +95,16 @@ const VENDORS = {
         throw new Error(
           "serviceTier is OpenAI Fast mode or Ultrafast mode, which Google Gemini participants do not have.",
         );
+      if (options.model === DEFAULT_GEMINI_LIVE_MODEL) {
+        return createGeminiLiveProvider({
+          apiKey: options.apiKey,
+          model: options.model,
+          ...(options.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: options.reasoningEffort }),
+          ...(options.delayFn === undefined ? {} : { delayFn: options.delayFn }),
+        }).provider;
+      }
       return createGeminiComputerUseProvider(options);
     },
   },

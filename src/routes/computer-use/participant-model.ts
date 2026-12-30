@@ -10,6 +10,8 @@ import type {
 } from "../../actors/computer-use/loop.js";
 import type { ActorConversation, ActorTokenUsage, ActorTraceItem } from "../../actors/contract.js";
 import type { CuaActorSessionOptions } from "../../actors/computer-use/actor.js";
+import { createGeminiLiveProvider } from "../../actors/computer-use/gemini-live-provider.js";
+import { DEFAULT_GEMINI_LIVE_MODEL } from "../../actors/computer-use/gemini-live-wire.js";
 import type { ParticipantProviderOptions } from "../../actors/computer-use/providers.js";
 import { startClaudeSession } from "../../actors/local-agent/claude-session.js";
 import { createLocalAgentProvider } from "../../actors/local-agent/cli.js";
@@ -29,7 +31,7 @@ import {
 } from "./self-report.js";
 import { hollowCompletion } from "../../run/judge.js";
 import type { ParticipantModelDeps, CuaRunBudget, DesktopParticipantRun } from "./types.js";
-import type { ReadyParticipantDesktop } from "./participant-desktop.js";
+import type { LiveMediaAttachment, ReadyParticipantDesktop } from "./participant-desktop.js";
 
 // Caller providers backed by a native Codex session (the local study's), with their close report.
 const closeReports = new WeakMap<CuaProvider, () => Promise<ParticipantProviderCloseResult>>();
@@ -58,6 +60,7 @@ export async function startParticipantModel(
   spec: DesktopParticipantRun,
   deps: ParticipantModelDeps,
   executor: CuaExecutor,
+  liveMedia?: LiveMediaAttachment,
 ): Promise<ParticipantModel> {
   const { env, brain } = deps;
   if (deps.createProvider) {
@@ -67,6 +70,35 @@ export async function startParticipantModel(
       count: deps.participantCount,
     };
     return { provider: await deps.createProvider(participant, executor) };
+  }
+  if (
+    brain.kind === "provider-key" &&
+    brain.vendor === "google" &&
+    pricedModel(brain) === DEFAULT_GEMINI_LIVE_MODEL &&
+    (liveMedia !== undefined || deps.wrapProvider !== undefined)
+  ) {
+    const liveHandle = createGeminiLiveProvider({
+      apiKey: deps.participantApiKey,
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      ...(spec.planned.limits.reasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: spec.planned.limits.reasoningEffort }),
+      ...(liveMedia === undefined
+        ? {}
+        : {
+            recorder: liveMedia.session.recorder,
+            clockOriginMs: liveMedia.session.clockOriginMs,
+            getLatestFrameB64: liveMedia.session.getLatestJpegB64,
+            refreshFrameB64: () => liveMedia.session.captureFreshJpegB64(),
+            captureZoomCropNorm1000: liveMedia.session.captureZoomCropNorm1000,
+            viewportWidth: liveMedia.width,
+            viewportHeight: liveMedia.height,
+          }),
+      scrubText: deps.scrubKnownValues,
+    });
+    return {
+      provider: deps.wrapProvider ? deps.wrapProvider(liveHandle.provider) : liveHandle.provider,
+    };
   }
   const localAgent = brain.kind === "local-agent" ? brain.agent : undefined;
   if (localAgent === "codex") {

@@ -5,10 +5,10 @@
 // analysis (`--analyze`), and prints a plain-English summary.
 
 import { randomBytes } from "node:crypto";
-import { stat } from "node:fs/promises";
 import path from "node:path";
 import { Command } from "commander";
 
+import { DEFAULT_GEMINI_LIVE_MODEL } from "../../actors/computer-use/gemini-live-wire.js";
 import type { CuaProvider } from "../../actors/computer-use/loop.js";
 import { PARTICIPANT_VENDORS } from "../../actors/computer-use/providers.js";
 import { redactText } from "../../evidence/redaction.js";
@@ -17,8 +17,6 @@ import { registerRunShutdownCleanup } from "../../run/active-runs.js";
 import { loadRunBundle } from "../../run/locate.js";
 import { estimateActorCost } from "../../run/pricing.js";
 import { runStudyWith } from "../../run-study.js";
-import { PERSONA_ID_PATTERN, resolveCommittedPersonasForCwd } from "../../study/persona-resolve.js";
-import { STUDY_SCHEMA, type StudyConfig } from "../../study/types.js";
 import { findLocalBrowser } from "../../substrates/local-cdp/browser.js";
 import { validateLocalCdpEntryUrlAsync } from "../../substrates/local-cdp/trust.js";
 import { verifyRun, type VerifyResult } from "../../verify/verify.js";
@@ -30,6 +28,8 @@ import {
   cleanupEmptyQuickRunWrapper,
   prepareQuickRunCacheDir,
   pruneRetainedQuickRuns,
+  resolveQuickRunMediaArtifacts,
+  type QuickRunMediaArtifacts,
 } from "../quick-run-cache.js";
 import {
   QUICK_RUN_SCHEMA,
@@ -49,7 +49,11 @@ import {
   DEFAULT_MISSION,
   DEFAULT_TIMEOUT_SEC,
   MAX_TURNS_CEILING,
+  buildQuickStudyConfig,
+  filterQuickStudyWarnings,
   parseQuickRunInput,
+  resolveQuickPersona,
+  scrubAnalysisSummary,
   type ParsedQuickRunInput,
   type QuickRunOptions,
 } from "../quick-run-url.js";
@@ -61,67 +65,6 @@ function mintQuickRunId(): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19) + "Z";
   const suffix = randomBytes(3).toString("hex");
   return `quick-${stamp}-${suffix}`;
-}
-
-async function hasPersonasDirectory(cwd: string): Promise<boolean> {
-  for (const rel of [
-    path.join("humanish", "personas"),
-    path.join(".humanish", "local", "personas"),
-  ]) {
-    const info = await stat(path.join(cwd, rel)).catch(() => null);
-    if (info?.isDirectory()) return true;
-  }
-  return false;
-}
-
-async function resolveQuickPersona(
-  cwd: string,
-  rawPersona: string | undefined,
-): Promise<{
-  readonly label?: string;
-  readonly promptContext?: string;
-  readonly warning?: string;
-}> {
-  const trimmed = rawPersona?.trim();
-  if (!trimmed) return {};
-  if (PERSONA_ID_PATTERN.test(trimmed)) {
-    try {
-      const resolved = await resolveCommittedPersonasForCwd(cwd, [trimmed], { required: false });
-      const found = resolved.personas.get(trimmed);
-      if (found !== undefined) {
-        const parts = [`Persona: ${found.name} (${found.id}).`];
-        if (found.background) parts.push(found.background);
-        return { label: found.id, promptContext: parts.join("\n") };
-      }
-    } catch {
-      // Fall back to inline persona framing when cwd has no readable persona directory.
-    }
-    if (await hasPersonasDirectory(cwd)) {
-      return {
-        label: trimmed,
-        promptContext: `Persona: ${trimmed}. Approach the app with this perspective and expectations.`,
-        warning: `Persona id "${trimmed}" was not found under humanish/personas/; using it as an inline persona description.`,
-      };
-    }
-  }
-  return {
-    label: trimmed,
-    promptContext: `Persona: ${trimmed}. Approach the app with this perspective and expectations.`,
-  };
-}
-
-function buildQuickInstructions(
-  displayUrl: string,
-  mission: string,
-  personaContext: string | undefined,
-): string {
-  return [
-    `You are testing the web app at ${displayUrl} as a candid first-time user.`,
-    ...(personaContext === undefined ? [] : [personaContext]),
-    `Mission: ${mission}`,
-    "Verify every action visually on screen before assuming it worked. If a button or control appears unresponsive, notice it explicitly and try a natural workaround (such as pressing Enter) to see whether the feature works another way.",
-    "When finished, stop and give a concise plain-English summary of what worked, every bug or friction point observed, and any workaround you used.",
-  ].join("\n");
 }
 
 function createStandardProvider(brain: SelectedQuickBrain): CuaProvider {
@@ -165,65 +108,46 @@ function failQuickRun(
   io.setExitCode(2);
 }
 
-function buildQuickStudyConfig(
-  input: ParsedQuickRunInput,
-  brain: SelectedQuickBrain,
-  personaContext: string | undefined,
-  participantTimeoutMs: number,
-): StudyConfig {
-  const scrub = (text: string) =>
-    scrubQuickRunText(text, input.navigationUrl, input.displayUrl, input.rawUrl);
-  const safePersona = personaContext === undefined ? undefined : scrub(personaContext);
-  return {
-    schema: STUDY_SCHEMA,
-    id: "quick-run",
-    route: "computer-use",
-    subject: { source: "app-url", appUrl: input.navigationUrl },
-    execution: {
-      target: "local-cdp",
-      timeoutMs: participantTimeoutMs,
-      pointer: input.paced ? "glide" : "jump",
-      desktop: { resolution: [1440, 900] },
-    },
-    actor: {
-      type: "computer-use",
-      provider: brain.vendor,
-      model: brain.model,
-      reasoningEffort: brain.effort,
-      mission: buildQuickInstructions(input.displayUrl, scrub(input.mission), safePersona),
-    },
-    caps: { maxUsd: input.maxUsd },
-    policies: input.loopback ? {} : { allowPublicTargets: true },
-    review: { analysis: false },
-  };
-}
-
-/** Drop study-manifest boilerplate warnings that do not apply to ephemeral quick-runs. */
-function filterQuickStudyWarnings(warnings: readonly string[]): string[] {
-  return warnings.filter(
-    (warning) =>
-      !warning.includes("study show quick-run") &&
-      !warning.includes("policies.redactScreenshots") &&
-      !warning.includes("gitignored .humanish/") &&
-      !warning.includes("Observer renders verified local evidence artifacts") &&
-      !warning.includes("Before filing public feedback"),
-  );
-}
-
-/** Scrub full navigation URLs and secrets out of nested analysis diagnostics. */
-function scrubAnalysisSummary(
-  summary: QuickRunAnalysisSummary | undefined,
-  input: ParsedQuickRunInput,
-): QuickRunAnalysisSummary | undefined {
-  if (summary === undefined) return undefined;
-  const scrub = (text: string) =>
-    scrubQuickRunText(text, input.navigationUrl, input.displayUrl, input.rawUrl);
-  return {
-    ...summary,
-    ...(summary.headlines === undefined ? {} : { headlines: summary.headlines.map(scrub) }),
-    ...(summary.warnings === undefined ? {} : { warnings: summary.warnings.map(scrub) }),
-    ...(summary.error === undefined ? {} : { error: scrub(summary.error) }),
-  };
+async function collectQuickRunBundleStats(args: {
+  readonly cacheDir: string;
+  readonly runId: string;
+  readonly bundleDir: string;
+  readonly brain: SelectedQuickBrain;
+  readonly wrapped: ReturnType<typeof wrapQuickProvider> | undefined;
+  readonly studyWarnings: readonly string[];
+}) {
+  const loaded = await loadRunBundle(args.cacheDir, args.runId).catch(() => null);
+  const stream = loaded?.bundle.streams[0];
+  const trace = stream?.actor;
+  const { summary, findings } = extractClosingSummary(trace);
+  const traceSteps = (trace?.items ?? []).filter((item) => item.kind === "ui_action").length;
+  const steps = traceSteps > 0 ? traceSteps : (args.wrapped?.getActionCount() ?? 0);
+  const participantUsageComplete =
+    (args.wrapped === undefined
+      ? true
+      : args.wrapped.isUsageComplete() && !args.wrapped.provider.interactionUsageIncomplete) &&
+    trace?.interactionUsageIncomplete !== true &&
+    trace?.debrief?.usageReported !== false &&
+    loaded?.bundle.cost?.fullyEstimated !== false;
+  const participantCostUsd = !participantUsageComplete
+    ? null
+    : trace?.estimatedCost !== undefined
+      ? trace.estimatedCost.estimatedCostUsd
+      : args.wrapped === undefined
+        ? null
+        : estimateActorCost(args.wrapped.getUsage(), args.brain.model).estimatedCostUsd;
+  const media: QuickRunMediaArtifacts =
+    loaded === null
+      ? {}
+      : await resolveQuickRunMediaArtifacts({
+          bundleDir: args.bundleDir,
+          participantId: stream?.id ?? "participant-1",
+          ...(stream?.recording?.path === undefined
+            ? {}
+            : { recordingRelPath: stream.recording.path }),
+          warnings: args.studyWarnings,
+        });
+  return { loaded, trace, summary, findings, steps, participantCostUsd, media };
 }
 
 /**
@@ -299,6 +223,7 @@ function assembleQuickRunResult(args: {
   readonly summary: string;
   readonly findings: string[];
   readonly warnings: string[];
+  readonly media: QuickRunMediaArtifacts;
   readonly verify: VerifyResult;
   readonly analysisSummary?: QuickRunAnalysisSummary;
   readonly interrupted: boolean;
@@ -341,6 +266,10 @@ function assembleQuickRunResult(args: {
     ...(args.summary ? { summary: scrub(args.summary) } : {}),
     findings: args.findings.map(scrub),
     ...(args.warnings.length > 0 ? { warnings: args.warnings } : {}),
+    ...(args.media.recordingPath === undefined ? {} : { recordingPath: args.media.recordingPath }),
+    ...(args.media.audioPath === undefined ? {} : { audioPath: args.media.audioPath }),
+    ...(args.media.ffmpegMissing ? { ffmpegMissing: true } : {}),
+    ...(args.media.audioHint === undefined ? {} : { audioHint: scrub(args.media.audioHint) }),
     cacheDir: args.cacheDir,
     ...(args.bundleDir === undefined ? {} : { bundleDir: args.bundleDir }),
     ...(args.observerPath === undefined ? {} : { observerPath: args.observerPath }),
@@ -351,6 +280,53 @@ function assembleQuickRunResult(args: {
     },
     ...(args.analysisSummary === undefined ? {} : { analysis: args.analysisSummary }),
     ...(error === undefined ? {} : { error }),
+  };
+}
+
+function createQuickStudyProviderBinding(args: {
+  readonly brain: SelectedQuickBrain;
+  readonly maxTurns?: number;
+  readonly wallStartMs: number;
+  readonly log: (line: string) => void;
+  readonly createProvider?: (brain: SelectedQuickBrain) => CuaProvider;
+}): {
+  readonly studyOptions:
+    | { readonly wrapProvider: (base: CuaProvider) => CuaProvider }
+    | { readonly createProvider: () => Promise<CuaProvider> };
+  readonly getWrapped: () => ReturnType<typeof wrapQuickProvider> | undefined;
+} {
+  const wrapOpts = {
+    ...(args.maxTurns === undefined ? {} : { maxTurns: args.maxTurns }),
+    onStep: (step: number, actions: readonly string[], note?: string) => {
+      const elapsed = ((Date.now() - args.wallStartMs) / 1000).toFixed(1);
+      args.log(
+        `  [turn ${step} @${elapsed}s] ${actions.length > 0 ? actions.join(", ") : (note ?? "done")}`,
+      );
+    },
+  };
+  let wrapped: ReturnType<typeof wrapQuickProvider> | undefined;
+  if (
+    args.createProvider === undefined &&
+    args.brain.vendor === "google" &&
+    args.brain.model === DEFAULT_GEMINI_LIVE_MODEL
+  ) {
+    return {
+      studyOptions: {
+        wrapProvider: (base) => {
+          wrapped = wrapQuickProvider(base, wrapOpts);
+          return wrapped.provider;
+        },
+      },
+      getWrapped: () => wrapped,
+    };
+  }
+  wrapped = wrapQuickProvider(
+    args.createProvider ? args.createProvider(args.brain) : createStandardProvider(args.brain),
+    wrapOpts,
+  );
+  return {
+    studyOptions: { createProvider: async () => wrapped!.provider },
+    getWrapped: () => wrapped,
   };
 }
 
@@ -384,7 +360,6 @@ async function runQuickSession(args: {
     log,
     createProvider,
   } = args;
-  const elapsedLabel = () => `${((Date.now() - wallStartMs) / 1000).toFixed(1)}s`;
   const sessionAbort = new AbortController();
   let signalInterrupted = false;
   const markSignalInterrupted = () => {
@@ -397,13 +372,12 @@ async function runQuickSession(args: {
   let releasePostRunSignals: (() => void) | undefined;
 
   try {
-    const baseProvider = createProvider ? createProvider(brain) : createStandardProvider(brain);
-    const wrapped = wrapQuickProvider(baseProvider, {
+    const binding = createQuickStudyProviderBinding({
+      brain,
       ...(input.turns === undefined ? {} : { maxTurns: input.turns }),
-      onStep: (step, actions, note) => {
-        const desc = actions.length > 0 ? actions.join(", ") : (note ?? "done");
-        log(`  [turn ${step} @${elapsedLabel()}] ${desc}`);
-      },
+      wallStartMs,
+      log,
+      ...(createProvider === undefined ? {} : { createProvider }),
     });
     const studyConfig = buildQuickStudyConfig(
       input,
@@ -417,7 +391,7 @@ async function runQuickSession(args: {
       dryRun: false,
       open: false,
       env: { ...process.env, [brain.keyName]: brain.apiKey },
-      createProvider: async () => wrapped.provider,
+      ...binding.studyOptions,
     });
     if (outcome.route !== "computer-use") {
       throw new Error(`Unexpected study route: ${outcome.route}`);
@@ -425,22 +399,15 @@ async function runQuickSession(args: {
     releasePostRunSignals = handOverToAbortSignals(markSignalInterrupted);
 
     const bundleDir = path.join(cacheDir, ".humanish", "runs", runId);
-    const loaded = await loadRunBundle(cacheDir, runId).catch(() => null);
-    const trace = loaded?.bundle.streams[0]?.actor;
-    const { summary, findings } = extractClosingSummary(trace);
-    const traceSteps = (trace?.items ?? []).filter((item) => item.kind === "ui_action").length;
-    const steps = traceSteps > 0 ? traceSteps : wrapped.getActionCount();
-    const participantUsageComplete =
-      wrapped.isUsageComplete() &&
-      !wrapped.provider.interactionUsageIncomplete &&
-      trace?.interactionUsageIncomplete !== true &&
-      trace?.debrief?.usageReported !== false &&
-      loaded?.bundle.cost?.fullyEstimated !== false;
-    const participantCostUsd = !participantUsageComplete
-      ? null
-      : trace?.estimatedCost !== undefined
-        ? trace.estimatedCost.estimatedCostUsd
-        : estimateActorCost(wrapped.getUsage(), brain.model).estimatedCostUsd;
+    const { loaded, trace, summary, findings, steps, participantCostUsd, media } =
+      await collectQuickRunBundleStats({
+        cacheDir,
+        runId,
+        bundleDir,
+        brain,
+        wrapped: binding.getWrapped(),
+        studyWarnings: outcome.result.warnings,
+      });
 
     const verify = await verifyRun(cacheDir, runId);
     const preAnalysisInterrupted =
@@ -465,7 +432,9 @@ async function runQuickSession(args: {
 
     const rawWarnings: string[] = [
       ...(persona.warning === undefined ? [] : [persona.warning]),
-      ...filterQuickStudyWarnings(outcome.result.warnings),
+      ...filterQuickStudyWarnings(outcome.result.warnings).filter(
+        (w) => media.audioHint === undefined || !w.startsWith("Saved spoken audio to "),
+      ),
       ...(analysisSummary?.warnings ?? []),
     ];
     const observerPath = await resolveFinalQuickObserverPath({
@@ -499,6 +468,7 @@ async function runQuickSession(args: {
       summary,
       findings,
       warnings,
+      media,
       verify,
       ...(analysisSummary === undefined ? {} : { analysisSummary }),
       interrupted: preAnalysisInterrupted || signalInterrupted || sessionAbort.signal.aborted,
@@ -548,6 +518,7 @@ async function preflightQuickRun(
     ...(options.provider === undefined ? {} : { provider: options.provider }),
     ...(options.model === undefined ? {} : { model: options.model }),
     ...(input.effort === undefined ? {} : { effort: input.effort }),
+    ...(options.voice === undefined ? {} : { voice: options.voice }),
   });
   if (!selected.ok) return { ok: false, code: selected.code, message: selected.message };
 
@@ -677,7 +648,7 @@ export async function executeQuickRun(
     );
   }
   log(
-    `humanish quick-run: ${input.displayUrl} | ${brain.model} (${brain.keyName} from ${brain.keySource}) | ${input.inputMode}${input.turns === undefined ? "" : ` | max ${input.turns} turns`}`,
+    `humanish quick-run: ${input.displayUrl} | ${brain.model}${brain.voice ? " (voice)" : ""} (${brain.keyName} from ${brain.keySource}) | ${input.inputMode}${input.turns === undefined ? "" : ` | max ${input.turns} turns`}`,
   );
   log(`browser: ${browser.familyLabel} (${browser.source}) | cache: ${cacheDir}`);
 
@@ -733,6 +704,10 @@ export function registerQuickCommand(parent: Command, io: CliIo): Command {
     .option("--persona <persona>", "Optional persona id (from humanish/personas/) or description.")
     .option("--turns <n>", `Maximum model turns before stopping (1-${MAX_TURNS_CEILING}).`)
     .option("--analyze", "Run post-run analysis on the quick-run bundle using the active key.")
+    .option(
+      "--voice",
+      "Run with spoken think-aloud audio using Gemini Live (gemini-live-1) and record video+audio MP4 (or think-aloud.wav if ffmpeg is missing).",
+    )
     .option(
       "--instant",
       "Disable paced human pointer glide for faster mouse jumps between targets.",

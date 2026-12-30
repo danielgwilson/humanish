@@ -177,6 +177,7 @@ export function planBase(
     readonly analysis?: {
       readonly config?: PlannedAnalysis["config"] | undefined;
       readonly preferLargerOutput?: boolean | undefined;
+      readonly explicitModel?: string | undefined;
     };
   },
 ): Base {
@@ -196,6 +197,9 @@ export function planBase(
             config: analysis,
             trigger: config.review?.analysis === undefined ? "default" : "explicit",
             preferLargerOutput: input.analysis?.preferLargerOutput === true,
+            ...(input.analysis?.explicitModel === undefined
+              ? {}
+              : { explicitModel: input.analysis.explicitModel }),
           },
         }),
     requirements: [],

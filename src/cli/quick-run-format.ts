@@ -59,6 +59,7 @@ export interface QuickRunResult {
     readonly effort: ReasoningEffort;
     readonly keyName: string;
     readonly keySource: string;
+    readonly voice?: boolean;
   };
   readonly inputMode: "paced" | "instant";
   readonly wallTimeSec: number;
@@ -69,6 +70,10 @@ export interface QuickRunResult {
   readonly summary?: string;
   readonly findings: string[];
   readonly warnings?: string[];
+  readonly recordingPath?: string;
+  readonly audioPath?: string;
+  readonly ffmpegMissing?: boolean;
+  readonly audioHint?: string;
   readonly cacheDir?: string;
   readonly bundleDir?: string;
   readonly observerPath?: string;
@@ -159,13 +164,17 @@ export function formatQuickRunHuman(result: QuickRunResult): string {
   }
 
   if (result.brain) {
-    lines.push(
-      `brain:    ${result.brain.model} (${result.brain.vendor}, ${result.inputMode}) via ${result.brain.keyName}`,
-    );
+    const modeLabel = result.brain.voice
+      ? `${result.brain.vendor}, voice, ${result.inputMode}`
+      : `${result.brain.vendor}, ${result.inputMode}`;
+    lines.push(`brain:    ${result.brain.model} (${modeLabel}) via ${result.brain.keyName}`);
   }
   lines.push(`target:   ${result.url}`);
   if (result.persona) lines.push(`persona:  ${result.persona}`);
   if (result.outcome) lines.push(`outcome:  ${result.outcome}`);
+  if (result.recordingPath) lines.push(`video:    ${result.recordingPath}`);
+  if (result.audioPath) lines.push(`audio:    ${result.audioPath}`);
+  if (result.audioHint) lines.push(`hint:     ${result.audioHint}`);
 
   if (result.findings.length > 0) {
     lines.push("");
@@ -242,8 +251,13 @@ export function wrapQuickProvider(
   let turnCount = 0;
   let actionCount = 0;
   let usageComplete = true;
+  let pendingUsage = false;
 
-  const recordUsage = (u: CuaTurn["usage"]) => {
+  const recordUsage = (turn: CuaTurn) => {
+    const pending = turn.providerRequestPending === true;
+    const u = turn.usage;
+    if (pending) pendingUsage = true;
+    if (pending && u === undefined) return;
     if (
       !u ||
       typeof u.input !== "number" ||
@@ -254,6 +268,7 @@ export function wrapQuickProvider(
       usageComplete = false;
       return;
     }
+    if (!pending) pendingUsage = false;
     usage.input = (usage.input ?? 0) + u.input;
     usage.output = (usage.output ?? 0) + u.output;
     if (u.cachedInput !== undefined) {
@@ -271,7 +286,7 @@ export function wrapQuickProvider(
     turnCount += 1;
     try {
       const turn = await invoke();
-      recordUsage(turn.usage);
+      recordUsage(turn);
       return turn;
     } catch (error) {
       usageComplete = false;
@@ -319,7 +334,7 @@ export function wrapQuickProvider(
   return {
     provider,
     getUsage: () => ({ ...usage }),
-    isUsageComplete: () => usageComplete,
+    isUsageComplete: () => usageComplete && !pendingUsage,
     getActionCount: () => actionCount,
   };
 }

@@ -31,6 +31,7 @@ import {
 import { readBoundedFile, readBoundedFileResult } from "../run/evidence-files.js";
 import { analysisCohortCount, analysisCohorts, EVIDENCE_LIMITS } from "./analysis-limits.js";
 import { parseAnalysisSource, readParticipantTraces, runFileTooLarge } from "./source.js";
+import { discoverRunVideos } from "./video.js";
 
 export { EVIDENCE_LIMITS };
 // A second guard for direct callers. The analysis service already requires every stream to be in
@@ -59,6 +60,7 @@ export async function captureEvidence(
   prepared: PreparedRunArtifactPaths,
   bundleBytes: Buffer,
   requested: EvidenceLimits = {},
+  options: { readonly includeVideos?: boolean } = {},
 ): Promise<AnalysisInput> {
   const limits: Record<keyof typeof EVIDENCE_LIMITS, number> = { ...EVIDENCE_LIMITS, ...requested };
   for (const key of Object.keys(EVIDENCE_LIMITS) as Array<keyof typeof EVIDENCE_LIMITS>) {
@@ -147,16 +149,22 @@ export async function captureEvidence(
     packings.push(...cohortPackings);
   }
   packEvidence(selected, packings, textByEntry, evidence, images);
+  const includedStreamIds = selected.map((sources) => sources.stream.id);
+  const videoOmissions = new Set<string>();
+  const videos =
+    options.includeVideos === false
+      ? []
+      : await discoverRunVideos(prepared, bundle, includedStreamIds, videoOmissions);
   const omittedStreamIds = bundle.streams.slice(limits.participants).map((stream) => stream.id);
   const coverage = {
-    includedStreamIds: selected.map((sources) => sources.stream.id),
+    includedStreamIds,
     omittedStreamIds,
     evidenceCount: evidence.length,
     captureCount: images.length,
     complete: omittedStreamIds.length === 0 && omissions.size === 0,
     omissions: [...omissions],
   };
-  const result = {
+  const result: AnalysisInput = {
     captureVersion,
     runId: bundle.runId,
     sourceRunSha256: sha256(bundleBytes),
@@ -165,6 +173,8 @@ export async function captureEvidence(
     coverage,
     evidence,
     images,
+    ...(videos.length > 0 ? { videos } : {}),
+    ...(videoOmissions.size > 0 ? { videoOmissions: [...videoOmissions] } : {}),
   };
   result.inputDigest = digestAnalysisInput(result);
   validateAnalysisInputMetadata(result);

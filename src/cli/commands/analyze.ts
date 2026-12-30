@@ -82,7 +82,7 @@ export function registerAnalyzeCommand(parent: Command, io: CliIo): void {
     .option("--cwd <path>", CWD_OPTION_DESCRIPTION, ".")
     .option(
       "--provider <name>",
-      "Analyst: openai, gemini (sends evidence and captures to Google), anthropic (sends evidence and captures to Anthropic), or restricted codex account. When omitted with no --model, selects from whichever API key is present.",
+      "Analyst: openai, gemini (or google; sends evidence and captures to Google), anthropic (sends evidence and captures to Anthropic), or restricted codex account. When omitted with no --model, selects from whichever API key is present.",
     )
     .option(
       "--max-cost <usd>",
@@ -108,6 +108,14 @@ export function registerAnalyzeCommand(parent: Command, io: CliIo): void {
     .option(
       "--max-output-tokens <n>",
       "OpenAI, Gemini or Anthropic response-token limit including reasoning, 256–32768. Omit for a limit sized to the participants and effort. Unsupported for Codex.",
+    )
+    .option(
+      "--video-analysis",
+      "Use native MP4 video and audio analysis when a participant recording is present (sends evidence to Google gemini-helium when a Gemini key is available and --provider is omitted, or uses OpenAI gpt-6.3-astra video_read with --provider openai).",
+    )
+    .option(
+      "--no-video-analysis",
+      "Disable native MP4 video analysis and analyze discrete screenshots and transcript entries only.",
     )
     .option(
       "--dry-run",
@@ -197,6 +205,7 @@ async function selectAnalyzeProvider(
     reasoningEffort?: string;
     dryRun?: boolean;
   },
+  explicitVideoAnalysis?: boolean,
 ): Promise<{
   readonly chosenProvider: string | undefined;
   readonly chosenModel: string | undefined;
@@ -211,18 +220,51 @@ async function selectAnalyzeProvider(
   const autoSelectionEligible = options.provider === undefined && options.model === undefined;
 
   if (autoSelectionEligible && hasValidProviderIndependentOptions(options)) {
+    const preferGeminiVideo = (
+      names: ReadonlySet<string>,
+    ): AutoSelectedAnalysisProvider | undefined => {
+      if (explicitVideoAnalysis === true) {
+        if (names.has("GEMINI_API_KEY")) {
+          return {
+            provider: "gemini",
+            model: DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL,
+            keyName: "GEMINI_API_KEY",
+          };
+        }
+        if (names.has("GOOGLE_API_KEY")) {
+          return {
+            provider: "gemini",
+            model: DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL,
+            keyName: "GOOGLE_API_KEY",
+          };
+        }
+      }
+      return autoSelectAnalysisProviderFromNames(names);
+    };
     if (options.dryRun === true) {
       // Check key availability by name only (no values loaded, no keyDiscovery call, no `gh` spawn)
       // so dry-run estimates match the vendor live analysis will select.
       const availableNames = await listAvailableModelKeyNames(options.cwd, process.env);
-      autoSelected = autoSelectAnalysisProviderFromNames(availableNames);
+      autoSelected = preferGeminiVideo(availableNames);
     } else {
       // Discover stored model keys first so a saved OPENAI_API_KEY takes precedence over an ambient
       // GOOGLE_API_KEY or ANTHROPIC_API_KEY set for another tool, while single-key Gemini or
-      // Anthropic setups still auto-select cleanly.
+      // Anthropic setups still auto-select cleanly (and explicit --video-analysis prefers Gemini).
       await discoverCliKeys({ io, cwd: options.cwd, only: MODEL_API_KEYS });
       keysDiscovered = true;
-      autoSelected = autoSelectAnalysisProvider(process.env);
+      const present = new Set<string>();
+      for (const name of [
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "ANTHROPIC_API_KEY",
+      ]) {
+        if ((process.env[name]?.trim() ?? "") !== "") present.add(name);
+      }
+      autoSelected =
+        explicitVideoAnalysis === true
+          ? preferGeminiVideo(present)
+          : autoSelectAnalysisProvider(process.env);
     }
     if (autoSelected !== undefined && autoSelected.provider !== "openai") {
       chosenProvider = autoSelected.provider;
@@ -250,14 +292,16 @@ async function handleAnalyze(
     timeoutMs: string;
     maxOutputTokens?: string;
     reasoningEffort?: string;
+    videoAnalysis?: boolean;
     dryRun?: boolean;
     rerun?: boolean;
   },
   command: Command,
 ): Promise<void> {
+  const videoAnalysisSource = command.getOptionValueSource("videoAnalysis");
+  const explicitVideoAnalysis = videoAnalysisSource === "cli" ? options.videoAnalysis : undefined;
   const { chosenProvider, chosenModel, keysDiscovered, autoSelected, autoSelectionEligible } =
-    await selectAnalyzeProvider(io, options);
-
+    await selectAnalyzeProvider(io, options, explicitVideoAnalysis);
   const selected = resolveAutomaticAnalysis({
     ...(chosenProvider === undefined ? {} : { provider: chosenProvider }),
     ...(chosenModel === undefined ? {} : { model: chosenModel }),
@@ -270,6 +314,7 @@ async function handleAnalyze(
       ? {}
       : { maxOutputTokens: Number(options.maxOutputTokens) }),
     ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+    ...(explicitVideoAnalysis === undefined ? {} : { videoAnalysis: explicitVideoAnalysis }),
   });
   if (!selected.ok || !selected.config) {
     const refusal = await dryRunBundleRefusal(
@@ -318,6 +363,18 @@ async function handleAnalyze(
       {
         config: selected.config,
         preferLargerOutput: selected.preferLargerOutput === true,
+        videoAnalysisAutoTier: {
+          ...(options.provider !== undefined
+            ? { explicitProvider: options.provider }
+            : autoSelected !== undefined
+              ? { explicitProvider: autoSelected.provider }
+              : {}),
+          ...(options.model === undefined ? {} : { explicitModel: options.model }),
+          ...(options.reasoningEffort === undefined
+            ? {}
+            : { explicitEffort: options.reasoningEffort }),
+          ...(explicitVideoAnalysis === undefined ? {} : { videoAnalysis: explicitVideoAnalysis }),
+        },
         ...(options.dryRun === undefined ? {} : { dryRun: options.dryRun }),
         ...(options.rerun === undefined ? {} : { rerun: options.rerun }),
       },

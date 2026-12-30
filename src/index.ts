@@ -42,6 +42,26 @@ export { createAnthropicMessagesProvider } from "./actors/computer-use/anthropic
 export type { AnthropicMessagesProviderOptions } from "./actors/computer-use/anthropic-provider.js";
 export { createGeminiComputerUseProvider } from "./actors/computer-use/google-provider.js";
 export type { GeminiComputerUseProviderOptions } from "./actors/computer-use/google-provider.js";
+export { createGeminiLiveProvider } from "./actors/computer-use/gemini-live-provider.js";
+export type {
+  GeminiLiveMetrics,
+  GeminiLiveProviderHandle,
+  GeminiLiveProviderOptions,
+  LiveTranscriptEntry,
+} from "./actors/computer-use/gemini-live-provider.js";
+export { SyncPcmRecorder } from "./substrates/local-cdp/pcm-wav.js";
+export type { WavSummary } from "./substrates/local-cdp/pcm-wav.js";
+export {
+  hasFfmpeg,
+  muxVideoAudio,
+  startLocalCdpMediaSession,
+} from "./substrates/local-cdp/media.js";
+export type {
+  LocalCdpMediaFinalizeResult,
+  LocalCdpMediaSession,
+  LocalCdpMediaSessionOptions,
+  MuxVideoAudioResult,
+} from "./substrates/local-cdp/media.js";
 export { ComputerUseAdmissionLimitError } from "./actors/computer-use/admission-limit.js";
 export { defaultRedactionHooks } from "./evidence/redaction.js";
 export type { RedactionHooks } from "./evidence/redaction.js";
