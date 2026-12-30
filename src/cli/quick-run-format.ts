@@ -366,8 +366,10 @@ export function scrubQuickRunText(
   rawUrl?: string,
 ): string {
   let cleaned = text;
-  if (navigationUrl !== undefined && displayUrl !== undefined && navigationUrl !== displayUrl) {
-    cleaned = cleaned.split(navigationUrl).join(displayUrl);
+  if (navigationUrl !== undefined && displayUrl !== undefined) {
+    if (navigationUrl !== displayUrl) {
+      cleaned = cleaned.split(navigationUrl).join(displayUrl);
+    }
     try {
       const parsed = new URL(navigationUrl);
       const originPattern = parsed.origin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -380,22 +382,19 @@ export function scrubQuickRunText(
     }
   }
   const trimmedRaw = rawUrl?.trim();
-  if (
-    trimmedRaw &&
-    displayUrl !== undefined &&
-    trimmedRaw !== displayUrl &&
-    /[?#@]/.test(trimmedRaw)
-  ) {
-    const escapedRaw = trimmedRaw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    cleaned = cleaned.replace(new RegExp(`(?<![A-Za-z0-9:/._@-])${escapedRaw}`, "g"), displayUrl);
+  if (trimmedRaw && displayUrl !== undefined) {
+    if (trimmedRaw !== displayUrl && /[?#@]/.test(trimmedRaw)) {
+      const escapedRaw = trimmedRaw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      cleaned = cleaned.replace(
+        new RegExp(`(?<![A-Za-z0-9:/._@-])${escapedRaw}`, "g"),
+        () => displayUrl,
+      );
+    }
     const shortMatch = /^((?:localhost|127\.0\.0\.1|\[::1\])?:\d{2,5})/i.exec(trimmedRaw);
     if (shortMatch !== null) {
       const authorityPattern = shortMatch[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       cleaned = cleaned.replace(
-        new RegExp(
-          `(?<![A-Za-z0-9:/._@-])(${authorityPattern}[^\\s"'<>?#)]*)[?#][^\\s"'<>)]*`,
-          "gi",
-        ),
+        new RegExp(`(${authorityPattern}[^\\s"'<>?#)]*)[?#][^\\s"'<>)]*`, "gi"),
         "$1",
       );
     }

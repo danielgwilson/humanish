@@ -89,6 +89,23 @@ describe("quick-run URL scrubbing and error precedence", () => {
         "localhost:3000/login?k=1",
       ),
     ).toBe("Open http://localhost:3000/login and http://localhost:3000/login");
+    // Clean shorthand target still strips query variants, and literal $&/$$ in paths never expand.
+    expect(
+      scrubQuickRunText(
+        "Open :3000/login?k=abc123#top and localhost:3000/login?k=abc123",
+        "http://localhost:3000/login",
+        "http://localhost:3000/login",
+        ":3000/login",
+      ),
+    ).toBe("Open :3000/login and localhost:3000/login");
+    expect(
+      scrubQuickRunText(
+        "Open :3000/prices/$$/a$&b?k=xyz9",
+        "http://localhost:3000/prices/$$/a$&b?k=xyz9",
+        "http://localhost:3000/prices/$$/a$&b",
+        ":3000/prices/$$/a$&b?k=xyz9",
+      ),
+    ).toBe("Open http://localhost:3000/prices/$$/a$&b");
 
     // Confirmed signal interruption takes precedence over secondary shutdown outcome errors.
     expect(
