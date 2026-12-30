@@ -149,6 +149,7 @@ function analysesNoun(requests: number): string {
 const BILLED_BY: Readonly<Record<AnalysisProviderName, string>> = {
   openai: "OpenAI API key",
   gemini: "Gemini API key",
+  anthropic: "Anthropic API key",
   codex: "Codex account",
 };
 

@@ -435,6 +435,7 @@ const ANALYSIS_REASON_TEXT: Readonly<Record<string, string>> = {
   AUTOMATIC_ANALYSIS_DRY_RUN: "skipped for dry runs",
   AUTOMATIC_ANALYSIS_KEY_MISSING: "skipped because OPENAI_API_KEY is not set",
   AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING: `skipped because ${analysisKeyNames("gemini").join(" and ")} are not set`,
+  AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING: `skipped because ${analysisKeyNames("anthropic").join(" and ")} is not set`,
   AUTOMATIC_ANALYSIS_NO_PARTICIPANT_EVIDENCE: "skipped because no participant left evidence",
   AUTOMATIC_ANALYSIS_ACTOR_CANCELLED:
     "skipped because the run stopped before its participants finished",

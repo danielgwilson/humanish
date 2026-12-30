@@ -606,6 +606,18 @@ async function analysisCheck(
         : `Will be skipped: ${names.join(" and ")} are missing. The participant may run, but there will be no automatic findings report. Add it with ${cli("keys set gemini")}, or set review.analysis: false deliberately.`,
     };
   }
+  if (analysis.provider === "anthropic") {
+    const names = analysisKeyNames("anthropic");
+    const anthropicKeyed = names.some(args.keyPresent);
+    return {
+      name: "post-run analysis",
+      ok: true,
+      ...(anthropicKeyed ? {} : { status: "note" as const }),
+      message: anthropicKeyed
+        ? `ANTHROPIC_API_KEY is present for the separate automatic analysis request, which sends the evidence and captures to Anthropic; model access and quota are not tested. The analysis is refused before it starts if ${admissionRule(`$${analysis.maxCostUsd}`)}; this is not a billing cap. Participant readiness is independent.`
+        : `Will be skipped: ${names.join(" and ")} is missing. The participant may run, but there will be no automatic findings report. Add it with ${cli("keys set anthropic")}, or set review.analysis: false deliberately.`,
+    };
+  }
   const keyed = args.keyPresent("OPENAI_API_KEY");
   return {
     name: "post-run analysis",

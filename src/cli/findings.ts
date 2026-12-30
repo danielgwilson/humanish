@@ -217,6 +217,7 @@ export function cwdFlag(cwd: string): string {
 const KEY_MISSING_REASONS: ReadonlySet<string> = new Set([
   "AUTOMATIC_ANALYSIS_KEY_MISSING",
   "AUTOMATIC_ANALYSIS_GEMINI_KEY_MISSING",
+  "AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING",
 ]);
 
 /** An analysis provider, model and effort, as a study or an analysis record names them. */
@@ -234,9 +235,9 @@ const declaredEffort = (config: AnalysisConfig): string | undefined =>
 function analyzeCommand(source: FindingsSource, analyst: Analyst | undefined): string {
   const run = cli(`analyze --run ${source.runId}${source.cwdFlag}`);
   if (analyst?.provider === "codex") return `${run} --provider codex`;
-  if (analyst?.provider === "gemini") {
+  if (analyst?.provider === "gemini" || analyst?.provider === "anthropic") {
     const model = analyst.model === undefined ? "" : ` --model ${analyst.model}`;
-    return `${run} --provider gemini${model} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
+    return `${run} --provider ${analyst.provider}${model} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
   }
   // A named model or effort stays in the command, so the rerun is the same analyst. The default
   // analyst needs neither: `analyze` without flags runs it.
@@ -425,6 +426,17 @@ function missingKeyFindings(source: FindingsSource, reason: string): AnalysisFin
         ...(source.analyst?.provider === "gemini" ? { model: source.analyst.model } : {}),
       }),
     );
+  if (reason === "AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING")
+    return withoutFindings(
+      source,
+      "skipped",
+      reason,
+      `The automatic analysis was skipped because ${analysisKeyNames("anthropic").join(" and ")} is not set. Store the key with ${cli("keys set anthropic")}, then run the next command.`,
+      analyzeCommand(source, {
+        provider: "anthropic",
+        ...(source.analyst?.provider === "anthropic" ? { model: source.analyst.model } : {}),
+      }),
+    );
   const opening = "The automatic analysis was skipped because OPENAI_API_KEY is not set.";
   if (source.codexSignedIn !== true)
     return withoutFindings(
@@ -432,7 +444,12 @@ function missingKeyFindings(source: FindingsSource, reason: string): AnalysisFin
       "skipped",
       reason,
       `${opening} Set it with ${cli("keys set openai")}, then run the next command.`,
-      analyzeCommand(source, source.analyst?.provider === "gemini" ? undefined : source.analyst),
+      analyzeCommand(
+        source,
+        source.analyst?.provider === "gemini" || source.analyst?.provider === "anthropic"
+          ? undefined
+          : source.analyst,
+      ),
     );
   const file = source.study?.path === undefined ? "the study file" : source.study.path;
   return withoutFindings(

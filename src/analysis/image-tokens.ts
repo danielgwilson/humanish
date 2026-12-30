@@ -42,11 +42,26 @@ const HIGH_DETAIL_IMAGE_TOKEN_CEILING = 3000;
  */
 const GEMINI_HIGH_RESOLUTION_IMAGE_TOKENS: Readonly<Record<string, number>> = Object.freeze({
   "gemini-3.8-flash": 1120,
+  "gemini-helium": 1120,
 });
+
+/**
+ * Anthropic bills Claude images by 28 px tiles up to 4,784 visual tokens per image
+ * (platform.claude.com/docs/en/build-with-claude/vision, matching src/actors/computer-use/anthropic-wire.ts).
+ */
+const ANTHROPIC_TILE_PX = 28;
+const ANTHROPIC_IMAGE_TOKEN_CEILING = 4784;
+const ANTHROPIC_IMAGE_MODELS: ReadonlySet<string> = new Set([
+  "claude-sonnet-5-6",
+  "claude-haiku-5-5",
+]);
 
 /** The most one image can cost on `model`, whatever its size. */
 export const imageTokenCeiling = (model: string): number =>
-  GEMINI_HIGH_RESOLUTION_IMAGE_TOKENS[model] ?? HIGH_DETAIL_IMAGE_TOKEN_CEILING;
+  GEMINI_HIGH_RESOLUTION_IMAGE_TOKENS[model] ??
+  (ANTHROPIC_IMAGE_MODELS.has(model)
+    ? ANTHROPIC_IMAGE_TOKEN_CEILING
+    : HIGH_DETAIL_IMAGE_TOKEN_CEILING);
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 /** Base64 characters that hold WEBP_HEADER_BYTES, rounded up to whole 3-byte groups. */
@@ -71,6 +86,13 @@ function imageDimensions(dataUrl: string): { width: number; height: number } | u
 export function highDetailImageTokens(model: string, dataUrl: string): number {
   const fixed = GEMINI_HIGH_RESOLUTION_IMAGE_TOKENS[model];
   if (fixed !== undefined) return fixed;
+  if (ANTHROPIC_IMAGE_MODELS.has(model)) {
+    const size = imageDimensions(dataUrl);
+    if (size === undefined) return ANTHROPIC_IMAGE_TOKEN_CEILING;
+    const tiles =
+      Math.ceil(size.width / ANTHROPIC_TILE_PX) * Math.ceil(size.height / ANTHROPIC_TILE_PX);
+    return Math.min(tiles, ANTHROPIC_IMAGE_TOKEN_CEILING);
+  }
   const sizing = HIGH_DETAIL_SIZING[model];
   const size = sizing === undefined ? undefined : imageDimensions(dataUrl);
   if (sizing === undefined || size === undefined) return HIGH_DETAIL_IMAGE_TOKEN_CEILING;

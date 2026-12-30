@@ -73,6 +73,7 @@ export function knownSecrets(
     ...KEY_ORDER,
     "CODEX_API_KEY",
     ...analysisKeyNames("gemini"),
+    ...analysisKeyNames("anthropic"),
     ...(config.subject.env ?? []),
     ...(catchToken === undefined ? [] : [catchToken]),
   ];

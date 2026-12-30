@@ -3,6 +3,8 @@ import { CODEX_ANALYSIS_MODEL, codexAnalysisIdentity } from "./codex-config.js";
 import { analysisCostRange } from "./execute.js";
 import { DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS, MAX_ANALYSIS_OUTPUT_TOKENS } from "./output-limit.js";
 import { analysisEffort, analysisEfforts, isSupportedAnalysisModel } from "./models.js";
+import type { AnalysisApiVendor } from "./provider.js";
+import { analysisApiKey } from "../keys/key-resolution.js";
 import { isReasoningEffort, type ReasoningEffort } from "../actors/reasoning-effort.js";
 import { admissionRule } from "./admission.js";
 import { analysisRequestCount, EVIDENCE_LIMITS } from "./analysis-limits.js";
@@ -22,6 +24,36 @@ export const DEFAULT_ANALYSIS_EFFORT = "medium" satisfies ReasoningEffort;
 /** The model a Gemini analysis uses when the study or command names none: Google's current
  * stable Flash model. */
 export const DEFAULT_GEMINI_ANALYSIS_MODEL = "gemini-3.8-flash";
+/** The model single-key auto-selection chooses when GEMINI_API_KEY or GOOGLE_API_KEY is present. */
+export const DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL = "gemini-helium";
+/** The model an Anthropic analysis uses when the study or command names none. */
+export const DEFAULT_ANTHROPIC_ANALYSIS_MODEL = "claude-sonnet-5-6";
+
+export interface AutoSelectedAnalysisProvider {
+  readonly provider: AnalysisApiVendor;
+  readonly model: string;
+}
+
+/**
+ * Pick an analysis provider and model from whichever single API key is present in `env`.
+ * Priority: OPENAI_API_KEY -> openai (gpt-6.1-sol), GEMINI_API_KEY/GOOGLE_API_KEY -> gemini
+ * (gemini-helium), ANTHROPIC_API_KEY -> anthropic (claude-sonnet-5-6). Returns undefined when no
+ * analysis key is set.
+ */
+export function autoSelectAnalysisProvider(
+  env: Readonly<Record<string, string | undefined>>,
+): AutoSelectedAnalysisProvider | undefined {
+  if (analysisApiKey("openai", env).trim()) {
+    return { provider: "openai", model: DEFAULT_ANALYSIS_MODEL };
+  }
+  if (analysisApiKey("gemini", env).trim()) {
+    return { provider: "gemini", model: DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL };
+  }
+  if (analysisApiKey("anthropic", env).trim()) {
+    return { provider: "anthropic", model: DEFAULT_ANTHROPIC_ANALYSIS_MODEL };
+  }
+  return undefined;
+}
 
 interface StudyAnalysisSettings {
   model?: string;
@@ -32,7 +64,7 @@ interface StudyAnalysisSettings {
 export type StudyAnalysis = StudyAnalysisSettings &
   (
     | {
-        provider?: "openai" | "gemini";
+        provider?: "openai" | "gemini" | "anthropic";
         maxCostUsd: number;
         maxOutputTokens?: number;
         reasoningEffort?: ReasoningEffort;
@@ -116,16 +148,20 @@ export function resolveAutomaticAnalysis(
     value.provider !== undefined &&
     value.provider !== "openai" &&
     value.provider !== "gemini" &&
+    value.provider !== "anthropic" &&
     value.provider !== "codex"
   ) {
-    return { ok: false, message: "review.analysis.provider must be openai, gemini or codex." };
+    return {
+      ok: false,
+      message: "review.analysis.provider must be openai, gemini, anthropic or codex.",
+    };
   }
   if (value.provider === "codex") {
     if (value.reasoningEffort !== undefined)
       return {
         ok: false,
         message:
-          "Codex account analysis runs at its fixed low reasoning effort, so it takes no reasoningEffort. Omit it, or choose provider openai or gemini to set one.",
+          "Codex account analysis runs at its fixed low reasoning effort, so it takes no reasoningEffort. Omit it, or choose provider openai, gemini or anthropic to set one.",
       };
     const model = value.model === undefined ? CODEX_ANALYSIS_MODEL : value.model;
     const timeoutMs = value.timeoutMs === undefined ? DEFAULT_ANALYSIS_TIMEOUT_MS : value.timeoutMs;
@@ -158,13 +194,20 @@ export function resolveAutomaticAnalysis(
     };
   }
   const { maxCostUsd } = value;
-  const vendor = value.provider === "gemini" ? "gemini" : "openai";
+  const vendor: AnalysisApiVendor =
+    value.provider === "gemini"
+      ? "gemini"
+      : value.provider === "anthropic"
+        ? "anthropic"
+        : "openai";
   const model =
     value.model !== undefined
       ? value.model
       : vendor === "gemini"
         ? DEFAULT_GEMINI_ANALYSIS_MODEL
-        : DEFAULT_ANALYSIS_MODEL;
+        : vendor === "anthropic"
+          ? DEFAULT_ANTHROPIC_ANALYSIS_MODEL
+          : DEFAULT_ANALYSIS_MODEL;
   const question = value.question === undefined ? null : value.question;
   const timeoutMs = value.timeoutMs === undefined ? DEFAULT_ANALYSIS_TIMEOUT_MS : value.timeoutMs;
   const maxOutputTokens =
@@ -185,9 +228,11 @@ export function resolveAutomaticAnalysis(
     maxOutputTokens > MAX_ANALYSIS_OUTPUT_TOKENS ||
     !validQuestion(value.question)
   ) {
+    const vendorLabel =
+      vendor === "gemini" ? "Gemini" : vendor === "anthropic" ? "Anthropic" : "OpenAI";
     return {
       ok: false,
-      message: `review.analysis requires a positive maxCostUsd up to 1000, a supported ${vendor === "gemini" ? "Gemini" : "OpenAI"} analysis model, timeoutMs 1–${MAX_ANALYSIS_TIMEOUT_MS}, maxOutputTokens 256–${MAX_ANALYSIS_OUTPUT_TOKENS}, and an optional question of at most 4000 characters.`,
+      message: `review.analysis requires a positive maxCostUsd up to 1000, a supported ${vendorLabel} analysis model, timeoutMs 1–${MAX_ANALYSIS_TIMEOUT_MS}, maxOutputTokens 256–${MAX_ANALYSIS_OUTPUT_TOKENS}, and an optional question of at most 4000 characters.`,
     };
   }
   // Only the default model gets the default effort, written out because an omitted effort is high.
@@ -224,7 +269,7 @@ export function resolveAutomaticAnalysis(
 }
 
 export interface AutomaticAnalysisBudget {
-  provider?: "openai" | "gemini" | "codex";
+  provider?: "openai" | "gemini" | "anthropic" | "codex";
   billing?: "api-estimate" | "account-unknown";
   model: string;
   /** The reasoning effort the analysis runs at. */
@@ -265,7 +310,9 @@ export function automaticAnalysisBudget(
       ? { provider: "codex" as const, billing: "account-unknown" as const }
       : config.provider === "gemini"
         ? { provider: "gemini" as const }
-        : {}),
+        : config.provider === "anthropic"
+          ? { provider: "anthropic" as const }
+          : {}),
     model: config.model,
     effort: analysisEffort(config),
     maxCostUsd: config.maxCostUsd,
@@ -305,6 +352,10 @@ export function formatAutomaticAnalysisBudget(budget: AutomaticAnalysisBudget): 
       ? `refused before it starts if ${rule}`
       : `refused before it starts for ${who} even with no evidence (expected $${budget.refusedFromUsd.toFixed(2)}), since ${rule}`;
   const where =
-    budget.provider === "gemini" ? " on Gemini, which sends the evidence to Google" : "";
+    budget.provider === "gemini"
+      ? " on Gemini, which sends the evidence to Google"
+      : budget.provider === "anthropic"
+        ? " on Anthropic, which sends the evidence to Anthropic"
+        : "";
   return `After live runs: ${budget.trigger} analysis${where} · ${budget.model} at ${budget.effort} effort${range} · ${refused}; this is not a billing cap. Set review.analysis: false to disable.`;
 }

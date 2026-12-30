@@ -1,0 +1,103 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  COMMON_DEV_PORTS,
+  DEFAULT_DEV_PROBE_TIMEOUT_MS,
+  probeLocalDevServers,
+} from "../../src/cli/dev-server-probe.js";
+
+let tempDir: string | undefined;
+const servers: http.Server[] = [];
+
+async function startServer(
+  handler: http.RequestListener,
+  host: "127.0.0.1" | "::1" = "127.0.0.1",
+): Promise<number> {
+  const server = http.createServer(handler);
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, host, () => resolve()));
+  return (server.address() as AddressInfo).port;
+}
+
+afterEach(async () => {
+  while (servers.length > 0) {
+    const server = servers.pop()!;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  if (tempDir) {
+    await rm(tempDir, { recursive: true, force: true });
+    tempDir = undefined;
+  }
+});
+
+describe("localhost dev-server probe", () => {
+  it("exposes the expected default port list and 350 ms per-port timeout", () => {
+    expect([...COMMON_DEV_PORTS]).toEqual([3000, 5173, 4173, 8080, 8000, 4321, 5000, 4200, 3001]);
+    expect(DEFAULT_DEV_PROBE_TIMEOUT_MS).toBe(350);
+  });
+
+  it("detects a live loopback HTML server and extracts its title", async () => {
+    const port = await startServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><head><title>Tiny Tasks</title></head><body>Hi</body></html>");
+    });
+
+    const found = await probeLocalDevServers(".", { ports: [port] });
+    expect(found).toEqual([{ port, url: `http://localhost:${port}`, title: "Tiny Tasks" }]);
+  });
+
+  it("detects a cold server responding in 180 ms under the 350 ms default budget", async () => {
+    const port = await startServer((_req, res) => {
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(
+          "<!doctype html><html><head><title>Cold App</title></head><body>Ready</body></html>",
+        );
+      }, 180);
+    });
+
+    const found = await probeLocalDevServers(".", { ports: [port] });
+    expect(found).toEqual([{ port, url: `http://localhost:${port}`, title: "Cold App" }]);
+  });
+
+  it("detects a non-HTML HTTP server without waiting for a title", async () => {
+    const port = await startServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const found = await probeLocalDevServers(".", { ports: [port] });
+    expect(found).toEqual([{ port, url: `http://localhost:${port}` }]);
+  });
+
+  it("discovers explicit ports declared in package.json dev and start scripts", async () => {
+    const port = await startServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<!doctype html><html><head><title>Script App</title></head><body></body></html>");
+    });
+    tempDir = await mkdtemp(path.join(tmpdir(), "humanish-dev-probe-"));
+    await writeFile(
+      path.join(tempDir, "package.json"),
+      JSON.stringify({ name: "demo", scripts: { dev: `PORT=${port} node server.mjs` } }),
+      "utf8",
+    );
+
+    const found = await probeLocalDevServers(tempDir);
+    expect(found.some((entry) => entry.port === port && entry.title === "Script App")).toBe(true);
+  });
+
+  it("drops a server that exceeds the per-port timeout budget", async () => {
+    const port = await startServer((_req, _res) => {
+      // Intentionally never respond so the per-port timeout triggers.
+    });
+
+    const found = await probeLocalDevServers(".", { ports: [port], timeoutMs: 80 });
+    expect(found).toEqual([]);
+  });
+});

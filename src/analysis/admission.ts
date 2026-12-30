@@ -2,6 +2,7 @@
 // admission compares with the cap, and the words and command a cost refusal gives.
 
 import type { ModelRate } from "../run/pricing.js";
+import type { AnalysisApiVendor } from "./provider.js";
 
 /**
  * UTF-8 bytes per input token for the instructions, evidence packet and schema. On 148 billed
@@ -23,9 +24,10 @@ const EXPECTED_OUTPUT_TOKENS_PER_PARTICIPANT = 1_000;
  * billed analyses. A gemini-3.8-flash analysis of one participant at high thinking wrote 24,246
  * output tokens against 13,000 expected, so Gemini's expectation is doubled. That rests on one run.
  */
-export const EXPECTED_OUTPUT_SCALE: Readonly<Record<"openai" | "gemini", number>> = {
+export const EXPECTED_OUTPUT_SCALE: Readonly<Record<AnalysisApiVendor, number>> = {
   openai: 1,
   gemini: 2,
+  anthropic: 1,
 };
 /** Admission compares the expected cost times this margin with the cap. */
 const ADMISSION_MARGIN = 1.1;

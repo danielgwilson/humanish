@@ -9,6 +9,7 @@ import { Agent, fetch as undiciFetch, type Dispatcher } from "undici";
 import type { ReasoningEffort } from "../actors/reasoning-effort.js";
 import { isRecord } from "../run/type-guards.js";
 import { INPUT_IMAGE_DATA_URL } from "./image-tokens.js";
+import { anthropicWire } from "./anthropic-wire.js";
 import { geminiWire } from "./gemini-wire.js";
 import { openaiWire } from "./openai-wire.js";
 
@@ -147,7 +148,7 @@ export type AnalysisFetch = (
 ) => Promise<{ ok: boolean; status: number; body: ReadableStream<Uint8Array> | null }>;
 
 /** The analysts humanish calls over HTTP with an API key. Codex runs through its own CLI. */
-export type AnalysisApiVendor = "openai" | "gemini";
+export type AnalysisApiVendor = "openai" | "gemini" | "anthropic";
 
 /** One vendor's wire format. The transport sends `body` to `url` with `headers` and gives `parse`
  * the response JSON only after a 2xx status, within the byte cap and the deadline. */
@@ -162,6 +163,7 @@ export interface AnalysisWire {
 const WIRES: Readonly<Record<AnalysisApiVendor, AnalysisWire>> = {
   openai: openaiWire,
   gemini: geminiWire,
+  anthropic: anthropicWire,
 };
 
 /** One request to the vendor's fixed endpoint, sent once and never elsewhere. */

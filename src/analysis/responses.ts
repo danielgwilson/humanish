@@ -240,7 +240,12 @@ export function httpStatusWarning(
   response: AnalysisProviderResult,
 ): string | undefined {
   if (response.httpStatus === undefined) return undefined;
-  const api = config.provider === "gemini" ? "Gemini" : "OpenAI";
+  const api =
+    config.provider === "gemini"
+      ? "Gemini"
+      : config.provider === "anthropic"
+        ? "Anthropic"
+        : "OpenAI";
   const meaning = HTTP_STATUS_MEANINGS[response.httpStatus];
   return `The ${api} API answered HTTP ${response.httpStatus}${meaning === undefined ? "" : ` (${meaning})`}. humanish sends a request again only when it ran out of output; run the command again to retry.`;
 }

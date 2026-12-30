@@ -174,7 +174,11 @@ function parseSpend(value: unknown): LoadedAnalysis["spend"] {
     !(Number.isInteger(value.requests) && (value.requests as number) > 0) ||
     !(value.estimatedUsd === null || (number(value.estimatedUsd) && value.estimatedUsd >= 0)) ||
     typeof value.complete !== "boolean" ||
-    !list(value.providers, (provider) => enumeration(provider, ["openai", "gemini", "codex"]), 3)
+    !list(
+      value.providers,
+      (provider) => enumeration(provider, ["openai", "gemini", "anthropic", "codex"]),
+      4,
+    )
   )
     return undefined;
   return {
@@ -212,7 +216,7 @@ function parseSelectedAnalysis(value: unknown, data: ObserverData): LoadedAnalys
     !(a.captureVersion === undefined || a.captureVersion === 2) ||
     !enumeration(a.status, ["complete", "partial", "failed", "cancelled"]) ||
     !strings(a, ["createdAt", "completedAt", "promptVersion"]) ||
-    !enumeration(a.provider, ["openai", "gemini", "codex"]) ||
+    !enumeration(a.provider, ["openai", "gemini", "anthropic", "codex"]) ||
     ![a.sourceRunSha256, a.inputDigest, a.configDigest].every(hash) ||
     !nullableText(a.error) ||
     !object(a.config) ||
@@ -678,7 +682,11 @@ export function projectStudyAnalysis(
               ? [
                   "Gemini API analysis · high thinking level. The evidence and captures were sent to Google.",
                 ]
-              : ["OpenAI API analysis · high reasoning effort."]),
+              : a.config.provider === "anthropic"
+                ? [
+                    "Anthropic API analysis · adaptive thinking. The evidence and captures were sent to Anthropic.",
+                  ]
+                : ["OpenAI API analysis · high reasoning effort."]),
           `Included ${a.coverage.evidenceCount} evidence entries and ${a.coverage.captureCount} captures. ${a.coverage.complete ? "Declared coverage complete." : "Coverage incomplete."}`,
           "This independent interpretation does not change the participant account or recorded completion evidence.",
           ...(a.config.question ? [`Additional review question: ${a.config.question}`] : []),

@@ -129,7 +129,11 @@ function keyNames(name: string): readonly string[] {
 }
 
 /** The key each API analyst reads, under its first spelling. */
-const ANALYSIS_KEYS = { openai: "OPENAI_API_KEY", gemini: "GEMINI_API_KEY" } as const;
+const ANALYSIS_KEYS = {
+  openai: "OPENAI_API_KEY",
+  gemini: "GEMINI_API_KEY",
+  anthropic: "ANTHROPIC_API_KEY",
+} as const;
 
 /** The env names an API analyst's key may have, in the order they are read. */
 export const analysisKeyNames = (vendor: keyof typeof ANALYSIS_KEYS): readonly string[] =>

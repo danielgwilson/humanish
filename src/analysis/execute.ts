@@ -261,7 +261,8 @@ export function estimateAnalysisAdmission(
       ? !validCodexAnalysisConfig(config)
       : (config.provider !== undefined &&
           config.provider !== "openai" &&
-          config.provider !== "gemini") ||
+          config.provider !== "gemini" &&
+          config.provider !== "anthropic") ||
         !isSupportedAnalysisModel(config.model, config.provider) ||
         (config.reasoningEffort !== undefined &&
           !analysisEfforts(config.model, config.provider).includes(config.reasoningEffort)) ||

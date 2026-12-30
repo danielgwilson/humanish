@@ -101,6 +101,11 @@ describe("independent automatic analysis metadata", () => {
       "humanish analyze --provider gemini",
     ],
     [
+      "AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING",
+      "humanish keys set anthropic",
+      "humanish analyze --provider anthropic",
+    ],
+    [
       "AUTOMATIC_ANALYSIS_NO_PARTICIPANT_EVIDENCE",
       "No participant activity",
       "setup and failure records remain available",
@@ -130,5 +135,22 @@ describe("independent automatic analysis metadata", () => {
     );
     expect(notice.detail).toContain("Inspect the analysis history");
     expect(notice.detail).not.toContain("UNRECOGNIZED_INSTRUCTION");
+  });
+  it("accepts an Anthropic analysis record and projects its methodology", () => {
+    const base = fixtures.analysisFixture(data);
+    if (!base.analysis) throw new Error("Expected analysis fixture.");
+    const anthropicRecord = {
+      ...base,
+      analysis: {
+        ...base.analysis,
+        provider: "anthropic",
+        config: { ...base.analysis.config, provider: "anthropic", model: "claude-sonnet-5-6" },
+      },
+    };
+    const loaded = parseStudyAnalysis(anthropicRecord, data);
+    expect(loaded.state).toBe("ready");
+    expect(loaded.analysis?.provider).toBe("anthropic");
+    const projected = projectStudyAnalysis(loaded, data);
+    expect(projected?.methodology.join("\n")).toContain("Anthropic API analysis");
   });
 });

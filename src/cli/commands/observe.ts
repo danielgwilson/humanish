@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { Command, Option } from "commander";
 import { openTarget, renderObserver, serveObserver } from "../../observer/render.js";
 import type { ObserverResult } from "../../observer/render.js";
+import { findLatestQuickRun, quickRunsCacheRoot } from "../quick-run-cache.js";
 import { type HiddenRunGroup, SERVE_SCHEMA, serveObserverLibrary } from "../../observer/serve.js";
 import type { ServeErrorCode, ServeLibraryServer, ServeResult } from "../../observer/serve.js";
 import { startExposedObserver, validateExposure } from "../../observer/exposure.js";
@@ -41,6 +42,10 @@ export function registerObserveCommand(parent: Command, io: CliIo): void {
       )
       .summary("Open a saved run in the Observer.")
       .option("--run <id>", RUN_OPTION_DESCRIPTION)
+      .option(
+        "--latest-quick",
+        "Open the most recent ephemeral quick-run from the user cache directory.",
+      )
       .option("--all", "Serve the whole run library, with optional tunnel-edge exposure.")
       .addOption(freePortOption())
       .option("--cwd <path>", CWD_OPTION_DESCRIPTION, ".")
@@ -59,6 +64,7 @@ export function registerObserveCommand(parent: Command, io: CliIo): void {
         "Examples:",
         "  humanish observe",
         "  humanish observe --run latest",
+        "  humanish observe --latest-quick",
         "  humanish observe --run <runId> --port 8732",
         "  humanish observe --no-open --json",
         "  humanish observe --all",
@@ -126,6 +132,7 @@ function addLibraryOptions(command: Command): Command {
 
 interface ObserveOptions extends Omit<ServeOptions, "run"> {
   all?: boolean;
+  latestQuick?: boolean;
   run?: string;
   serve?: boolean;
 }
@@ -158,6 +165,51 @@ function refuseObserve(command: Command, io: CliIo, cwd: string, error: RunResul
 
 /** `observe` shows one run (default latest); `observe --all` serves the run library. */
 async function handleObserve(io: CliIo, options: ObserveOptions, command: Command): Promise<void> {
+  if (options.latestQuick === true) {
+    if (options.all === true) {
+      refuseObserve(command, io, options.cwd, {
+        code: "HUMANISH_OBSERVE_OPTION_CONFLICT",
+        message: "--latest-quick opens one quick-run and cannot be combined with --all.",
+      });
+      return;
+    }
+    if (options.run !== undefined) {
+      refuseObserve(command, io, options.cwd, {
+        code: "HUMANISH_OBSERVE_OPTION_CONFLICT",
+        message:
+          "--latest-quick selects the most recent quick-run and cannot be combined with --run.",
+      });
+      return;
+    }
+    const libraryOnly = libraryOnlyFlags(options);
+    if (libraryOnly.length > 0) {
+      refuseObserve(command, io, options.cwd, {
+        code: "HUMANISH_OBSERVE_OPTION_CONFLICT",
+        message: `${libraryOnly.join(", ")} ${libraryOnly.length === 1 ? "needs" : "need"} --all: humanish observe --all ${libraryOnly.join(" ")}.`,
+      });
+      return;
+    }
+    const latest = await findLatestQuickRun(process.env);
+    if (latest === null) {
+      const missing: ObserverResult = {
+        schema: "humanish.observer-result.v1",
+        ok: false,
+        cwd: quickRunsCacheRoot(process.env),
+        run: "latest-quick",
+        warnings: [],
+        error: {
+          code: "HUMANISH_RUN_NOT_FOUND",
+          message:
+            'No quick-run found in the user cache. Run `humanish http://localhost:3000 "<goal>"` first.',
+        },
+      };
+      writeResult(command, io, missing, formatObserverHuman);
+      io.setExitCode(2);
+      return;
+    }
+    await observeRun(io, { ...options, cwd: latest.cacheDir, run: latest.runId }, command);
+    return;
+  }
   if (options.all === true) {
     await handleServe(io, options, command);
     return;
