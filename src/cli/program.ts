@@ -26,7 +26,8 @@ import { registerMigrateCommand } from "./commands/migrate.js";
 import { registerNotesCommand } from "./commands/notes.js";
 import { registerObserveCommand } from "./commands/observe.js";
 import { registerPersonasCommands } from "./commands/personas.js";
-import { isQuickRunUrlArg, registerQuickCommand } from "./commands/quick-run.js";
+import { registerQuickCommand } from "./commands/quick-run.js";
+import { isQuickRunUrlArg } from "./quick-run-url.js";
 import {
   registerExportCommand,
   registerReclaimCommand,

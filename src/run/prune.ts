@@ -167,7 +167,7 @@ async function reasonToKeep(
  * `finished`, or a `running` record whose pid a process on this host holds. Deleting a run that
  * is alive loses evidence, and keeping one that is not costs only disk.
  */
-function runIsLive(status: Record<string, unknown>, nowMs: number): boolean {
+export function runIsLive(status: Record<string, unknown>, nowMs: number): boolean {
   const updatedMs = typeof status.updatedAt === "string" ? Date.parse(status.updatedAt) : NaN;
   if (nowMs - updatedMs < RUNNING_WITHIN_MS) return true;
   return status.state === "running" && typeof status.pid === "number" && processRunning(status.pid);

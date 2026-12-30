@@ -9,12 +9,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { isComputerUseAdmissionLimitError } from "../../src/actors/computer-use/admission-limit.js";
 import type { CuaProvider } from "../../src/actors/computer-use/loop.js";
 import { API_COMPUTER_USE_CAPABILITIES } from "../../src/actors/computer-use/provider-http.js";
-import {
-  executeQuickRun,
-  isQuickRunUrlArg,
-  normalizeQuickRunUrl,
-  type QuickRunOptions,
-} from "../../src/cli/commands/quick-run.js";
+import { executeQuickRun, type QuickRunOptions } from "../../src/cli/commands/quick-run.js";
+import { isQuickRunUrlArg, normalizeQuickRunUrl } from "../../src/cli/quick-run-url.js";
 import {
   QUICK_RUN_SCHEMA,
   extractClosingSummary,
@@ -97,8 +93,12 @@ describe("quick-run URL detection, normalization, and cache boundary", () => {
     expect(normalizeQuickRunUrl("ftp://example.com")).toBeNull();
     expect(normalizeQuickRunUrl("http://user:pass@localhost:3000/")).toBeNull();
     expect(normalizeQuickRunUrl("https://alice:1234/part@example.com/app")).toBeNull();
+    expect(normalizeQuickRunUrl("https://alice:443/part@example.com/app")).toBeNull();
     expect(normalizeQuickRunUrl("http://localhost:3000/@profile")).toBe(
       "http://localhost:3000/@profile",
+    );
+    expect(normalizeQuickRunUrl("http://localhost:3000/user@example.com")).toBe(
+      "http://localhost:3000/user@example.com",
     );
   });
 
@@ -121,7 +121,7 @@ describe("quick-run URL detection, normalization, and cache boundary", () => {
   });
 });
 
-describe("quick-run CLI routing, validation, and redaction", () => {
+describe("quick-run CLI routing and validation", () => {
   it("leads root --help examples and command list with the zero-config quick-run front door", async () => {
     expect(ROOT_HELP_EXAMPLES[0]).toContain("http://localhost:3000");
     const { exitCode, stdout } = await runCli(["--help"]);
@@ -168,18 +168,49 @@ describe("quick-run CLI routing, validation, and redaction", () => {
     expect(parsed.mission).toBe("-test");
     expect(parsed.error?.code).toBe("HUMANISH_QUICK_KEYS_MISSING");
   });
+});
 
-  it("redacts credentials (including /, ?, # and numeric prefixes) and strips query strings from URL output", async () => {
-    for (const [secretUrl, secretTokens] of [
+describe("quick-run URL redaction and target safety", () => {
+  it("redacts credentials (including scheme-less, default-port, /, ?, #) and strips query strings from URL output", async () => {
+    for (const [args, secretTokens] of [
       [
-        "https://alice:super/secretpassword@example.com/app?magic=onetime123",
+        [
+          "https://alice:super/secretpassword@example.com/app?magic=onetime123",
+          "Check login",
+          "--json",
+        ],
         ["alice", "secretpassword", "onetime123"],
       ],
-      ["http://admin:p#ssw0rd@localhost:3000/", ["admin", "p#ssw0rd", "ssw0rd"]],
-      ["https://alice:hunter2?x@example.com/app", ["alice", "hunter2"]],
-      ["https://alice:1234/part@example.com/app", ["alice", "1234", "part"]],
+      [
+        ["http://admin:p#ssw0rd@localhost:3000/", "Check login", "--json"],
+        ["admin", "p#ssw0rd", "ssw0rd"],
+      ],
+      [
+        ["https://alice:hunter2?x@example.com/app", "Check login", "--json"],
+        ["alice", "hunter2"],
+      ],
+      [
+        ["https://alice:1234/part@example.com/app", "Check login", "--json"],
+        ["alice", "1234", "part"],
+      ],
+      [
+        ["https://alice:443/part@example.com/app", "Check login", "--json"],
+        ["alice", "443", "part"],
+      ],
+      [
+        ["https://user:pass@example.com/?next=a@example.org/abc123", "Check login", "--json"],
+        ["user", "pass", "example.org", "abc123"],
+      ],
+      [
+        ["quick", "admin:hunter2@localhost:3000/path?x=1", "Check login", "--json"],
+        ["admin", "hunter2", "x=1"],
+      ],
+      [
+        ["quick", "//user:pass@example.com/app", "Check login", "--json"],
+        ["user", "pass", "example.com"],
+      ],
     ] as const) {
-      const jsonRes = await runCli([secretUrl, "Check login", "--json"]);
+      const jsonRes = await runCli([...args]);
       expect(jsonRes.exitCode).toBe(2);
       for (const token of secretTokens) {
         expect(jsonRes.stdout).not.toContain(token);

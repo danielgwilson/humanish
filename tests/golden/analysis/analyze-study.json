@@ -9,7 +9,7 @@
       "warnings": [],
       "error": {
         "code": "ANALYSIS_CONFIG_INVALID",
-        "message": "OpenAI and Gemini analysis need a supported model of that provider, a positive USD admission limit and 256–32768 output tokens. Codex account analysis uses its qualified model and null dollar/output-token caps. All require timeout 1–600000 ms."
+        "message": "OpenAI, Gemini and Anthropic analysis need a supported model of that provider, a positive USD admission limit and 256–32768 output tokens. Codex account analysis uses its qualified model and null dollar/output-token caps. All require timeout 1–600000 ms."
       }
     },
     "requests": [],

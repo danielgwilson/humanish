@@ -11,23 +11,25 @@ import { Command } from "commander";
 
 import type { CuaProvider } from "../../actors/computer-use/loop.js";
 import { PARTICIPANT_VENDORS } from "../../actors/computer-use/providers.js";
-import { isReasoningEffort, type ReasoningEffort } from "../../actors/reasoning-effort.js";
 import { redactText } from "../../evidence/redaction.js";
 import { openTarget } from "../../observer/render.js";
 import { registerRunShutdownCleanup } from "../../run/active-runs.js";
 import { loadRunBundle } from "../../run/locate.js";
 import { estimateActorCost } from "../../run/pricing.js";
 import { runStudyWith } from "../../run-study.js";
-import { isLoopbackUrl } from "../../study/parse/subject.js";
 import { PERSONA_ID_PATTERN, resolveCommittedPersonasForCwd } from "../../study/persona-resolve.js";
 import { STUDY_SCHEMA, type StudyConfig } from "../../study/types.js";
 import { findLocalBrowser } from "../../substrates/local-cdp/browser.js";
 import { validateLocalCdpEntryUrlAsync } from "../../substrates/local-cdp/trust.js";
-import { verifyRun } from "../../verify/verify.js";
+import { verifyRun, type VerifyResult } from "../../verify/verify.js";
 import { checkLoopbackTcpReachable } from "../dev-server-probe.js";
 import { type CliIo, JSON_OPTION_DESCRIPTION, wantsJson, writeResult } from "../io.js";
 import { selectQuickBrain, type SelectedQuickBrain } from "../quick-brain.js";
-import { DEFAULT_MAX_RETAINED_QUICK_RUNS, prepareQuickRunCacheDir } from "../quick-run-cache.js";
+import {
+  DEFAULT_MAX_RETAINED_QUICK_RUNS,
+  prepareQuickRunCacheDir,
+  pruneRetainedQuickRuns,
+} from "../quick-run-cache.js";
 import {
   QUICK_RUN_SCHEMA,
   combineQuickRunCost,
@@ -38,97 +40,21 @@ import {
   runQuickPostAnalysis,
   scrubQuickRunText,
   wrapQuickProvider,
+  type QuickRunAnalysisSummary,
   type QuickRunResult,
 } from "../quick-run-format.js";
+import {
+  DEFAULT_MAX_USD,
+  DEFAULT_MISSION,
+  DEFAULT_TIMEOUT_SEC,
+  MAX_TURNS_CEILING,
+  parseQuickRunInput,
+  type ParsedQuickRunInput,
+  type QuickRunOptions,
+} from "../quick-run-url.js";
 import { beginRunSignalPhase } from "./run-signals.js";
 
-const DEFAULT_MISSION =
-  "Try this web app as a first-time user. Complete the primary workflow visible on screen, verify whether controls behave as expected, and report what worked plus any broken buttons, dead ends, or workarounds you discovered.";
-
-const DEFAULT_MAX_USD = 0.5;
-const DEFAULT_TIMEOUT_SEC = 90;
-const MAX_TURNS_CEILING = 200;
-const INTEGER_TOKEN = /^\d+$/;
-const DECIMAL_TOKEN = /^\d+(?:\.\d+)?$/;
-
-export interface QuickRunOptions {
-  readonly provider?: string;
-  readonly model?: string;
-  readonly effort?: string;
-  readonly persona?: string;
-  readonly turns?: string;
-  readonly analyze?: boolean;
-  readonly instant?: boolean;
-  readonly maxUsd?: string;
-  readonly timeout?: string;
-  readonly open?: boolean;
-  readonly json?: boolean;
-}
-
-/** True when the first CLI word looks like a target URL or localhost port shorthand. */
-export function isQuickRunUrlArg(value: string): boolean {
-  const trimmed = value.trim();
-  if (/^https?:\/\/\S+/i.test(trimmed)) return true;
-  if (/^(?:localhost|127\.0\.0\.1|\[::1\]):\d{2,5}(?:\/\S*)?$/i.test(trimmed)) return true;
-  if (/^:\d{2,5}(?:\/\S*)?$/.test(trimmed)) return true;
-  return false;
-}
-
-/** Normalize `:3099` or `localhost:3099` into a full `http://` URL; null if invalid. */
-export function normalizeQuickRunUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  let candidate = trimmed;
-  if (/^:\d{2,5}(?:\/\S*)?$/.test(trimmed)) {
-    candidate = `http://localhost${trimmed}`;
-  } else if (/^(?:localhost|127\.0\.0\.1|\[::1\]):\d{2,5}(?:\/\S*)?$/i.test(trimmed)) {
-    candidate = `http://${trimmed}`;
-  }
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (parsed.username !== "" || parsed.password !== "") return null;
-    // Reject ambiguous `user:digits/part@host` credential shapes that URL parses as host:port + path.
-    if (parsed.port !== "" && /^\/[^/@]+@[^/@]+/.test(parsed.pathname)) return null;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Scrub a valid navigation URL down to origin + path (stripping query strings, fragments, and
- * userinfo) so private query parameters or one-time tokens never reach model prompts, terminal
- * logs, or JSON result envelopes.
- */
-function scrubUrlForDisplay(validUrl: string): string {
-  const parsed = new URL(validUrl);
-  return redactText(`${parsed.origin}${parsed.pathname}`);
-}
-
-/** Strip embedded URL userinfo (including `?`, `#`, or `/` in passwords) before cutting query/fragment. */
-function sanitizeRejectedUrl(raw: string): string {
-  const trimmed = raw.trim();
-  const schemeEnd = trimmed.indexOf("://");
-  let cleaned = trimmed;
-  if (schemeEnd !== -1) {
-    const afterScheme = trimmed.slice(schemeEnd + 3);
-    const lastAt = afterScheme.lastIndexOf("@");
-    if (lastAt !== -1) {
-      cleaned = `${trimmed.slice(0, schemeEnd + 3)}[REDACTED]@${afterScheme.slice(lastAt + 1)}`;
-    }
-  }
-  cleaned = cleaned.replace(/[?#].*$/, "");
-  try {
-    const parsed = new URL(cleaned);
-    parsed.username = "";
-    parsed.password = "";
-    parsed.search = "";
-    parsed.hash = "";
-    return redactText(parsed.toString());
-  } catch {
-    return redactText(cleaned);
-  }
-}
+export type { QuickRunOptions };
 
 function mintQuickRunId(): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19) + "Z";
@@ -206,116 +132,6 @@ function createStandardProvider(brain: SelectedQuickBrain): CuaProvider {
   });
 }
 
-interface ParsedQuickRunInput {
-  readonly navigationUrl: string;
-  readonly displayUrl: string;
-  readonly loopback: boolean;
-  readonly mission: string;
-  readonly paced: boolean;
-  readonly inputMode: "paced" | "instant";
-  readonly effort?: ReasoningEffort;
-  readonly turns?: number;
-  readonly maxUsd: number;
-  readonly timeoutSec: number;
-}
-
-type QuickRunInputParse =
-  | { readonly ok: true; readonly parsed: ParsedQuickRunInput }
-  | { readonly ok: false; readonly url: string; readonly code: string; readonly message: string };
-
-function parseQuickRunInput(
-  rawUrl: string,
-  rawMission: string | undefined,
-  options: QuickRunOptions,
-): QuickRunInputParse {
-  const mission = rawMission?.trim() ? rawMission.trim() : DEFAULT_MISSION;
-  const paced = options.instant !== true;
-  const inputMode = paced ? "paced" : "instant";
-  const normalizedUrl = normalizeQuickRunUrl(rawUrl);
-  if (!normalizedUrl) {
-    const safeUrl = sanitizeRejectedUrl(rawUrl);
-    return {
-      ok: false,
-      url: safeUrl,
-      code: "HUMANISH_QUICK_INVALID_URL",
-      message: `Invalid target URL "${safeUrl}". Pass an http:// or https:// URL without embedded credentials (for example http://localhost:3000).`,
-    };
-  }
-  const displayUrl = scrubUrlForDisplay(normalizedUrl);
-
-  let parsedEffort: ReasoningEffort | undefined;
-  if (options.effort !== undefined) {
-    if (!isReasoningEffort(options.effort)) {
-      return {
-        ok: false,
-        url: displayUrl,
-        code: "HUMANISH_QUICK_INVALID_OPTION",
-        message: `Unsupported --effort "${options.effort}".`,
-      };
-    }
-    parsedEffort = options.effort;
-  }
-
-  let parsedTurns: number | undefined;
-  if (options.turns !== undefined) {
-    const token = options.turns.trim();
-    const parsed = INTEGER_TOKEN.test(token) ? Number(token) : Number.NaN;
-    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_TURNS_CEILING) {
-      return {
-        ok: false,
-        url: displayUrl,
-        code: "HUMANISH_QUICK_INVALID_OPTION",
-        message: `--turns must be a whole number between 1 and ${MAX_TURNS_CEILING}.`,
-      };
-    }
-    parsedTurns = parsed;
-  }
-
-  let maxUsd = DEFAULT_MAX_USD;
-  if (options.maxUsd !== undefined) {
-    const token = options.maxUsd.trim();
-    maxUsd = DECIMAL_TOKEN.test(token) ? Number(token) : Number.NaN;
-    if (!Number.isFinite(maxUsd) || maxUsd <= 0 || maxUsd > 25) {
-      return {
-        ok: false,
-        url: displayUrl,
-        code: "HUMANISH_QUICK_INVALID_OPTION",
-        message: "--max-usd must be greater than 0 and at most 25.",
-      };
-    }
-  }
-
-  let timeoutSec = DEFAULT_TIMEOUT_SEC;
-  if (options.timeout !== undefined) {
-    const token = options.timeout.trim();
-    timeoutSec = INTEGER_TOKEN.test(token) ? Number(token) : Number.NaN;
-    if (!Number.isSafeInteger(timeoutSec) || timeoutSec < 10 || timeoutSec > 600) {
-      return {
-        ok: false,
-        url: displayUrl,
-        code: "HUMANISH_QUICK_INVALID_OPTION",
-        message: "--timeout must be a whole number between 10 and 600 seconds.",
-      };
-    }
-  }
-
-  return {
-    ok: true,
-    parsed: {
-      navigationUrl: normalizedUrl,
-      displayUrl,
-      loopback: isLoopbackUrl(normalizedUrl),
-      mission,
-      paced,
-      inputMode,
-      ...(parsedEffort === undefined ? {} : { effort: parsedEffort }),
-      ...(parsedTurns === undefined ? {} : { turns: parsedTurns }),
-      maxUsd,
-      timeoutSec,
-    },
-  };
-}
-
 function failQuickRun(
   command: Command,
   io: CliIo,
@@ -390,6 +206,131 @@ function filterQuickStudyWarnings(warnings: readonly string[]): string[] {
   );
 }
 
+/** Scrub full navigation URLs and secrets out of nested analysis diagnostics. */
+function scrubAnalysisSummary(
+  summary: QuickRunAnalysisSummary | undefined,
+  navigationUrl: string,
+  displayUrl: string,
+): QuickRunAnalysisSummary | undefined {
+  if (summary === undefined) return undefined;
+  const scrub = (text: string) => scrubQuickRunText(text, navigationUrl, displayUrl);
+  return {
+    ...summary,
+    ...(summary.headlines === undefined ? {} : { headlines: summary.headlines.map(scrub) }),
+    ...(summary.warnings === undefined ? {} : { warnings: summary.warnings.map(scrub) }),
+    ...(summary.error === undefined ? {} : { error: scrub(summary.error) }),
+  };
+}
+
+/** Execute requested post-run analysis or return an explicit failure when prerequisites are missing. */
+async function maybeRunQuickAnalysis(args: {
+  readonly requested: boolean;
+  readonly interrupted: boolean;
+  readonly verifyOk: boolean;
+  readonly tracePresent: boolean;
+  readonly cacheDir: string;
+  readonly runId: string;
+  readonly brain: SelectedQuickBrain;
+  readonly maxUsd: number;
+  readonly participantCostUsd: number | null;
+  readonly signal: AbortSignal;
+  readonly log: (line: string) => void;
+}): Promise<QuickRunAnalysisSummary | undefined> {
+  if (!args.requested || args.interrupted) return undefined;
+  const provider = args.brain.vendor === "google" ? "gemini" : args.brain.vendor;
+  if (!args.verifyOk) {
+    return {
+      ok: false,
+      provider,
+      model: args.brain.model,
+      findingsCount: 0,
+      estimatedCostUsd: 0,
+      dispatched: false,
+      error: "Post-run analysis skipped because bundle verification failed.",
+    };
+  }
+  if (!args.tracePresent) {
+    return {
+      ok: false,
+      provider,
+      model: args.brain.model,
+      findingsCount: 0,
+      estimatedCostUsd: 0,
+      dispatched: false,
+      error:
+        "Post-run analysis could not run because the participant trace was unavailable in the bundle.",
+    };
+  }
+  return runQuickPostAnalysis(args);
+}
+
+function assembleQuickRunResult(args: {
+  readonly input: ParsedQuickRunInput;
+  readonly brain: SelectedQuickBrain;
+  readonly personaLabel?: string;
+  readonly runId: string;
+  readonly cacheDir: string;
+  readonly bundleDir?: string;
+  readonly observerPath?: string;
+  readonly wallStartMs: number;
+  readonly participantCostUsd: number | null;
+  readonly steps: number;
+  readonly outcomeStatus?: string;
+  readonly outcomeOk: boolean;
+  readonly outcomeError?: { readonly code: string; readonly message: string };
+  readonly summary: string;
+  readonly findings: string[];
+  readonly warnings: string[];
+  readonly verify: VerifyResult;
+  readonly analysisSummary?: QuickRunAnalysisSummary;
+  readonly interrupted: boolean;
+}): QuickRunResult {
+  const verifyReasons = args.verify.shareSafety.reasons.map((reason) => reason.code);
+  const analysisOk = args.analysisSummary === undefined || args.analysisSummary.ok;
+  const runOk = args.outcomeOk && args.verify.ok && analysisOk && !args.interrupted;
+  const error = resolveQuickRunError({
+    runOk,
+    interrupted: args.interrupted,
+    ...(args.outcomeError === undefined ? {} : { outcomeError: args.outcomeError }),
+    verifyOk: args.verify.ok,
+    analysisOk,
+    ...(args.analysisSummary?.error === undefined
+      ? {}
+      : { analysisError: args.analysisSummary.error }),
+    navigationUrl: args.input.navigationUrl,
+    displayUrl: args.input.displayUrl,
+  });
+  const { apiKey: _unusedKey, ...brainSummary } = args.brain;
+  return {
+    schema: QUICK_RUN_SCHEMA,
+    ok: runOk,
+    runId: args.runId,
+    url: args.input.displayUrl,
+    mission: args.input.mission,
+    ...(args.personaLabel === undefined ? {} : { persona: args.personaLabel }),
+    brain: brainSummary,
+    inputMode: args.input.inputMode,
+    wallTimeSec: Number(((Date.now() - args.wallStartMs) / 1000).toFixed(2)),
+    estimatedCostUsd: combineQuickRunCost(args.participantCostUsd, args.analysisSummary),
+    ...(args.analysisSummary !== undefined ? { participantCostUsd: args.participantCostUsd } : {}),
+    steps: args.steps,
+    ...(args.outcomeStatus ? { outcome: args.outcomeStatus } : {}),
+    ...(args.summary ? { summary: args.summary } : {}),
+    findings: args.findings,
+    ...(args.warnings.length > 0 ? { warnings: args.warnings } : {}),
+    cacheDir: args.cacheDir,
+    ...(args.bundleDir === undefined ? {} : { bundleDir: args.bundleDir }),
+    ...(args.observerPath === undefined ? {} : { observerPath: args.observerPath }),
+    verify: {
+      ok: args.verify.ok,
+      shareSafety: args.verify.shareSafety.status,
+      ...(verifyReasons.length > 0 ? { reasons: verifyReasons } : {}),
+    },
+    ...(args.analysisSummary === undefined ? {} : { analysis: args.analysisSummary }),
+    ...(error === undefined ? {} : { error }),
+  };
+}
+
 async function runQuickSession(args: {
   readonly input: ParsedQuickRunInput;
   readonly brain: SelectedQuickBrain;
@@ -399,8 +340,8 @@ async function runQuickSession(args: {
     readonly warning?: string;
   };
   readonly runId: string;
+  readonly cacheRoot: string;
   readonly cacheDir: string;
-  readonly cacheWarnings: readonly string[];
   readonly wallStartMs: number;
   readonly participantTimeoutMs: number;
   readonly options: QuickRunOptions;
@@ -412,8 +353,8 @@ async function runQuickSession(args: {
     brain,
     persona,
     runId,
+    cacheRoot,
     cacheDir,
-    cacheWarnings,
     wallStartMs,
     participantTimeoutMs,
     options,
@@ -469,79 +410,67 @@ async function runQuickSession(args: {
           : null;
 
     const verify = await verifyRun(cacheDir, runId);
-    const verifyReasons = verify.shareSafety.reasons.map((reason) => reason.code);
-    const interrupted =
+    const preAnalysisInterrupted =
       sessionAbort.signal.aborted ||
       trace?.stopCause === "harness_aborted" ||
       trace?.completionReason === "harness_error";
-    const analysisSummary =
-      options.analyze === true && !interrupted && verify.ok && trace !== undefined
-        ? await runQuickPostAnalysis({
-            cacheDir,
-            runId,
-            brain,
-            maxUsd: input.maxUsd,
-            participantCostUsd,
-            signal: sessionAbort.signal,
-            log,
-          })
-        : undefined;
+    const rawAnalysis = await maybeRunQuickAnalysis({
+      requested: options.analyze === true,
+      interrupted: preAnalysisInterrupted,
+      verifyOk: verify.ok,
+      tracePresent: trace !== undefined,
+      cacheDir,
+      runId,
+      brain,
+      maxUsd: input.maxUsd,
+      participantCostUsd,
+      signal: sessionAbort.signal,
+      log,
+    });
+    const analysisSummary = scrubAnalysisSummary(
+      rawAnalysis,
+      input.navigationUrl,
+      input.displayUrl,
+    );
 
-    const warnings = [
-      ...cacheWarnings,
+    const rawWarnings: string[] = [
       ...(persona.warning === undefined ? [] : [persona.warning]),
       ...filterQuickStudyWarnings(outcome.result.warnings),
       ...(analysisSummary?.warnings ?? []),
-    ].map((item) => scrubQuickRunText(item, input.navigationUrl, input.displayUrl));
+    ];
     const observerPath = await resolveFinalQuickObserverPath({
       cacheDir,
       runId,
       initialObserver: outcome.result.observer,
       analysisSucceeded: analysisSummary?.ok === true,
-      warnings,
+      warnings: rawWarnings,
     });
+    rawWarnings.push(...(await pruneRetainedQuickRuns(cacheRoot, runId)));
+    const warnings = rawWarnings.map((item) =>
+      scrubQuickRunText(item, input.navigationUrl, input.displayUrl),
+    );
 
-    const analysisOk = analysisSummary === undefined || analysisSummary.ok;
-    const runOk = outcome.result.ok && verify.ok && analysisOk && !interrupted;
-    const error = resolveQuickRunError({
-      runOk,
-      interrupted,
-      ...(outcome.result.error === undefined ? {} : { outcomeError: outcome.result.error }),
-      verifyOk: verify.ok,
-      analysisOk,
-      ...(analysisSummary?.error === undefined ? {} : { analysisError: analysisSummary.error }),
-      navigationUrl: input.navigationUrl,
-      displayUrl: input.displayUrl,
-    });
-    const { apiKey: _unusedKey, ...brainSummary } = brain;
-    return {
-      schema: QUICK_RUN_SCHEMA,
-      ok: runOk,
+    return assembleQuickRunResult({
+      input,
+      brain,
+      ...(persona.label === undefined ? {} : { personaLabel: persona.label }),
       runId,
-      url: input.displayUrl,
-      mission: input.mission,
-      ...(persona.label === undefined ? {} : { persona: persona.label }),
-      brain: brainSummary,
-      inputMode: input.inputMode,
-      wallTimeSec: Number(((Date.now() - wallStartMs) / 1000).toFixed(2)),
-      estimatedCostUsd: combineQuickRunCost(participantCostUsd, analysisSummary),
-      ...(analysisSummary !== undefined ? { participantCostUsd } : {}),
-      steps,
-      ...(trace?.status ? { outcome: trace.status } : {}),
-      ...(summary ? { summary } : {}),
-      findings,
-      ...(warnings.length > 0 ? { warnings } : {}),
       cacheDir,
       ...(loaded !== null ? { bundleDir } : {}),
       ...(observerPath === undefined ? {} : { observerPath }),
-      verify: {
-        ok: verify.ok,
-        shareSafety: verify.shareSafety.status,
-        ...(verifyReasons.length > 0 ? { reasons: verifyReasons } : {}),
-      },
-      ...(analysisSummary === undefined ? {} : { analysis: analysisSummary }),
-      ...(error === undefined ? {} : { error }),
-    };
+      wallStartMs,
+      participantCostUsd,
+      steps,
+      ...(trace?.status ? { outcomeStatus: trace.status } : {}),
+      outcomeOk: outcome.result.ok,
+      ...(outcome.result.error === undefined ? {} : { outcomeError: outcome.result.error }),
+      summary,
+      findings,
+      warnings,
+      verify,
+      ...(analysisSummary === undefined ? {} : { analysisSummary }),
+      interrupted: preAnalysisInterrupted || sessionAbort.signal.aborted,
+    });
   } finally {
     unregisterAbort();
   }
@@ -627,10 +556,10 @@ export async function executeQuickRun(
 
   const persona = await resolveQuickPersona(process.cwd(), options.persona);
   const runId = mintQuickRunId();
+  let cacheRoot: string;
   let cacheDir: string;
-  let cacheWarnings: string[];
   try {
-    ({ cacheDir, warnings: cacheWarnings } = await prepareQuickRunCacheDir(
+    ({ root: cacheRoot, cacheDir } = await prepareQuickRunCacheDir(
       runId,
       process.cwd(),
       process.env,
@@ -673,8 +602,8 @@ export async function executeQuickRun(
       brain,
       persona,
       runId,
+      cacheRoot,
       cacheDir,
-      cacheWarnings,
       wallStartMs,
       participantTimeoutMs,
       options,

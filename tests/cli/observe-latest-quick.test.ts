@@ -5,7 +5,12 @@ import { Command, CommanderError } from "commander";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createProgram } from "../../src/cli/program.js";
-import { findLatestQuickRun, prepareQuickRunCacheDir } from "../../src/cli/quick-run-cache.js";
+import {
+  findLatestQuickRun,
+  prepareQuickRunCacheDir,
+  pruneRetainedQuickRuns,
+} from "../../src/cli/quick-run-cache.js";
+import { RUN_BUNDLE_SCHEMA } from "../../src/run/bundle.js";
 import { runDryRun } from "../../src/run/dry-run.js";
 
 const cleanup: string[] = [];
@@ -150,12 +155,14 @@ describe("humanish observe --latest-quick", () => {
 });
 
 describe("quick-run cache boundary and safe pruning", () => {
-  it("refuses repo-internal and symlinked roots, allows default and XDG cache from ~ or /, and prunes only finalized bundles", async () => {
+  it("refuses repo-internal destinations (even from ~) and symlinked roots, while allowing default and XDG cache from ~ or /", async () => {
     const fakeHome = await makeTempDir("humanish-quick-home-");
     const repoDir = await makeTempDir("humanish-quick-cwd-");
     const subDir = path.join(repoDir, "app");
+    const nestedHomeRepo = path.join(fakeHome, "project");
     await mkdir(path.join(repoDir, ".git"), { recursive: true });
     await mkdir(subDir, { recursive: true });
+    await mkdir(path.join(nestedHomeRepo, ".git"), { recursive: true });
     const outsideDir = await makeTempDir("humanish-quick-outside-");
     const symlinkRoot = path.join(outsideDir, "link-root");
     await symlink(outsideDir, symlinkRoot);
@@ -163,12 +170,21 @@ describe("quick-run cache boundary and safe pruning", () => {
     const runId = "quick-2026-12-30T01-02-03Z-abcdef";
     await expect(
       prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: repoDir }),
-    ).rejects.toThrow(/inside the repository/);
+    ).rejects.toThrow(/inside a git repository/);
     await expect(
       prepareQuickRunCacheDir(runId, subDir, {
         HUMANISH_QUICK_RUN_DIR: path.join(repoDir, "sibling-cache"),
       }),
-    ).rejects.toThrow(/inside the repository/);
+    ).rejects.toThrow(/inside a git repository/);
+    // Even invoked from ~, XDG_CACHE_HOME pointing into a git checkout is refused.
+    await expect(
+      prepareQuickRunCacheDir(
+        runId,
+        fakeHome,
+        { XDG_CACHE_HOME: path.join(nestedHomeRepo, ".cache") },
+        fakeHome,
+      ),
+    ).rejects.toThrow(/inside a git repository/);
     await expect(
       prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: symlinkRoot }),
     ).rejects.toThrow(/non-symlink directory/);
@@ -192,38 +208,62 @@ describe("quick-run cache boundary and safe pruning", () => {
     expect(xdgFromRoot.root).toBe(path.join(fakeHome, ".cache", "humanish", "quick-runs"));
     expect(await findLatestQuickRun(xdgHome, fakeHome, fakeHome)).toBeNull();
     expect(await findLatestQuickRun(xdgHome, path.parse(fakeHome).root, fakeHome)).toBeNull();
+  });
 
+  it("prunes finalized quick-runs (including state: finished and stale running), keeps live/unowned/malformed ones", async () => {
     const pruneRoot = await makeTempDir("humanish-quick-prune-");
-    const makeBundle = async (id: string, active: boolean) => {
+    const nowMs = Date.parse("2026-12-30T12:00:00Z");
+    const oldStamp = "2026-12-30T10:00:00Z";
+    const freshStamp = "2026-12-30T11:59:00Z";
+
+    const makeBundle = async (id: string, status?: Record<string, unknown>, validSchema = true) => {
       const dir = path.join(pruneRoot, id, ".humanish", "runs", id);
       await mkdir(dir, { recursive: true });
-      await writeFile(path.join(dir, "run.json"), "{}\n", "utf8");
-      if (active) {
-        await writeFile(
-          path.join(dir, "status.json"),
-          JSON.stringify({ state: "running" }),
-          "utf8",
-        );
+      const bundle = validSchema ? { schema: RUN_BUNDLE_SCHEMA, runId: id } : { wrong: true };
+      await writeFile(path.join(dir, "run.json"), `${JSON.stringify(bundle)}\n`, "utf8");
+      if (status !== undefined) {
+        await writeFile(path.join(dir, "status.json"), `${JSON.stringify(status)}\n`, "utf8");
       }
     };
-    await makeBundle("quick-2026-12-30T01-00-00Z-000001", false);
-    await makeBundle("quick-2026-12-30T02-00-00Z-000002", true);
-    await makeBundle("quick-2026-12-30T03-00-00Z-000003", false);
+
+    // Older finished run (state: "finished", older than 5 min) -> pruned.
+    await makeBundle("quick-2026-12-30T01-00-00Z-000001", {
+      state: "finished",
+      updatedAt: oldStamp,
+    });
+    // Stale running run (dead pid, older than 5 min) -> pruned.
+    await makeBundle("quick-2026-12-30T02-00-00Z-000002", {
+      state: "running",
+      pid: 999_999_999,
+      updatedAt: oldStamp,
+    });
+    // Live running run (fresh heartbeat + current pid) -> kept.
+    await makeBundle("quick-2026-12-30T03-00-00Z-000003", {
+      state: "running",
+      pid: process.pid,
+      updatedAt: freshStamp,
+    });
+    // Newest finalized run -> kept within maxRetained=2 alongside currentRunId.
+    await makeBundle("quick-2026-12-30T04-00-00Z-000004", {
+      state: "finished",
+      updatedAt: oldStamp,
+    });
+    // Malformed bundle (invalid schema) -> untouched by pruning and skipped by lookup.
+    await makeBundle("quick-2026-12-30T05-00-00Z-000005", undefined, false);
+    // Unowned folder -> untouched.
     await mkdir(path.join(pruneRoot, "unowned-folder"), { recursive: true });
 
-    const created = await prepareQuickRunCacheDir(
-      "quick-2026-12-30T04-00-00Z-000004",
-      outsideDir,
-      { HUMANISH_QUICK_RUN_DIR: pruneRoot },
-      fakeHome,
-      2,
-    );
-    expect(created.warnings).toEqual([]);
+    const currentRunId = "quick-2026-12-30T06-00-00Z-000006";
+    await mkdir(path.join(pruneRoot, currentRunId), { recursive: true });
+
+    const warnings = await pruneRetainedQuickRuns(pruneRoot, currentRunId, 2, nowMs);
+    expect(warnings).toEqual([]);
     const remaining = (await readdir(pruneRoot)).sort();
     expect(remaining).toEqual([
-      "quick-2026-12-30T02-00-00Z-000002",
       "quick-2026-12-30T03-00-00Z-000003",
       "quick-2026-12-30T04-00-00Z-000004",
+      "quick-2026-12-30T05-00-00Z-000005",
+      "quick-2026-12-30T06-00-00Z-000006",
       "unowned-folder",
     ]);
   });

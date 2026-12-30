@@ -162,15 +162,32 @@ function probeHostPort(
 async function probeSinglePort(port: number, timeoutMs: number): Promise<DetectedDevServer | null> {
   const startedAt = Date.now();
   const localhostUrl = `http://localhost:${port}`;
-  const ipv4 = await probeHostPort("127.0.0.1", port, timeoutMs, localhostUrl);
-  if (ipv4.state === "found") return ipv4.server;
-  const remaining = timeoutMs - (Date.now() - startedAt);
-  if (remaining < 25) return null;
-  // When IPv4 was refused, `localhost` resolves cleanly to the IPv6 listener; when a distinct
-  // non-web service answered on 127.0.0.1, advertise `[::1]` so Chrome hits the same origin.
-  const ipv6Url = ipv4.state === "refused" ? localhostUrl : `http://[::1]:${port}`;
-  const ipv6 = await probeHostPort("::1", port, remaining, ipv6Url);
-  return ipv6.state === "found" ? ipv6.server : null;
+  const [ipv4, ipv6] = await Promise.all([
+    probeHostPort("127.0.0.1", port, timeoutMs, localhostUrl),
+    probeHostPort("::1", port, timeoutMs, localhostUrl),
+  ]);
+
+  if (ipv4.state === "found" && ipv6.state === "refused") return ipv4.server;
+  if (ipv6.state === "found" && ipv4.state === "refused") return ipv6.server;
+  if (ipv4.state === "found" && ipv6.state === "found") {
+    if (ipv4.server.title === ipv6.server.title) return ipv4.server;
+    // Distinct apps are bound to 127.0.0.1 and ::1 on the same port; verify the literal IPv4
+    // authority before recommending it so Chrome hits the same app that answered.
+    const remaining = Math.max(50, timeoutMs - (Date.now() - startedAt));
+    const verified = await probeHostPort("127.0.0.1", port, remaining, `http://127.0.0.1:${port}`);
+    return verified.state === "found" ? verified.server : null;
+  }
+  if (ipv4.state === "found") {
+    const remaining = Math.max(50, timeoutMs - (Date.now() - startedAt));
+    const verified = await probeHostPort("127.0.0.1", port, remaining, `http://127.0.0.1:${port}`);
+    return verified.state === "found" ? verified.server : null;
+  }
+  if (ipv6.state === "found") {
+    const remaining = Math.max(50, timeoutMs - (Date.now() - startedAt));
+    const verified = await probeHostPort("::1", port, remaining, `http://[::1]:${port}`);
+    return verified.state === "found" ? verified.server : null;
+  }
+  return null;
 }
 
 /**
