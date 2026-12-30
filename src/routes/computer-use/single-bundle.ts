@@ -67,6 +67,8 @@ function browserPlace(args: SingleParticipantBundleArgs): string {
   switch (runnerSubstrate(args)) {
     case "local-desktop":
       return "in a browser on a local VM";
+    case "local-cdp":
+      return "in a local Chromium browser over CDP";
     case "local-filesystem":
       return "in process, with no desktop";
     default:
@@ -292,10 +294,14 @@ function singleEvents(args: SingleParticipantBundleArgs, view: ParticipantView):
               : args.entryKind === "local-app"
                 ? `Subject app declared at ${publicAppUrl}: a running local dev server driven in this process, with no clone and no E2B desktop. Provenance: provided by the caller and unpinned, because a running dev server has no commit to pin.`
                 : !isLoopbackUrl(args.appUrl)
-                  ? `Subject app declared at ${publicAppUrl} (opened from a browser in the ${runnerSubstrate(args) === "local-desktop" ? "local VM" : "desktop sandbox"}).`
+                  ? runnerSubstrate(args) === "local-cdp"
+                    ? `Subject app declared at ${publicAppUrl} (opened in a local Chromium browser over CDP).`
+                    : `Subject app declared at ${publicAppUrl} (opened from a browser in the ${runnerSubstrate(args) === "local-desktop" ? "local VM" : "desktop sandbox"}).`
                   : runnerSubstrate(args) === "local-desktop"
                     ? `Subject app declared at ${publicAppUrl} (the host's loopback, opened from a browser on a local VM).`
-                    : `Subject app declared at ${publicAppUrl} (loopback inside the desktop sandbox).`,
+                    : runnerSubstrate(args) === "local-cdp"
+                      ? `Subject app declared at ${publicAppUrl} (loopback, opened in a local Chromium browser over CDP).`
+                      : `Subject app declared at ${publicAppUrl} (loopback inside the desktop sandbox).`,
         }),
     args.session
       ? participantEvent(SINGLE, {

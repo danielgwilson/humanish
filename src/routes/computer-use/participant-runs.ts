@@ -7,6 +7,7 @@ import {
   isLocalBrowserStudy,
   LOCAL_BROWSER_LIFETIME_MS,
 } from "../../substrates/local/runtime-config.js";
+import { isLocalCdpStudy } from "../../substrates/local-cdp/config.js";
 import type { ComputerUsePlan } from "../../study/plan-types.js";
 import { resolveParticipant } from "../../run/participant.js";
 import { type StudyConfig } from "../../study/types.js";
@@ -64,6 +65,7 @@ export function defaultSessionTimeoutMs(config: StudyConfig, ceilingMs: number):
 export function resolveParticipantSandboxMs(config: StudyConfig, ceilingMs: number): number {
   if (isLocalBrowserStudy(config)) return LOCAL_BROWSER_LIFETIME_MS;
   const timeoutMs = config.execution?.timeoutMs ?? defaultSessionTimeoutMs(config, ceilingMs);
+  if (isLocalCdpStudy(config)) return timeoutMs;
   const provisionedRoute =
     config.subject.source === "clone" || config.subject.source === "local-tree";
   return (

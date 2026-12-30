@@ -86,6 +86,7 @@ function isFeedbackSubstrate(value: unknown): value is RunFeedbackCandidate["sub
     value === "e2b-desktop" ||
     value === "modal-desktop" ||
     value === "local-desktop" ||
+    value === "local-cdp" ||
     value === "e2b-terminal" ||
     value === "local-filesystem" ||
     value === "codex-app-server" ||

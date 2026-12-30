@@ -299,6 +299,8 @@ export type CuaActorStudyErrorCode =
   | "HUMANISH_COMPUTER_USE_EXECUTOR_NO_PROVIDER"
   | "HUMANISH_COMPUTER_USE_LOCAL_APP_NO_EXECUTOR"
   | "HUMANISH_COMPUTER_USE_LOCAL_DESKTOP_MISSING"
+  // No local Chrome or Chromium binary could be found for execution.target: local-cdp.
+  | "HUMANISH_COMPUTER_USE_LOCAL_BROWSER_MISSING"
   // A local study runs more desktops at once than the Mac's Lima VM holds. Refused before any
   // desktop, sandbox or model call; the message says how to run it.
   | "HUMANISH_COMPUTER_USE_LOCAL_CAPACITY_EXCEEDED"

@@ -12,6 +12,7 @@ import type { StudyCommsExternal } from "../../study/types.js";
 import type { LocalAgentRefusal } from "../../actors/local-agent/readiness.js";
 import { catchTokenOf, catchTokenRefusal } from "../../comms/external-evidence.js";
 import { externalCatchHealthy } from "../../comms/sandbox-catch.js";
+import { findLocalBrowser } from "../../substrates/local-cdp/browser.js";
 import type { CuaActorStudyErrorCode } from "./types.js";
 
 /** The computer-use code for each local-agent refusal; shared-world keeps the same kinds. */
@@ -36,8 +37,10 @@ export async function liveCuaRejection(args: {
   /** The plan's requirements: which keys and subject env names this run needs. */
   requirements: ComputerUsePlan["requirements"];
   externalCommsConfig: StudyCommsExternal | undefined;
+  /** Test seam replacing local Chrome/Chromium discovery for host-browser requirements. */
+  findBrowser?: typeof findLocalBrowser;
 }): Promise<{ code: CuaActorStudyErrorCode; message: string } | undefined> {
-  const { caps, brain, env, requirements, externalCommsConfig } = args;
+  const { caps, brain, env, requirements, externalCommsConfig, findBrowser } = args;
   return firstLiveRefusal<CuaActorStudyErrorCode>([
     // The plan lists OPENAI_API_KEY only for an openai brain (a signed-in local agent or the
     // caller's provider needs none) and E2B_API_KEY only when this run creates hosted desktops.
@@ -50,6 +53,7 @@ export async function liveCuaRejection(args: {
           `Live computer-use studies need ${names} in the environment (values are never persisted).`,
         suggestLocalAgent: true,
       }),
+    () => hostBrowserCheck(requirements, env, findBrowser),
     // A caller's createProvider makes the brain `caller`, so only the study's own local agent is
     // checked.
     () => localAgentCheck({ brain, env, caps, codes: LOCAL_AGENT_REFUSAL_CODES }),
@@ -62,6 +66,21 @@ export async function liveCuaRejection(args: {
       }),
     () => externalCatchCheck(externalCommsConfig, env),
   ]);
+}
+
+async function hostBrowserCheck(
+  requirements: ComputerUsePlan["requirements"],
+  env: Record<string, string | undefined>,
+  findBrowser: typeof findLocalBrowser = findLocalBrowser,
+): Promise<LiveRefusal<CuaActorStudyErrorCode> | undefined> {
+  if (!requirements.some((requirement) => requirement.kind === "host-browser")) return undefined;
+  const binary = await findBrowser(env);
+  if (binary !== null) return undefined;
+  return {
+    code: "HUMANISH_COMPUTER_USE_LOCAL_BROWSER_MISSING",
+    message:
+      "No local Chrome or Chromium binary was found for execution.target: local-cdp. Install Chrome or Chromium, run `npx playwright-core install chromium`, or set HUMANISH_BROWSER_COMMAND.",
+  };
 }
 
 /**

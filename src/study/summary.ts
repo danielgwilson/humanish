@@ -1,4 +1,6 @@
 import { isLocalBrowserStudy } from "../substrates/local/runtime-config.js";
+import { isLocalCdpStudy } from "../substrates/local-cdp/config.js";
+import { findLocalBrowser } from "../substrates/local-cdp/browser.js";
 import { localRuntimeStatus, type LocalRuntimeStatus } from "../substrates/local/runtime.js";
 // What a study is, for the surface that has to describe it before you spend money.
 //
@@ -223,7 +225,9 @@ export async function readStudySummary(
             inspected.config.execution?.desktop?.media !== undefined ||
             inspected.config.execution?.desktop?.recording !== undefined,
         })
-      : undefined;
+      : options.checkKeys === true && isLocalCdpStudy(inspected.config)
+        ? await localCdpSummaryRuntime(options.env)
+        : undefined;
   const participantReadiness =
     options.checkKeys === true &&
     isLocalBrowserStudy(inspected.config) &&
@@ -272,4 +276,23 @@ function defaultModelOf(actor: StudyConfig["actor"], route: StudyRoute | undefin
   if (route === "terminal") return DEFAULT_CODEX_MODEL;
   const resolved = actorParticipantModel(actor);
   return resolved?.ok === true ? resolved.model : DEFAULT_OPENAI_CU_MODEL;
+}
+
+async function localCdpSummaryRuntime(
+  env: NodeJS.ProcessEnv | undefined,
+): Promise<Pick<LocalRuntimeStatus, "ok" | "installed" | "message">> {
+  const binary = await findLocalBrowser(env ?? process.env);
+  if (binary === null) {
+    return {
+      ok: false,
+      installed: false,
+      message:
+        "No local Chrome or Chromium binary was found. Install Chrome or Chromium or set HUMANISH_BROWSER_COMMAND.",
+    };
+  }
+  return {
+    ok: true,
+    installed: true,
+    message: `Local CDP browser ready (${binary.familyLabel}, source: ${binary.source}).`,
+  };
 }

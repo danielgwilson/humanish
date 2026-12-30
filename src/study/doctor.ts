@@ -1,5 +1,7 @@
 import path from "node:path";
 import { isLocalBrowserStudy, localStudySetsScreens } from "../substrates/local/runtime-config.js";
+import { isLocalCdpStudy } from "../substrates/local-cdp/config.js";
+import { findLocalBrowser } from "../substrates/local-cdp/browser.js";
 import { localRuntimeStatus, type LocalRuntimeStatus } from "../substrates/local/runtime.js";
 import {
   capacityShortfall,
@@ -308,6 +310,7 @@ export async function studySetupChecks(args: StudySetupCheckArgs): Promise<{
   // This flag controls the hosted desktop SDK check as well as its API key.
   const desktop = keys.includes("E2B_API_KEY");
   const local = isLocalBrowserStudy(config);
+  const localCdp = isLocalCdpStudy(config);
   // One account check, shared by the local participant row and the Codex analysis row.
   let accountReadiness: Promise<CodexReadiness> | undefined;
   const checkAccount: AccountReadiness = () =>
@@ -316,7 +319,11 @@ export async function studySetupChecks(args: StudySetupCheckArgs): Promise<{
     ));
   const plan = planned.planned.plan;
   const desktopsAtOnce = plan.route === "computer-use" ? plan.concurrency : undefined;
-  const localChecks = local ? await localBrowserChecks(config, args, desktopsAtOnce) : undefined;
+  const localChecks = local
+    ? await localBrowserChecks(config, args, desktopsAtOnce)
+    : localCdp
+      ? await localCdpBrowserChecks(config, args)
+      : undefined;
   if (localChecks !== undefined) checks.push(...localChecks.checks);
   if (config.comms?.email?.kind === "real")
     checks.push(await realEmailCheck(config.comms.email.connection, keys, args));
@@ -387,6 +394,40 @@ async function localBrowserChecks(
     ...(runtime.ok && runtime.installed && screens === undefined
       ? {}
       : { next: screens ?? runtime.message }),
+  };
+}
+
+/** Host Chrome or Chromium readiness and optional captured inbox for execution.target: local-cdp. */
+async function localCdpBrowserChecks(
+  config: StudyConfig,
+  args: StudySetupCheckArgs,
+): Promise<{ checks: Check[]; next?: string }> {
+  const checks: Check[] = [];
+  const binary = await findLocalBrowser(args.env);
+  const missingMessage =
+    "No local Chrome or Chromium binary was found. Install Chrome or Chromium, run `npx playwright-core install chromium`, or set HUMANISH_BROWSER_COMMAND.";
+  checks.push({
+    name: "local CDP browser",
+    ok: binary !== null,
+    message:
+      binary !== null
+        ? `Ready (${binary.familyLabel}, source: ${binary.source}). Launches isolated local Chromium profiles over CDP with no Docker, KVM or E2B account.`
+        : missingMessage,
+  });
+  const email = config.comms?.email;
+  if (email?.kind === "fake" && email.external) {
+    const healthy = await externalCatchHealthy(email.external, { timeoutMs: 5000 });
+    checks.push({
+      name: "local captured inbox",
+      ok: healthy,
+      message: healthy
+        ? "Recipient inbox routes are ready. Point your app's email sends at this catch; delivery remains untested. No mailbox-provider credentials are needed, and this does not receive arbitrary internet mail."
+        : `Captured inbox is unavailable or outdated. Start or upgrade and restart ${cli("comms catch")}, then check comms.email.external.catchBaseUrl (and inboxBaseUrl if set). No participant was allocated.`,
+    });
+  }
+  return {
+    checks,
+    ...(binary === null ? { next: missingMessage } : {}),
   };
 }
 

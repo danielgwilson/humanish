@@ -174,6 +174,12 @@ export type ComputerUseRunner =
       readonly participants: NonEmpty<ComputerUseParticipant>;
       readonly subject: AppUrlSubject;
     }
+  | {
+      readonly desktop: "local-cdp";
+      readonly brain: Brain;
+      readonly participants: NonEmpty<ComputerUseParticipant>;
+      readonly subject: AppUrlSubject;
+    }
   /** The caller's executor and provider together; one participant. */
   | {
       readonly desktop: "in-process";

@@ -510,6 +510,7 @@ export interface StudyActor {
 
 type StudyExecutionTarget =
   | "local"
+  | "local-cdp"
   | "e2b-desktop"
   | "e2b-terminal"
   | "modal-desktop"

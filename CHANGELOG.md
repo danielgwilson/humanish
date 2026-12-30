@@ -21,6 +21,15 @@ The Unreleased section holds the full notes for the next version until it is tag
   evaluating it) and `BLOCKED.` (something prevented trying the core task). This changes the prompt
   digest of computer-use and shared-world participants and shifts `declaredOutcome` rates relative
   to 0.162.0.
+- Computer-use `app-url` studies can now set `execution.target: local-cdp` to drive host Chrome or
+  Chromium directly over the Chrome DevTools Protocol through the bundled `playwright-core` package,
+  with no Docker, KVM or E2B account required. Each participant starts in a fresh ephemeral
+  `userDataDir` cleaned up on exit, launches with non-webdriver flags and a standard desktop Chrome
+  user-agent with matching viewport and screen dimensions, enforces a browser-trust URL boundary
+  (loopback by default, public targets only with `policies.allowPublicTargets: true`), supports
+  native DOM `stopWhen.textIncludes` probes, mobile viewport emulation (`execution.desktop.fidelity`),
+  and browser time zones, and defaults to paced human input (character-by-character CDP key events
+  and Fitts's-law pointer glides honoring `execution.pointer`).
 
 ## 0.162.0: Every command reads a run's state the same way, and a remote run reports like a local one (2026-12-13)
 
