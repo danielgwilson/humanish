@@ -90,9 +90,18 @@ function sharedTypes(a: unknown, b: unknown): string[] {
   return [...shared];
 }
 
+/** Apply `other`'s additionalProperties constraint to a property declared only on one side. */
+function restrictByAdditional(prop: unknown, otherAdditional: unknown): unknown {
+  if (otherAdditional === false) return false;
+  if (typeof otherAdditional === "object" && otherAdditional !== null)
+    return { allOf: [prop, otherAdditional] };
+  return prop;
+}
+
 /**
  * Two schemas a value must both satisfy, as one: types and fixed values intersect, required fields
  * add up, and a property, items or additionalProperties both constrain becomes their `allOf`.
+ * A side with `additionalProperties: false` forbids properties declared only on the other side.
  * False when nothing satisfies both.
  */
 function intersect(a: Schema, b: Schema): Schema {
@@ -101,25 +110,47 @@ function intersect(a: Schema, b: Schema): Schema {
   if (b === true) return a;
   const out: Record<string, unknown> = { ...a };
   for (const [key, value] of Object.entries(b)) {
+    if (key === "properties") continue;
     if (!(key in out)) out[key] = value;
-    else if (key === "properties") {
-      const merged = { ...record(out.properties) };
-      for (const [name, schema] of Object.entries(record(value)))
-        merged[name] = name in merged ? { allOf: [merged[name], schema] } : schema;
-      out.properties = merged;
-    } else if (key === "required")
+    else if (key === "required")
       out.required = [...new Set([...list(out.required), ...list(value)])];
     else if (key === "type") out.type = sharedTypes(out.type, value);
     else if (key === "enum") out.enum = list(out.enum).filter((item) => list(value).includes(item));
     else if (key === "const") {
       if (out.const !== value) out.enum = [];
-    } else if (key === "items" || key === "additionalProperties")
-      out[key] = { allOf: [out[key], value] };
+    } else if (key === "additionalProperties") {
+      if (out.additionalProperties === false || value === false) out.additionalProperties = false;
+      else if (out.additionalProperties === true) out.additionalProperties = value;
+      else if (value !== true)
+        out.additionalProperties = { allOf: [out.additionalProperties, value] };
+    } else if (key === "items") out[key] = { allOf: [out[key], value] };
     else out[key] = value;
+  }
+  const aProps = a.properties !== undefined ? record(a.properties) : undefined;
+  const bProps = b.properties !== undefined ? record(b.properties) : undefined;
+  if (aProps !== undefined || bProps !== undefined) {
+    const merged: Record<string, unknown> = {};
+    for (const name of new Set([...Object.keys(aProps ?? {}), ...Object.keys(bProps ?? {})])) {
+      const inA = aProps !== undefined && Object.hasOwn(aProps, name);
+      const inB = bProps !== undefined && Object.hasOwn(bProps, name);
+      if (inA && inB) merged[name] = { allOf: [aProps[name], bProps[name]] };
+      else if (inA) merged[name] = restrictByAdditional(aProps[name], b.additionalProperties);
+      else merged[name] = restrictByAdditional(bProps![name], a.additionalProperties);
+    }
+    out.properties = merged;
   }
   if ("const" in out && "enum" in out) {
     out.enum = list(out.enum).filter((item) => item === out.const);
     delete out.const;
+  }
+  const props = out.properties !== undefined ? record(out.properties) : undefined;
+  for (const req of list(out.required)) {
+    if (typeof req !== "string") continue;
+    if (props !== undefined && Object.hasOwn(props, req)) {
+      if (props[req] === false) return false;
+    } else if (out.additionalProperties === false) {
+      return false;
+    }
   }
   const empty = (key: string) => Array.isArray(out[key]) && list(out[key]).length === 0;
   return empty("type") || empty("enum") ? false : out;
@@ -223,16 +254,15 @@ function selects(schema: ProtocolSchema, node: Schema, field: string, value: str
 }
 
 /**
- * The alternatives at `path` under a definition, and each container on the way. A step is
+ * The alternatives at `fieldPath` starting from `start`, and each container on the way. A step is
  * `name`, `name[]` (its array items) or `{field=value}` (the union branches with that value).
  */
-function walk(
+function walkNodes(
   schema: ProtocolSchema,
-  definition: string,
+  start: Schema[],
   fieldPath: string,
 ): { nodes: Schema[]; containers: Container[] } {
-  const root = schema.definitions.get(definition);
-  let nodes = root === undefined ? [] : alternatives(schema, root);
+  let nodes = start;
   const containers: Container[] = [];
   const done: string[] = [];
   for (const segment of fieldPath === "" ? [] : fieldPath.split(".")) {
@@ -255,6 +285,16 @@ function walk(
     done.push(segment);
   }
   return { nodes, containers };
+}
+
+/** The alternatives at `fieldPath` under a definition, and each container on the way. */
+function walk(
+  schema: ProtocolSchema,
+  definition: string,
+  fieldPath: string,
+): { nodes: Schema[]; containers: Container[] } {
+  const root = schema.definitions.get(definition);
+  return walkNodes(schema, root === undefined ? [] : alternatives(schema, root), fieldPath);
 }
 
 /** A field's alternatives at `path` under a definition, or none when the field is gone. */
@@ -337,12 +377,187 @@ function checkRead(
     found.additions.add(`${owner} ${rule.path} now also allows ${added.join(", ")}`);
 }
 
+interface DescendantRule {
+  readonly relPath: string;
+  readonly rule: ProtocolSentField;
+}
+
+const UNMODELED_CONSTRAINTS = [
+  "not",
+  "if",
+  "then",
+  "else",
+  "pattern",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "minProperties",
+  "maxProperties",
+  "format",
+  "dependentRequired",
+  "dependencies",
+  "patternProperties",
+  "propertyNames",
+  "multipleOf",
+  "uniqueItems",
+  "contains",
+] as const;
+
+function descendantsOf(parentPath: string, rules: readonly ProtocolSentField[]): DescendantRule[] {
+  const prefix = parentPath === "" ? "" : `${parentPath}.`;
+  return rules
+    .filter((candidate) => candidate.path !== parentPath && candidate.path.startsWith(prefix))
+    .map((candidate) => ({ relPath: candidate.path.slice(prefix.length), rule: candidate }));
+}
+
+function unsentFields(node: Schema, fields: readonly string[]): string[] {
+  return typeof node === "object"
+    ? list(node.required).filter(
+        (field): field is string => typeof field === "string" && !fields.includes(field),
+      )
+    : [];
+}
+
+function acceptsFieldName(schema: ProtocolSchema, node: Schema, field: string): boolean {
+  if (typeof node !== "object") return node;
+  if (node.properties === undefined && node.additionalProperties === undefined) return true;
+  return property(schema, node, field).length > 0;
+}
+
+function nodesAcceptRuleShape(
+  schema: ProtocolSchema,
+  nodes: Schema[],
+  rule: ProtocolSentField,
+): boolean {
+  if (nodes.length === 0) return false;
+  for (const type of rule.sends)
+    if (!nodes.some((node) => accepts(typesOf(node), type))) return false;
+  for (const value of rule.expects ?? [])
+    if (!nodes.some((node) => allows(node, value))) return false;
+  if (rule.fields !== undefined) {
+    const objectNodes = nodes.filter((node) => accepts(typesOf(node), "object"));
+    if (!objectNodes.some((node) => rule.fields!.every((f) => acceptsFieldName(schema, node, f))))
+      return false;
+  }
+  return true;
+}
+
+function branchAcceptsSentObject(
+  schema: ProtocolSchema,
+  node: Schema,
+  fields: readonly string[],
+  descendants: readonly DescendantRule[],
+): boolean {
+  if (!fields.every((field) => acceptsFieldName(schema, node, field))) return false;
+  return descendants.every(({ relPath, rule }) =>
+    nodesAcceptRuleShape(schema, walkNodes(schema, [node], relPath).nodes, rule),
+  );
+}
+
+/** Whether a single `oneOf` branch is provably satisfied by the sent object shape. */
+function payloadSatisfiesOneOfBranch(
+  schema: ProtocolSchema,
+  branch: Schema,
+  fields: readonly string[],
+  descendants: readonly DescendantRule[],
+  seen: Set<string>,
+): boolean {
+  return alternatives(schema, branch, seen).some((alt) => {
+    if (typeof alt === "boolean") return alt;
+    if (UNMODELED_CONSTRAINTS.some((key) => key in alt)) return false;
+    if (!accepts(typesOf(alt), "object")) return false;
+    if (unsentFields(alt, fields).length > 0) return false;
+    const props = record(alt.properties);
+    for (const field of fields) {
+      if (Object.hasOwn(props, field)) {
+        if (property(schema, alt, field).length === 0) return false;
+      } else if (alt.additionalProperties === false) {
+        return false;
+      }
+    }
+    return descendants.every(({ relPath, rule }) => {
+      const rootField = relPath.split(".")[0]!.replace(/\[\]$/, "");
+      if (!Object.hasOwn(props, rootField) && alt.additionalProperties === undefined) return true;
+      const reached = walkNodes(schema, [alt], relPath).nodes;
+      if (reached.some((n) => typeof n === "object" && UNMODELED_CONSTRAINTS.some((k) => k in n)))
+        return false;
+      return nodesAcceptRuleShape(schema, reached, rule);
+    });
+  });
+}
+
+/** True when a sent object provably matches more than one branch of an enclosing `oneOf`. */
+function hasOneOfConflict(
+  schema: ProtocolSchema,
+  node: Schema,
+  fields: readonly string[],
+  descendants: readonly DescendantRule[],
+  seen = new Set<string>(),
+): boolean {
+  if (typeof node !== "object") return false;
+  if (typeof node.$ref === "string") {
+    const name = node.$ref.split("/").pop()!;
+    const target = schema.definitions.get(name);
+    if (target === undefined || seen.has(name)) return false;
+    return hasOneOfConflict(schema, target, fields, descendants, new Set([...seen, name]));
+  }
+  for (const member of list(node.allOf))
+    if (hasOneOfConflict(schema, member as Schema, fields, descendants, seen)) return true;
+  const oneOfBranches = list(node.oneOf);
+  if (oneOfBranches.length > 1) {
+    const matched = oneOfBranches.filter((branch) =>
+      payloadSatisfiesOneOfBranch(schema, branch as Schema, fields, descendants, seen),
+    );
+    if (matched.length > 1) return true;
+    if (
+      matched.length === 1 &&
+      hasOneOfConflict(schema, matched[0] as Schema, fields, descendants, seen)
+    )
+      return true;
+  }
+  const anyOfBranches = list(node.anyOf);
+  if (anyOfBranches.length > 0) {
+    const valid = anyOfBranches.filter((branch) =>
+      alternatives(schema, branch as Schema, seen).some(
+        (alt) =>
+          accepts(typesOf(alt), "object") &&
+          branchAcceptsSentObject(schema, alt, fields, descendants) &&
+          unsentFields(alt, fields).length === 0,
+      ),
+    );
+    if (
+      valid.length > 0 &&
+      valid.every((branch) => hasOneOfConflict(schema, branch as Schema, fields, descendants, seen))
+    )
+      return true;
+  }
+  return false;
+}
+
+function reportUnsent(where: string, sets: readonly string[][], found: Findings): void {
+  const minLength = Math.min(...sets.map((missing) => missing.length));
+  if (minLength === 0 || !Number.isFinite(minLength)) return;
+  const shortest = sets.filter((missing) => missing.length === minLength);
+  const unique = [...new Map(shortest.map((missing) => [missing.join(", "), missing])).values()];
+  const detail =
+    unique.length === 1
+      ? unique[0]!.join(", ")
+      : `one of (${unique.map((missing) => missing.join(", ")).join(") or (")})`;
+  found.incompatibilities.add(`${where} now requires ${detail}, which humanish does not send`);
+}
+
 /** A sent field: some alternative still accepts each type and value humanish sends there. */
 function checkSent(
   schema: ProtocolSchema,
   owner: string,
   definition: string,
   rule: ProtocolSentField,
+  allRules: readonly ProtocolSentField[],
   found: Findings,
 ): void {
   const nodes = resolveField(schema, definition, rule.path);
@@ -361,26 +576,47 @@ function checkSent(
   if (fields === undefined) return;
   const objectNodes = nodes.filter((node) => accepts(typesOf(node), "object"));
   if (objectNodes.length === 0) return;
-  const acceptsSentFields = (node: Schema): boolean => {
-    if (typeof node !== "object") return node;
-    if (node.properties === undefined && node.additionalProperties === undefined) return true;
-    return fields.every((field) => property(schema, node, field).length > 0);
-  };
-  const unsentFor = (node: Schema): string[] =>
-    typeof node === "object"
-      ? list(node.required).filter(
-          (field): field is string => typeof field === "string" && !fields.includes(field),
-        )
-      : [];
-  if (objectNodes.some((node) => acceptsSentFields(node) && unsentFor(node).length === 0)) return;
-  const matching = objectNodes.filter(acceptsSentFields);
-  const candidates = (matching.length > 0 ? matching : objectNodes).map(unsentFor);
-  const minUnsent = Math.min(...candidates.map((missing) => missing.length));
-  const unsent = [...new Set(candidates.filter((missing) => missing.length === minUnsent).flat())];
-  if (unsent.length > 0)
-    found.incompatibilities.add(
-      `${where} now requires ${unsent.join(", ")}, which humanish does not send`,
+  const descendants = descendantsOf(rule.path, allRules);
+  const matching = objectNodes.filter((node) =>
+    branchAcceptsSentObject(schema, node, fields, descendants),
+  );
+  if (matching.length === 0) {
+    const uncoveredMissing = fields.filter((field) => {
+      const covered = descendants.some(
+        ({ relPath }) =>
+          relPath === field || relPath.startsWith(`${field}.`) || relPath.startsWith(`${field}[`),
+      );
+      return !covered && !objectNodes.some((node) => acceptsFieldName(schema, node, field));
+    });
+    for (const field of uncoveredMissing)
+      found.incompatibilities.add(`${where} ${field} is no longer accepted`);
+    const allFieldsAcceptedSomewhere = fields.every((field) =>
+      objectNodes.some((node) => acceptsFieldName(schema, node, field)),
     );
+    const descendantsPassGlobally = descendants.every(({ relPath, rule: child }) =>
+      nodesAcceptRuleShape(schema, walkNodes(schema, objectNodes, relPath).nodes, child),
+    );
+    if (allFieldsAcceptedSomewhere && descendantsPassGlobally) {
+      found.incompatibilities.add(
+        `${where} has no single schema branch accepting all fields humanish sends`,
+      );
+      return;
+    }
+    const unsentSets = objectNodes.map((node) => unsentFields(node, fields));
+    if (unsentSets.every((missing) => missing.length > 0)) reportUnsent(where, unsentSets, found);
+    return;
+  }
+  if (matching.some((node) => unsentFields(node, fields).length === 0)) {
+    const root = rule.path === "" ? schema.definitions.get(definition) : undefined;
+    if (root !== undefined && hasOneOfConflict(schema, root, fields, descendants))
+      found.incompatibilities.add(`${where} matches multiple oneOf branches`);
+    return;
+  }
+  reportUnsent(
+    where,
+    matching.map((node) => unsentFields(node, fields)),
+    found,
+  );
 }
 
 function checkReads(
@@ -409,7 +645,7 @@ export function checkProtocol(schema: ProtocolSchema, contract: ProtocolContract
       continue;
     }
     for (const rule of request.params)
-      checkSent(schema, `${request.method} request`, params, rule, found);
+      checkSent(schema, `${request.method} request`, params, rule, request.params, found);
     const response = request.response;
     if (response && present(response.definition, `${request.method}'s response`))
       checkReads(schema, `${request.method} response`, response.definition, response.reads, found);
@@ -420,7 +656,7 @@ export function checkProtocol(schema: ProtocolSchema, contract: ProtocolContract
     const reply = message.reply;
     if (reply && present(reply.definition, `${message.method}'s reply`))
       for (const rule of reply.sends)
-        checkSent(schema, `${message.method} reply`, reply.definition, rule, found);
+        checkSent(schema, `${message.method} reply`, reply.definition, rule, reply.sends, found);
   }
   // The carriers in every notification, including the consumed ones outside ServerNotification.
   const notifications = new Map(schema.notificationParams);
