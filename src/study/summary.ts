@@ -1,4 +1,6 @@
 import { isLocalBrowserStudy } from "../substrates/local/runtime-config.js";
+import { isLocalCdpStudy } from "../substrates/local-cdp/config.js";
+import { findLocalBrowser } from "../substrates/local-cdp/browser.js";
 import { localRuntimeStatus, type LocalRuntimeStatus } from "../substrates/local/runtime.js";
 // What a study is, for the surface that has to describe it before you spend money.
 //
@@ -24,7 +26,7 @@ import {
 } from "../actors/computer-use/openai-provider.js";
 import { inspectStudyManifest } from "./discover.js";
 import { computerUseParticipantCount, isComputerUseComposition } from "./routing.js";
-import type { StudyConfig } from "./types.js";
+import type { StudyConfig, StudyDesktopBrowser } from "./types.js";
 import type { StudyRoute } from "./routing.js";
 import { actorParticipantModel } from "../actors/computer-use/models.js";
 import { probeKeySources, type KeyResolutionDeps } from "../keys/key-resolution.js";
@@ -223,7 +225,9 @@ export async function readStudySummary(
             inspected.config.execution?.desktop?.media !== undefined ||
             inspected.config.execution?.desktop?.recording !== undefined,
         })
-      : undefined;
+      : options.checkKeys === true && isLocalCdpStudy(inspected.config)
+        ? await localCdpSummaryRuntime(options.env, inspected.config.execution?.desktop?.browser)
+        : undefined;
   const participantReadiness =
     options.checkKeys === true &&
     isLocalBrowserStudy(inspected.config) &&
@@ -272,4 +276,25 @@ function defaultModelOf(actor: StudyConfig["actor"], route: StudyRoute | undefin
   if (route === "terminal") return DEFAULT_CODEX_MODEL;
   const resolved = actorParticipantModel(actor);
   return resolved?.ok === true ? resolved.model : DEFAULT_OPENAI_CU_MODEL;
+}
+
+async function localCdpSummaryRuntime(
+  env: NodeJS.ProcessEnv | undefined,
+  requestedBrowser: StudyDesktopBrowser | undefined,
+): Promise<Pick<LocalRuntimeStatus, "ok" | "installed" | "message">> {
+  const binary = await findLocalBrowser(env ?? process.env, requestedBrowser);
+  if (binary === null) {
+    const label =
+      requestedBrowser && requestedBrowser !== "default" ? requestedBrowser : "Chrome or Chromium";
+    return {
+      ok: false,
+      installed: false,
+      message: `No local ${label} binary was found. Install ${label} or set HUMANISH_BROWSER_COMMAND.`,
+    };
+  }
+  return {
+    ok: true,
+    installed: true,
+    message: `Local CDP browser ready (${binary.familyLabel}, source: ${binary.source}).`,
+  };
 }

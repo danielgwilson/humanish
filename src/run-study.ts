@@ -45,6 +45,7 @@ import { type RunScorerProvenance } from "./run/bundle.js";
 import type { RunStudyProvenance } from "./run/study-provenance.js";
 import { publicRunResult } from "./run/sandbox-ids.js";
 import { isLocalBrowserStudy, localBrowserDefaults } from "./substrates/local/runtime-config.js";
+import { isLocalCdpStudy } from "./substrates/local-cdp/config.js";
 
 /**
  * Runs a study on its route. The options are checked against the route and mapped into the route's
@@ -133,9 +134,24 @@ export async function prepareStudy(
     ...planned.planned.plan,
     warnings: [...(planned.planned.plan.warnings ?? []), ...backgroundWarnings],
   };
-  const admitted = await admitPlan(study, planning, plan, deps, normalized.emit);
-  if (!admitted.ok) {
+  // Local CDP needs no provider override during planning, so its desktop factory attaches only
+  // after the study plans cleanly (keeping refused plans side-effect and import free).
+  const localCdp =
+    isLocalCdpStudy(study) && options.inProcess === undefined && options.localVm === undefined
+      ? (await import("./routes/computer-use/local-cdp.js")).prepareLocalCdpRun({
+          ...planning,
+          config: study,
+        })
+      : undefined;
+  const admittedOptions: InternalRunStudyOptions =
+    localCdp === undefined ? planning : { ...localCdp.options, localVm: localCdp.localDesktop };
+  const closeLocal = async () => {
     await vm?.close();
+    await localCdp?.close();
+  };
+  const admitted = await admitPlan(study, admittedOptions, plan, deps, normalized.emit);
+  if (!admitted.ok) {
+    await closeLocal();
     admitted.outcome.result.warnings.push(...normalized.warnings);
     return { ok: false, outcome: admitted.outcome };
   }
@@ -168,7 +184,7 @@ export async function prepareStudy(
           result: await publicRunResult(outcome.result, options.cwd),
         } as StudyOutcome;
       } finally {
-        await vm?.close();
+        await closeLocal();
       }
     },
   };

@@ -32,13 +32,14 @@ export function parseExecution(
     const target = str(raw.target);
     if (
       target !== "local" &&
+      target !== "local-cdp" &&
       target !== "e2b-desktop" &&
       target !== "e2b-terminal" &&
       target !== "modal-desktop" &&
       target !== "modal-terminal"
     ) {
       return invalid(
-        "`execution.target` must be local, e2b-desktop, e2b-terminal, modal-desktop, or modal-terminal.",
+        "`execution.target` must be local, local-cdp, e2b-desktop, e2b-terminal, modal-desktop, or modal-terminal.",
       );
     }
     execution.target = target;

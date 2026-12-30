@@ -53,6 +53,7 @@ import {
 import { typingValueReason } from "../../study/parse/actors.js";
 import { desktopCliProductReason } from "../../study/composition-rules.js";
 import { isLocalBrowserStudy } from "../../substrates/local/runtime-config.js";
+import { isLocalCdpStudy, localCdpUnsupportedReason } from "../../substrates/local-cdp/config.js";
 import {
   boundedConcurrency,
   defaultSessionTimeoutMs,
@@ -451,18 +452,27 @@ function timeZoneRunnerReason(
   participants: readonly ComputerUseParticipant[],
 ): string | undefined {
   const zoned = participants.find((entry) => entry.limits.timeZone !== undefined);
-  if (desktop === "e2b-desktop" || zoned === undefined) return undefined;
+  if (desktop === "e2b-desktop" || desktop === "local-cdp" || zoned === undefined) return undefined;
   const declared = `Participant ${zoned.id} has the time zone ${zoned.limits.timeZone}, which sets the zone its browser runs in, and humanish sets a browser's zone only on a hosted desktop.`;
   return desktop === "local-vm"
     ? `${declared} This study runs on the local browser runtime. Remove actor.clock and participants[].clock, or set execution.target: e2b-desktop.`
     : `${declared} This study drives your own browser through RunStudyOptions.inProcess. Remove actor.clock and participants[].clock, and set the zone in that browser yourself, or run on a hosted desktop.`;
 }
 
+// Local CDP launches Chromium on this host with no remote sandbox deadline.
+const LOCAL_CDP_MAX_SESSION_MS = 24 * 60 * 60_000;
+
 /** Who hosts the study's desktops and the longest sandbox they allow, or why it cannot run. */
 function hostingOf(
   config: StudyConfig,
   e2bCeiling: SandboxCeiling,
 ): { provider: SandboxProviderId; ceiling: { ms: number } } | { refusal: string } {
+  if (config.execution?.target === "local-cdp") {
+    const refusal = localCdpUnsupportedReason(config);
+    return refusal === undefined
+      ? { provider: "e2b", ceiling: { ms: LOCAL_CDP_MAX_SESSION_MS } }
+      : { refusal };
+  }
   if (config.execution?.target !== "modal-desktop")
     return e2bCeiling.ok
       ? { provider: "e2b", ceiling: e2bCeiling }
@@ -652,13 +662,15 @@ export function planComputerUseStudy(
       }
     : isLocalBrowserStudy(config)
       ? { desktop: "local-vm", brain, participants: [first, ...rest], subject: appUrlSubject }
-      : {
-          desktop: "e2b-desktop",
-          provider,
-          brain,
-          participants: [first, ...rest],
-          subject: hosted,
-        };
+      : isLocalCdpStudy(config)
+        ? { desktop: "local-cdp", brain, participants: [first, ...rest], subject: appUrlSubject }
+        : {
+            desktop: "e2b-desktop",
+            provider,
+            brain,
+            participants: [first, ...rest],
+            subject: hosted,
+          };
   const unsupported = runnerRefusal(runner.desktop, participants);
   if (unsupported) return refuse("in-scope", unsupported.code, unsupported.message, actor);
   const starts = startsOf(config, runner, input, ceiling.ms);
@@ -686,6 +698,7 @@ export function planComputerUseStudy(
               modal: runner.desktop === "e2b-desktop" && runner.provider === "modal",
               brain,
               localVm: runner.desktop === "local-vm",
+              hostBrowser: runner.desktop === "local-cdp",
               externalCatch: !provisioned,
             }),
     },

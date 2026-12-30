@@ -184,17 +184,20 @@ export async function admitCuaRun(
     result: fail(...args),
   });
 
-  // runStudyWith's `localVm` supplies the desktop of a local-target app-url study; a direct route call or
-  // an in-process executor on the same study has none. It reads the declared source, as the planner
-  // did: a library config the parser never saw can plan to an app-url subject from another source.
+  // runStudyWith's `localVm` supplies the desktop of a local or local-cdp app-url study; a direct
+  // route call or an in-process executor on the same study has none. It reads the declared source,
+  // as the planner did: a library config the parser never saw can plan to an app-url subject from
+  // another source.
   if (
     config.subject.source === "app-url" &&
-    config.execution?.target === "local" &&
+    (config.execution?.target === "local" || config.execution?.target === "local-cdp") &&
     input.localVm === undefined
   )
     return refuse(
       "HUMANISH_COMPUTER_USE_LOCAL_DESKTOP_MISSING",
-      "An app-url study with execution.target: local needs a local desktop. runStudy starts one; a direct route call or an in-process executor does not.",
+      config.execution.target === "local-cdp"
+        ? "An app-url study with execution.target: local-cdp needs a local CDP desktop. runStudy starts one; a direct route call or an in-process executor does not."
+        : "An app-url study with execution.target: local needs a local desktop. runStudy starts one; a direct route call or an in-process executor does not.",
     );
 
   const descriptor = cuaDescriptorOf(plan.actor);
@@ -263,6 +266,7 @@ export async function admitCuaRun(
       env,
       requirements: plan.requirements,
       externalCommsConfig,
+      requestedBrowser: plan.residual.execution?.desktop?.browser,
     });
     if (rejection) return refuse(rejection.code, rejection.message, descriptor.id);
     const shortfall = await localCapacityShortfall(input.localVm, participantPlan.concurrency);

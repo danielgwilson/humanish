@@ -6,6 +6,7 @@
 import path from "node:path";
 
 import { isLocalBrowserStudy } from "../substrates/local/runtime-config.js";
+import { isLocalCdpStudy } from "../substrates/local-cdp/config.js";
 import type { InternalRunStudyOptions, StudyOutcome, RunStudyOptions } from "../run-study.js";
 import { resolveStudyDryRun, type StudyRoute } from "./plan.js";
 import type { StudyConfig } from "./types.js";
@@ -103,6 +104,8 @@ function unsupportedOption(
     if (prepareDesktop !== undefined) {
       if (isLocalBrowserStudy(config))
         return unsupported("prepareDesktop", route, "a local VM study has no E2B desktop.");
+      if (isLocalCdpStudy(config))
+        return unsupported("prepareDesktop", route, "a local CDP study has no E2B desktop.");
       // An in-process run has no desktop to prepare.
       if (inProcess !== undefined || source === "local-app")
         return unsupported("prepareDesktop", route, "an in-process run has no desktop.");

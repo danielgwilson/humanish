@@ -93,12 +93,14 @@ export function subjectProvenanceMessage(
 /** The label a run records for the desktop `execution.target` names. */
 export function desktopSubstrate(
   target: string | undefined,
-): "local-desktop" | "modal-desktop" | "e2b-desktop" {
+): "local-desktop" | "local-cdp" | "modal-desktop" | "e2b-desktop" {
   return target === "local"
     ? "local-desktop"
-    : target === "modal-desktop"
-      ? "modal-desktop"
-      : "e2b-desktop";
+    : target === "local-cdp"
+      ? "local-cdp"
+      : target === "modal-desktop"
+        ? "modal-desktop"
+        : "e2b-desktop";
 }
 
 export function providerResourcesForOutcome(args: {

@@ -10,7 +10,12 @@
 // (analysis-signals.ts) and takes over when it starts.
 import path from "node:path";
 
-import { activeRuns, type ActiveRun } from "../../run/active-runs.js";
+import {
+  activeRuns,
+  registeredRunShutdownCleanups,
+  registerRunShutdownCleanup,
+  type ActiveRun,
+} from "../../run/active-runs.js";
 import { LATEST_RUN_ALIAS } from "../../run/locate.js";
 import {
   reclaimPinnedRunSandboxes,
@@ -51,17 +56,14 @@ export interface RunSignalOptions {
 }
 
 let current: { end(): void; release(): void } | undefined;
-const shutdownCleanups = new Set<() => Promise<void>>();
 
 /**
  * Register work a committed shutdown finishes before it exits, such as closing watch's Observer
- * server and tunnel. It runs within the same deadline as reclaim. The returned function removes it.
+ * server and tunnel or local CDP browser profiles. It runs within the same deadline as reclaim.
+ * The returned function removes it.
  */
 export function onRunShutdown(cleanup: () => Promise<void>): () => void {
-  shutdownCleanups.add(cleanup);
-  return () => {
-    shutdownCleanups.delete(cleanup);
-  };
+  return registerRunShutdownCleanup(cleanup);
 }
 
 /** One run the first signal is stopping, and what its stop has reported so far. */
@@ -171,7 +173,7 @@ async function stopActiveRuns(
       }).catch(() => undefined);
       stop.report = reclaimSummary(stop.run, reclaimed);
     }),
-    ...[...shutdownCleanups].map((cleanup) => cleanup().catch(() => undefined)),
+    ...registeredRunShutdownCleanups().map((cleanup) => cleanup().catch(() => undefined)),
   ]).then(() =>
     // Last, so it also covers what the route recorded while reclaim ran, such as a desktop
     // startup error that quotes the sandbox the kill cut short. A run stopped by the deadline is

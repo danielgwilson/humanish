@@ -9,6 +9,7 @@ import {
 import type { StudyConfig } from "./types.js";
 import { DESKTOP_FILES_ROUTE_REASON } from "./desktop-files.js";
 import { isLocalBrowserStudy } from "../substrates/local/runtime-config.js";
+import { isLocalCdpStudy } from "../substrates/local-cdp/config.js";
 import {
   computerUseParticipants,
   declaredParticipantIds,
@@ -276,15 +277,18 @@ const CONFIG_ROWS: readonly InertRow[] = [
   {
     field: "execution.desktop.browser",
     applies: (config, routes) =>
-      !routes.hostedCuaBrowser && config.execution?.desktop?.browser !== undefined,
+      !routes.hostedCuaBrowser &&
+      !isLocalCdpStudy(config) &&
+      config.execution?.desktop?.browser !== undefined,
   },
   {
     field: "execution.desktop.fidelity",
     reason:
-      "mobile emulation is applied only to computer-use participants in Chromium on a hosted desktop or execution.target: local",
+      "mobile emulation is applied only to computer-use participants in Chromium on a hosted desktop, execution.target: local or execution.target: local-cdp",
     applies: (config, routes) =>
       !routes.hostedCuaBrowser &&
       !isLocalBrowserStudy(config) &&
+      !isLocalCdpStudy(config) &&
       config.execution?.desktop?.fidelity !== undefined,
   },
   {

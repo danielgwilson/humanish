@@ -32,6 +32,7 @@ import {
   localBrowserDefaults,
   localBrowserUnsupportedReason,
 } from "../substrates/local/runtime-config.js";
+import { isLocalCdpStudy, localCdpUnsupportedReason } from "../substrates/local-cdp/config.js";
 import { isRecord } from "../run/type-guards.js";
 import { compositionReason } from "./composition-rules.js";
 import { V2_SCHEMA, V2_UNSUPPORTED_MESSAGE, v2FieldMoves } from "./migrate/v2.js";
@@ -348,6 +349,10 @@ function checkStudyConfig(config: StudyConfig): StudyParseResult {
   const normalized = localBrowserDefaults(config);
   if (isLocalBrowserStudy(normalized)) {
     const reason = localBrowserUnsupportedReason(normalized);
+    if (reason) return invalid(reason);
+  }
+  if (isLocalCdpStudy(normalized)) {
+    const reason = localCdpUnsupportedReason(normalized);
     if (reason) return invalid(reason);
   }
   return {

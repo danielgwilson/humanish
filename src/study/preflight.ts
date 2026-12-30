@@ -16,6 +16,7 @@ import { describeTimeZones } from "./plan-participants.js";
 import { resolveStudyManifest, type StudyResolveFailure } from "./discover.js";
 import { participantList } from "./study-fields.js";
 import { isLocalBrowserStudy } from "../substrates/local/runtime-config.js";
+import { isLocalCdpStudy } from "../substrates/local-cdp/config.js";
 import { cli } from "../cli/invocation.js";
 
 const DEFAULT_PREFLIGHT_TIMEOUT_MS = 30_000;
@@ -246,18 +247,10 @@ export async function runStudyPreflight(
     if (!ctx.warnings.includes(warning)) ctx.warnings.push(warning);
 
   const machine = machineCheck(ctx.config);
-  // A local study's app and desktops run on this machine, so the hosted probes do not apply.
-  if (reachability !== "metadata" && isLocalBrowserStudy(ctx.config))
+  const localSkip = localReachabilitySkip(ctx.config, reachability);
+  if (localSkip !== undefined)
     return finalize(ctx, {
-      checks: [
-        {
-          name: "reachability",
-          ok: true,
-          checked: false,
-          message: `${reachability} reachability does not apply to a local study: its app runs on this machine and its participant desktops in the local runtime, not in a hosted sandbox.`,
-        },
-        machine,
-      ],
+      checks: [{ name: "reachability", ok: true, checked: false, message: localSkip }, machine],
     });
   switch (reachability) {
     case "metadata":
@@ -306,6 +299,18 @@ function windowsCheck(plan: StudyPlan): StudyPreflightCheck | undefined {
   return message === undefined ? undefined : { name: "windows", ok: true, message };
 }
 
+/** Why a hosted reachability probe does not apply to this local study, or undefined. */
+function localReachabilitySkip(
+  config: StudyConfig,
+  reachability: StudyPreflightReachabilityMode,
+): string | undefined {
+  if (reachability !== "metadata" && isLocalBrowserStudy(config))
+    return `${reachability} reachability does not apply to a local study: its app runs on this machine and its participant desktops in the local runtime, not in a hosted sandbox.`;
+  if (reachability === "sandbox-loopback" && isLocalCdpStudy(config))
+    return "sandbox-loopback reachability does not apply to a local-cdp study: its participants run in local Chromium on this machine, not in a hosted sandbox.";
+  return undefined;
+}
+
 /** What study check leaves to doctor: this machine's setup for the study, and the command. */
 function machineCheck(config: StudyConfig): StudyPreflightCheck {
   const command = cli(`doctor --study ${config.id}`);
@@ -315,7 +320,9 @@ function machineCheck(config: StudyConfig): StudyPreflightCheck {
     checked: false,
     message: isLocalBrowserStudy(config)
       ? `The local runtime, the participant sign-in and whether this study's desktops fit were not checked. Run ${command} to check them.`
-      : `Credentials, local login and dependencies were not checked. Run ${command} to check them.`,
+      : isLocalCdpStudy(config)
+        ? `Local Chrome or Chromium availability and participant credentials were not checked. Run ${command} to check them.`
+        : `Credentials, local login and dependencies were not checked. Run ${command} to check them.`,
   };
 }
 

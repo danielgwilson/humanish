@@ -84,6 +84,7 @@ export interface RunFeedbackCandidate {
     | "e2b-desktop"
     | "modal-desktop"
     | "local-desktop"
+    | "local-cdp"
     | "e2b-terminal"
     | "local-filesystem"
     | "codex-app-server"
