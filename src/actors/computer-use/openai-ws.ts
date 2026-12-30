@@ -17,6 +17,7 @@ import { retryAfterMs } from "./provider-http.js";
 // never returned, logged or echoed in errors. Raw response bodies are never included in thrown
 // error messages.
 
+const WS_CONNECTING = 0;
 const WS_OPEN = 1;
 const WS_CLOSED = 3;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
@@ -96,7 +97,23 @@ export interface OpenAiResponsesWsOptions {
 
 interface ManagedSocket {
   readonly ws: OpenAiWsLike;
+  /** True when the runtime's undici WebSocket drops connecting TCP without emitting a close event. */
+  readonly connectingCloseIsImmediate: boolean;
   destroy(): Promise<void>;
+}
+
+function teardownAgent(agent: Agent, method: "close" | "destroy"): Promise<void> {
+  // Under Bun, `undici` is Bun's built-in module, whose Agent exposes neither close() nor destroy().
+  const fn = (agent as unknown as Record<string, unknown>)[method];
+  if (typeof fn !== "function") return Promise.resolve();
+  try {
+    return Promise.resolve((fn as () => unknown).call(agent)).then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch {
+    return Promise.resolve();
+  }
 }
 
 function createManagedSocket(url: string, headers: Record<string, string>): ManagedSocket {
@@ -135,15 +152,18 @@ function createManagedSocket(url: string, headers: Record<string, string>): Mana
   });
   const ws = new UndiciWebSocket(url, { headers, dispatcher: agent }) as unknown as OpenAiWsLike;
   ws.addEventListener("close", () => {
-    void agent.close().catch(() => undefined);
+    void teardownAgent(agent, "close");
   });
+  const hasAgentDestroy =
+    typeof (agent as unknown as Record<string, unknown>).destroy === "function";
   return {
     ws,
+    connectingCloseIsImmediate: !hasAgentDestroy,
     destroy: async () => {
       destroyed = true;
       for (const sock of rawSockets) sock.destroy();
       rawSockets.clear();
-      await agent.destroy().catch(() => undefined);
+      await teardownAgent(agent, "destroy");
     },
   };
 }
@@ -313,7 +333,7 @@ export class OpenAiResponsesWsClient {
   /** Every socket whose close handshake was started; `close()` awaits all of them. */
   private readonly pendingClosures = new Set<Promise<void>>();
   /** Managed undici teardowns keyed by socket so connecting and active TCP sockets always die on close. */
-  private readonly managedSockets = new Map<OpenAiWsLike, () => Promise<void>>();
+  private readonly managedSockets = new Map<OpenAiWsLike, ManagedSocket>();
   private unconfirmedCloseError: Error | undefined;
   private readonly wsUrl: string;
   private readonly customFactory: OpenAiWsFactory | undefined;
@@ -339,16 +359,26 @@ export class OpenAiResponsesWsClient {
     const headers = { Authorization: `Bearer ${this.apiKey}` };
     if (this.customFactory !== undefined) return this.customFactory(this.wsUrl, headers);
     const managed = createManagedSocket(this.wsUrl, headers);
-    this.managedSockets.set(managed.ws, managed.destroy);
+    this.managedSockets.set(managed.ws, managed);
     return managed.ws;
   }
 
   private async destroyManaged(ws: OpenAiWsLike | undefined): Promise<void> {
     if (ws === undefined) return;
-    const destroy = this.managedSockets.get(ws);
-    if (destroy === undefined) return;
+    const managed = this.managedSockets.get(ws);
+    if (managed === undefined) return;
     this.managedSockets.delete(ws);
-    await destroy();
+    await managed.destroy();
+  }
+
+  private async closeSocketConfirmed(ws: OpenAiWsLike, timeoutMs: number): Promise<void> {
+    if (ws.readyState === WS_CLOSED) return;
+    const managed = this.managedSockets.get(ws);
+    if (managed?.connectingCloseIsImmediate === true && ws.readyState === WS_CONNECTING) {
+      safeClose(ws);
+      return;
+    }
+    await confirmSocketClose(ws, timeoutMs);
   }
 
   private trackClose(ws: OpenAiWsLike | undefined): void {
@@ -358,7 +388,7 @@ export class OpenAiResponsesWsClient {
       this.pendingClosures.add(cleanup);
       return;
     }
-    const closing = confirmSocketClose(ws, this.closeTimeoutMs)
+    const closing = this.closeSocketConfirmed(ws, this.closeTimeoutMs)
       .catch((error) => {
         // Record unconfirmed graceful close even when forcing TCP teardown so close() surfaces
         // providerCleanupError while the managed destroy still prevents any socket leak.
@@ -705,16 +735,16 @@ export class OpenAiResponsesWsClient {
     const finishClose = async (): Promise<void> => {
       let currentErr: Error | undefined;
       try {
-        if (socket !== undefined && socket.readyState !== WS_CLOSED) {
-          await confirmSocketClose(socket, timeoutMs);
+        if (socket !== undefined) {
+          await this.closeSocketConfirmed(socket, timeoutMs);
         }
       } catch (error) {
         currentErr = error instanceof Error ? error : new Error(String(error));
       } finally {
         await Promise.all(Array.from(this.pendingClosures));
-        const destroys = Array.from(this.managedSockets.values());
+        const managedList = Array.from(this.managedSockets.values());
         this.managedSockets.clear();
-        await Promise.all(destroys.map((destroy) => destroy()));
+        await Promise.all(managedList.map((managed) => managed.destroy()));
       }
       const unconfirmed = currentErr ?? this.unconfirmedCloseError;
       if (unconfirmed !== undefined) throw unconfirmed;
