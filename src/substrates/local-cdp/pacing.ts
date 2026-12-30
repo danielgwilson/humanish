@@ -213,24 +213,32 @@ async function dispatchPointerStep(args: {
 }
 
 /**
- * Expand sparse two-point drag paths into intermediate Fitts samples when pacing is enabled so
- * short-specification drags move smoothly rather than jumping in a single step.
+ * Expand sparse drag paths into intermediate Fitts samples along any segment spanning 36 px or
+ * more (and any two-point drag spanning 18 px or more) when pacing is enabled so drags move
+ * smoothly rather than jumping across wide gaps.
  */
 export function expandDragPath(
   pathPoints: readonly PointerPosition[],
   seed: string,
   paced: boolean,
 ): readonly PointerPosition[] {
-  if (!paced || pathPoints.length !== 2) return pathPoints;
-  const start = pathPoints[0]!;
-  const end = pathPoints[1]!;
-  if (Math.hypot(end.x - start.x, end.y - start.y) < 18) return pathPoints;
-  const curve = planPointerGlide(start, end, seed);
-  const steps = Math.max(3, Math.round(curve.durationMs / POINTER_GLIDE_STEP_MS));
-  const expanded: PointerPosition[] = [start];
-  for (let step = 1; step <= steps; step += 1) {
-    const pt = curve.position(step / steps);
-    expanded.push({ x: pt.x, y: pt.y });
+  if (!paced || pathPoints.length < 2) return pathPoints;
+  const minSegmentDistance = pathPoints.length === 2 ? 18 : 36;
+  const expanded: PointerPosition[] = [pathPoints[0]!];
+  for (let seg = 0; seg < pathPoints.length - 1; seg += 1) {
+    const start = pathPoints[seg]!;
+    const end = pathPoints[seg + 1]!;
+    const dist = Math.hypot(end.x - start.x, end.y - start.y);
+    if (dist < minSegmentDistance) {
+      expanded.push(end);
+      continue;
+    }
+    const curve = planPointerGlide(start, end, `${seed}-${seg}`);
+    const steps = Math.max(3, Math.round(curve.durationMs / POINTER_GLIDE_STEP_MS));
+    for (let step = 1; step <= steps; step += 1) {
+      const pt = curve.position(step / steps);
+      expanded.push({ x: pt.x, y: pt.y });
+    }
   }
   return expanded;
 }
@@ -334,11 +342,118 @@ export async function dispatchGlidePath(args: {
   }
 }
 
+function pacedKeyHoldMs(char: string, index: number): number {
+  return 10 + ((char.charCodeAt(0) * 5 + index * 3) % 9);
+}
+
+async function dispatchPacedCharacter(
+  cdp: Pick<CDPSession, "send">,
+  ch: string,
+  holdMs: number,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (ch === "\n" || ch === "\t") {
+    const isEnter = ch === "\n";
+    const key = isEnter ? "Enter" : "Tab";
+    const vk = isEnter ? 13 : 9;
+    await cdp.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      key,
+      code: key,
+      windowsVirtualKeyCode: vk,
+    });
+    try {
+      if (isEnter) {
+        await cdp.send("Input.dispatchKeyEvent", {
+          type: "char",
+          key,
+          code: key,
+          text: "\r",
+          unmodifiedText: "\r",
+          windowsVirtualKeyCode: vk,
+        });
+      }
+      await abortableSleep(holdMs, signal);
+    } finally {
+      await cdp
+        .send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key,
+          code: key,
+          windowsVirtualKeyCode: vk,
+        })
+        .catch(() => {});
+    }
+    return;
+  }
+
+  if (ch.length === 1 && ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) <= 126) {
+    const desc = describeAsciiKey(ch);
+    const shifted = (desc.modifiers & 8) !== 0;
+    if (shifted) {
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: "Shift",
+        code: "ShiftLeft",
+        windowsVirtualKeyCode: 16,
+        modifiers: 8,
+      });
+    }
+    try {
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: desc.key,
+        ...(desc.code === undefined ? {} : { code: desc.code }),
+        windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
+        modifiers: desc.modifiers,
+      });
+      try {
+        await cdp.send("Input.dispatchKeyEvent", {
+          type: "char",
+          key: desc.key,
+          ...(desc.code === undefined ? {} : { code: desc.code }),
+          text: ch,
+          unmodifiedText: ch,
+          windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
+          modifiers: desc.modifiers,
+        });
+        await abortableSleep(holdMs, signal);
+      } finally {
+        await cdp
+          .send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: desc.key,
+            ...(desc.code === undefined ? {} : { code: desc.code }),
+            windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
+            modifiers: desc.modifiers,
+          })
+          .catch(() => {});
+      }
+    } finally {
+      if (shifted) {
+        await cdp
+          .send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Shift",
+            code: "ShiftLeft",
+            windowsVirtualKeyCode: 16,
+            modifiers: 0,
+          })
+          .catch(() => {});
+      }
+    }
+    return;
+  }
+
+  await cdp.send("Input.insertText", { text: ch });
+}
+
 /**
  * Type text into the active element. Normalizes `\r\n` and `\r` line endings to single newlines so
  * Windows text never triggers duplicate Enter submissions. Paced mode (default) dispatches real
- * character-by-character `rawKeyDown`, `char` and `keyUp` CDP key events; instant mode uses one
- * `Input.insertText` call.
+ * character-by-character `rawKeyDown`, `char` and `keyUp` CDP key events with Shift wrapping for
+ * uppercase/shifted characters, real Tab keystrokes, and down-to-up hold timing; instant mode uses
+ * one `Input.insertText` call.
  */
 export async function dispatchPacedText(args: {
   readonly cdp: Pick<CDPSession, "send">;
@@ -358,58 +473,12 @@ export async function dispatchPacedText(args: {
   for (let index = 0; index < chars.length; index += 1) {
     signal?.throwIfAborted();
     const ch = chars[index]!;
-    if (ch === "\n") {
-      await cdp.send("Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
-        key: "Enter",
-        code: "Enter",
-        windowsVirtualKeyCode: 13,
-      });
-      await cdp.send("Input.dispatchKeyEvent", {
-        type: "char",
-        key: "Enter",
-        code: "Enter",
-        text: "\r",
-        unmodifiedText: "\r",
-        windowsVirtualKeyCode: 13,
-      });
-      await cdp.send("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: "Enter",
-        code: "Enter",
-        windowsVirtualKeyCode: 13,
-      });
-    } else if (ch.length === 1 && ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) <= 126) {
-      const desc = describeAsciiKey(ch);
-      await cdp.send("Input.dispatchKeyEvent", {
-        type: "rawKeyDown",
-        key: desc.key,
-        ...(desc.code === undefined ? {} : { code: desc.code }),
-        windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
-        modifiers: desc.modifiers,
-      });
-      await cdp.send("Input.dispatchKeyEvent", {
-        type: "char",
-        key: desc.key,
-        ...(desc.code === undefined ? {} : { code: desc.code }),
-        text: ch,
-        unmodifiedText: ch,
-        windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
-        modifiers: desc.modifiers,
-      });
-      await cdp.send("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: desc.key,
-        ...(desc.code === undefined ? {} : { code: desc.code }),
-        windowsVirtualKeyCode: desc.windowsVirtualKeyCode,
-        modifiers: desc.modifiers,
-      });
-    } else {
-      await cdp.send("Input.insertText", { text: ch });
-    }
+    const holdMs = pacedKeyHoldMs(ch, index);
+    await dispatchPacedCharacter(cdp, ch, holdMs, signal);
     onKeystroke();
     if (index < chars.length - 1) {
-      await abortableSleep(pacedCharDelayMs(ch, index), signal);
+      const gapMs = Math.max(8, pacedCharDelayMs(ch, index) - holdMs);
+      await abortableSleep(gapMs, signal);
     }
   }
 }

@@ -1,7 +1,7 @@
 // In-process loopback HTTP/CONNECT proxy for local CDP Chromium contexts. Enforces the
 // destination boundary below the page layer across popups, redirects, dedicated/shared workers,
-// WebSockets, and shutdown; connects directly to DNS-validated IPs with multi-address fallback
-// and tracks every upstream request and socket for clean teardown.
+// WebSockets, and shutdown; connects directly to DNS-validated IPs with pre-send multi-address
+// fallback and tracks every upstream request and socket for clean teardown.
 
 import {
   createServer,
@@ -25,7 +25,7 @@ import {
 export interface LocalCdpTrustProxy {
   readonly serverUrl: string;
   readonly port: number;
-  /** Allow Node to exit while keeping the proxy alive until an unresponsive browser exits. */
+  /** Unref the server and tracked sockets so an unresponsive browser cannot pin Node alive. */
   unref(): void;
   close(): Promise<void>;
 }
@@ -120,28 +120,33 @@ async function resolveConnectDestination(
   return await resolveAllowedLocalCdpDestination(targetUrl, false, boundary, resolveHost);
 }
 
-/** Connect to the first reachable IP in a validated destination list, tracking every socket. */
+interface ProxyTrackers {
+  readonly sockets: Set<Socket>;
+  readonly activeRequests: Set<ClientRequest>;
+  isUnreffed(): boolean;
+  trackSocket(socket: Socket): void;
+}
+
+/** Connect to the first reachable IP before transmitting any request bytes. */
 async function connectAcrossValidatedIps(
   ips: readonly string[],
   port: number,
-  sockets: Set<Socket>,
+  trackers: ProxyTrackers,
 ): Promise<Socket> {
   let lastError: unknown;
   for (const ip of ips) {
     try {
       return await new Promise<Socket>((resolve, reject) => {
         const socket = netConnect({ host: ip, port });
-        sockets.add(socket);
-        const onCleanup = () => sockets.delete(socket);
-        socket.on("close", onCleanup);
-        socket.once("connect", () => {
-          socket.removeListener("error", onError);
-          resolve(socket);
-        });
+        trackers.trackSocket(socket);
         const onError = (err: Error) => {
           socket.destroy();
           reject(err);
         };
+        socket.once("connect", () => {
+          socket.removeListener("error", onError);
+          resolve(socket);
+        });
         socket.once("error", onError);
       });
     } catch (error) {
@@ -151,108 +156,133 @@ async function connectAcrossValidatedIps(
   throw lastError ?? new Error("Unable to connect to validated destination.");
 }
 
-function forwardHttpAcrossValidatedIps(args: {
+async function forwardHttpViaValidatedSocket(args: {
   readonly req: IncomingMessage;
   readonly res: ServerResponse;
   readonly parsed: URL;
   readonly ips: readonly string[];
   readonly port: number;
-  readonly activeRequests: Set<ClientRequest>;
-  readonly sockets: Set<Socket>;
-}): void {
-  const { req, res, parsed, ips, port, activeRequests, sockets } = args;
-  const method = (req.method ?? "GET").toUpperCase();
-  const bodyChunks: Buffer[] = [];
-  let bodyDone = false;
-  let bodyTooLarge = false;
-  const MAX_BUFFER_FOR_RETRY = 256 * 1024;
-  let bufferedBytes = 0;
-
-  // Buffer small bodies only when multiple validated IPs exist so a connect failure on IPv6 ::1
-  // can cleanly fall back to 127.0.0.1.
-  const canRetryIps = ips.length > 1;
-  const startAttempt = (index: number, prebuffered: readonly Buffer[] | null): void => {
-    if (res.destroyed || res.writableEnded) return;
-    const ip = ips[index]!;
-    const upstream = httpRequest(
-      {
-        host: ip,
-        port,
-        method,
-        path: `${parsed.pathname}${parsed.search}`,
-        headers: forwardHeaders(req.headers, parsed.host),
-      },
-      (upstreamRes) => {
-        if (!res.headersSent) {
-          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
-        }
-        upstreamRes.on("error", () => res.destroy());
-        upstreamRes.on("aborted", () => res.destroy());
-        upstreamRes.pipe(res);
-      },
-    );
-    activeRequests.add(upstream);
-    upstream.on("socket", (sock) => {
-      sockets.add(sock);
-      sock.on("close", () => sockets.delete(sock));
-    });
-    const onDownstreamClose = () => {
-      if (!res.writableEnded) upstream.destroy();
-    };
-    res.on("close", onDownstreamClose);
-    upstream.on("close", () => {
-      activeRequests.delete(upstream);
-      res.removeListener("close", onDownstreamClose);
-    });
-    upstream.on("error", () => {
-      activeRequests.delete(upstream);
-      res.removeListener("close", onDownstreamClose);
-      if (!res.headersSent && prebuffered !== null && index + 1 < ips.length) {
-        startAttempt(index + 1, prebuffered);
-        return;
-      }
-      if (!res.headersSent) {
-        res.writeHead(502, { "content-type": "text/plain; charset=utf-8", connection: "close" });
-        res.end("Local CDP proxy upstream error.");
-      } else {
-        res.destroy();
-      }
-    });
-
-    if (prebuffered !== null) {
-      for (const chunk of prebuffered) upstream.write(chunk);
-      upstream.end();
+  readonly trackers: ProxyTrackers;
+}): Promise<void> {
+  const { req, res, parsed, ips, port, trackers } = args;
+  let connected: Socket;
+  try {
+    connected = await connectAcrossValidatedIps(ips, port, trackers);
+  } catch {
+    if (!res.headersSent) {
+      res.writeHead(502, { "content-type": "text/plain; charset=utf-8", connection: "close" });
+      res.end("Local CDP proxy upstream connect failed.");
     } else {
-      req.pipe(upstream);
+      res.destroy();
     }
-  };
-
-  if (!canRetryIps) {
-    startAttempt(0, null);
+    return;
+  }
+  if (res.destroyed || res.writableEnded) {
+    connected.destroy();
     return;
   }
 
-  req.on("data", (chunk: Buffer) => {
-    bufferedBytes += chunk.length;
-    if (bufferedBytes > MAX_BUFFER_FOR_RETRY) {
-      bodyTooLarge = true;
-      return;
+  // Fallback already completed at TCP connect time; stream the HTTP request once directly.
+  const upstream = httpRequest(
+    {
+      method: req.method,
+      path: `${parsed.pathname}${parsed.search}`,
+      headers: { ...forwardHeaders(req.headers, parsed.host), connection: "close" },
+      createConnection: () => connected,
+    },
+    (upstreamRes) => {
+      if (!res.headersSent) {
+        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+      }
+      upstreamRes.on("error", () => res.destroy());
+      upstreamRes.on("aborted", () => res.destroy());
+      upstreamRes.pipe(res);
+    },
+  );
+  trackers.activeRequests.add(upstream);
+  const onDownstreamClose = () => {
+    if (!res.writableEnded) upstream.destroy();
+  };
+  res.on("close", onDownstreamClose);
+  const cleanupRequest = () => {
+    trackers.activeRequests.delete(upstream);
+    res.removeListener("close", onDownstreamClose);
+  };
+  upstream.on("close", () => {
+    cleanupRequest();
+    connected.destroy();
+  });
+  upstream.on("error", () => {
+    cleanupRequest();
+    if (!res.headersSent) {
+      res.writeHead(502, { "content-type": "text/plain; charset=utf-8", connection: "close" });
+      res.end("Local CDP proxy upstream error.");
+    } else {
+      res.destroy();
     }
-    bodyChunks.push(chunk);
   });
-  req.on("end", () => {
-    bodyDone = true;
-    startAttempt(0, bodyTooLarge ? null : bodyChunks);
-  });
-  req.on("error", () => {
-    if (!bodyDone) res.destroy();
-  });
+  req.on("error", () => upstream.destroy());
+  req.pipe(upstream);
+}
+
+async function handleProxyUpgrade(args: {
+  readonly req: IncomingMessage;
+  readonly clientSocket: Duplex;
+  readonly head: Buffer;
+  readonly boundary: LocalCdpTrustBoundary;
+  readonly resolveHost: HostAddressResolver;
+  readonly trackers: ProxyTrackers;
+}): Promise<void> {
+  const { req, clientSocket, head, boundary, resolveHost, trackers } = args;
+  const rawUrl = req.url ?? "";
+  const hostHeader = String(req.headers.host ?? "");
+  const candidate =
+    rawUrl.startsWith("http://") || rawUrl.startsWith("https://")
+      ? rawUrl.replace(/^http/i, "ws")
+      : `ws://${hostHeader}${rawUrl}`;
+  const dest = await resolveAllowedLocalCdpDestination(
+    candidate,
+    false,
+    boundary,
+    resolveHost,
+  ).catch(() => ({ allowed: false as const, reason: "policy check failed" }));
+  if (!dest.allowed) {
+    rejectSocket(clientSocket);
+    return;
+  }
+  const parsed = new URL(candidate);
+  let upstream: Socket;
+  try {
+    upstream = await connectAcrossValidatedIps(dest.ips, dest.port, trackers);
+  } catch {
+    rejectSocket(clientSocket, "502 Bad Gateway");
+    return;
+  }
+  if (clientSocket.destroyed) {
+    upstream.destroy();
+    return;
+  }
+  const lines = [`${req.method ?? "GET"} ${parsed.pathname}${parsed.search} HTTP/1.1`];
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (value === undefined || key.toLowerCase().startsWith("proxy-")) continue;
+    if (Array.isArray(value)) {
+      for (const entry of value) lines.push(`${key}: ${entry}`);
+    } else {
+      lines.push(`${key}: ${value}`);
+    }
+  }
+  upstream.write(`${lines.join("\r\n")}\r\n\r\n`);
+  if (head.length > 0) upstream.write(head);
+  upstream.pipe(clientSocket);
+  clientSocket.pipe(upstream);
+  upstream.on("error", () => clientSocket.destroy());
+  clientSocket.on("close", () => upstream.destroy());
 }
 
 /**
  * Start a localhost-only HTTP/CONNECT proxy that validates every destination against `boundary`,
- * connects directly to the DNS-resolved IP list with fallback across validated addresses, and
- * tracks every upstream request and socket so shutdown cannot leak open streams.
+ * connects directly to the DNS-resolved IP list before sending request bytes, and tracks every
+ * upstream request and socket so shutdown cannot leak open streams.
  */
 export async function startLocalCdpTrustProxy(
   boundary: LocalCdpTrustBoundary,
@@ -260,6 +290,17 @@ export async function startLocalCdpTrustProxy(
 ): Promise<LocalCdpTrustProxy> {
   const sockets = new Set<Socket>();
   const activeRequests = new Set<ClientRequest>();
+  let unreffed = false;
+  const trackers: ProxyTrackers = {
+    sockets,
+    activeRequests,
+    isUnreffed: () => unreffed,
+    trackSocket(socket: Socket) {
+      sockets.add(socket);
+      if (unreffed) socket.unref();
+      socket.on("close", () => sockets.delete(socket));
+    },
+  };
 
   const server: Server = createServer((req, res) => {
     void (async () => {
@@ -281,24 +322,22 @@ export async function startLocalCdpTrustProxy(
         writeProxyForbidden(res, dest.reason);
         return;
       }
-      forwardHttpAcrossValidatedIps({
+      await forwardHttpViaValidatedSocket({
         req,
         res,
         parsed,
         ips: dest.ips,
         port: dest.port,
-        activeRequests,
-        sockets,
+        trackers,
       });
     })();
   });
 
-  server.on("connection", (socket) => {
-    sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
-  });
+  server.on("connection", (socket) => trackers.trackSocket(socket));
 
   server.on("connect", (req, clientSocket, head) => {
+    // Attach socket error handling immediately so an early client reset cannot crash Node.
+    clientSocket.on("error", () => clientSocket.destroy());
     void (async () => {
       const dest = await resolveConnectDestination(req.url ?? "", boundary, resolveHost).catch(
         () => ({ allowed: false as const, reason: "policy check failed" }),
@@ -309,7 +348,7 @@ export async function startLocalCdpTrustProxy(
       }
       let upstream: Socket;
       try {
-        upstream = await connectAcrossValidatedIps(dest.ips, dest.port, sockets);
+        upstream = await connectAcrossValidatedIps(dest.ips, dest.port, trackers);
       } catch {
         rejectSocket(clientSocket, "502 Bad Gateway");
         return;
@@ -323,54 +362,13 @@ export async function startLocalCdpTrustProxy(
       upstream.pipe(clientSocket);
       clientSocket.pipe(upstream);
       upstream.on("error", () => clientSocket.destroy());
-      clientSocket.on("error", () => upstream.destroy());
       clientSocket.on("close", () => upstream.destroy());
     })();
   });
 
   server.on("upgrade", (req, clientSocket, head) => {
-    void (async () => {
-      const rawUrl = req.url ?? "";
-      const hostHeader = String(req.headers.host ?? "");
-      const candidate =
-        rawUrl.startsWith("http://") || rawUrl.startsWith("https://")
-          ? rawUrl.replace(/^http/i, "ws")
-          : `ws://${hostHeader}${rawUrl}`;
-      const dest = await resolveAllowedLocalCdpDestination(
-        candidate,
-        false,
-        boundary,
-        resolveHost,
-      ).catch(() => ({ allowed: false as const, reason: "policy check failed" }));
-      if (!dest.allowed) {
-        rejectSocket(clientSocket);
-        return;
-      }
-      const parsed = new URL(candidate);
-      let upstream: Socket;
-      try {
-        upstream = await connectAcrossValidatedIps(dest.ips, dest.port, sockets);
-      } catch {
-        rejectSocket(clientSocket, "502 Bad Gateway");
-        return;
-      }
-      const lines = [`${req.method ?? "GET"} ${parsed.pathname}${parsed.search} HTTP/1.1`];
-      for (const [key, value] of Object.entries(req.headers)) {
-        if (value === undefined || key.toLowerCase().startsWith("proxy-")) continue;
-        if (Array.isArray(value)) {
-          for (const entry of value) lines.push(`${key}: ${entry}`);
-        } else {
-          lines.push(`${key}: ${value}`);
-        }
-      }
-      upstream.write(`${lines.join("\r\n")}\r\n\r\n`);
-      if (head.length > 0) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
-      upstream.on("error", () => clientSocket.destroy());
-      clientSocket.on("error", () => upstream.destroy());
-      clientSocket.on("close", () => upstream.destroy());
-    })();
+    clientSocket.on("error", () => clientSocket.destroy());
+    void handleProxyUpgrade({ req, clientSocket, head, boundary, resolveHost, trackers });
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -387,7 +385,9 @@ export async function startLocalCdpTrustProxy(
     serverUrl: `http://127.0.0.1:${port}`,
     port,
     unref() {
+      unreffed = true;
       server.unref();
+      for (const socket of sockets) socket.unref();
     },
     close() {
       return (closing ??= new Promise<void>((resolve) => {

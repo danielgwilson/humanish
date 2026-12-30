@@ -1,6 +1,6 @@
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect as netConnect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { CDPSession } from "playwright-core";
@@ -116,6 +116,28 @@ describe("local CDP browser discovery, env sanitization and user-agent", () => {
       expect(foundChromium?.familyLabel).toBe("chromium");
       expect(foundChromium?.majorVersion).toBe(138);
       expect(await findLocalBrowser(customEnv, "firefox", "linux")).toBeNull();
+
+      // An explicit invalid HUMANISH_BROWSER_COMMAND must not silently fall back to the search path.
+      expect(
+        await findLocalBrowser(
+          { ...customEnv, HUMANISH_BROWSER_COMMAND: "/nonexistent/custom-browser" },
+          "chrome",
+          "linux",
+        ),
+      ).toBeNull();
+
+      // A parent folder containing "edge" (such as "knowledge") must not mislabel Chrome as Edge.
+      const knowledgeDir = path.join(dir, "knowledge");
+      await mkdir(knowledgeDir);
+      const chromeInKnowledge = path.join(knowledgeDir, "google-chrome");
+      await writeFile(chromeInKnowledge, "#!/bin/sh\necho 'Google Chrome 149.0.0.0'\n", "utf8");
+      await chmod(chromeInKnowledge, 0o755);
+      const probed = await findLocalBrowser(
+        { HUMANISH_BROWSER_COMMAND: chromeInKnowledge },
+        "chrome",
+        "linux",
+      );
+      expect(probed?.familyLabel).toBe("chrome");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -153,13 +175,29 @@ describe("local CDP pacing primitives, drag interpolation and glide timing", () 
     let keystrokes = 0;
     await dispatchPacedText({
       cdp: mockCdp,
-      text: "a\r\nb\rc",
+      text: "A\t\r\nb\rc",
       paced: true,
       onKeystroke: () => {
         keystrokes += 1;
       },
     });
-    expect(keystrokes).toBe(5);
+    expect(keystrokes).toBe(6);
+    expect(
+      calls.some(
+        (call) =>
+          call.method === "Input.dispatchKeyEvent" &&
+          call.params.type === "rawKeyDown" &&
+          call.params.key === "Shift",
+      ),
+    ).toBe(true);
+    expect(
+      calls.some(
+        (call) =>
+          call.method === "Input.dispatchKeyEvent" &&
+          call.params.type === "rawKeyDown" &&
+          call.params.key === "Tab",
+      ),
+    ).toBe(true);
     expect(
       calls.filter(
         (call) =>
@@ -178,7 +216,9 @@ describe("local CDP pacing primitives, drag interpolation and glide timing", () 
     });
     expect(calls).toEqual([{ method: "Input.insertText", params: { text: "line1\nline2" } }]);
   });
+});
 
+describe("local CDP drag interpolation and glide timing", () => {
   it("interpolates two-point drags, schedules glide samples on time and routes touch contacts", async () => {
     const expanded = expandDragPath(
       [
@@ -191,6 +231,17 @@ describe("local CDP pacing primitives, drag interpolation and glide timing", () 
     expect(expanded.length).toBeGreaterThanOrEqual(4);
     expect(expanded[0]).toEqual({ x: 10, y: 10 });
     expect(expanded.at(-1)).toEqual({ x: 260, y: 180 });
+    // Sparse multi-point paths also interpolate across wide segments.
+    const multiExpanded = expandDragPath(
+      [
+        { x: 0, y: 0 },
+        { x: 120, y: 0 },
+        { x: 240, y: 120 },
+      ],
+      "multi-seed",
+      true,
+    );
+    expect(multiExpanded.length).toBeGreaterThanOrEqual(7);
     expect(
       expandDragPath(
         [
@@ -412,6 +463,16 @@ describe("local CDP proxy fallback, streaming teardown and ownership", () => {
   it("falls back across validated localhost IPs and terminates streaming or interrupted HTTP upstreams", async () => {
     let streamClosedOnServer = false;
     const appServer = createServer((req, res) => {
+      if (req.url === "/echo-post" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          res.writeHead(200, { "content-type": "text/plain" });
+          res.end(String(buf.length));
+        });
+        return;
+      }
       if (req.url === "/ok") {
         res.writeHead(200, { "content-type": "text/plain" });
         res.end("hello");
@@ -456,6 +517,40 @@ describe("local CDP proxy fallback, streaming teardown and ownership", () => {
         req.end();
       });
       expect(okBody).toBe("hello");
+
+      // Large (>256 KB) POST upload through multi-IP localhost streams cleanly without truncation.
+      const payload = Buffer.alloc(320 * 1024, 0x61);
+      const echoedBytes = await new Promise<string>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: proxy.port,
+            method: "POST",
+            path: `http://localhost:${port}/echo-post`,
+            headers: {
+              host: `localhost:${port}`,
+              "content-length": String(payload.length),
+            },
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (chunk: Buffer) => {
+              data += chunk.toString("utf8");
+            });
+            res.on("end", () => resolve(data));
+          },
+        );
+        req.on("error", reject);
+        req.end(payload);
+      });
+      expect(echoedBytes).toBe(String(payload.length));
+
+      // Early client socket reset during tunnel lookup must not cause an uncaught exception.
+      const rawClient = netConnect({ host: "127.0.0.1", port: proxy.port });
+      await new Promise<void>((resolve) => rawClient.once("connect", resolve));
+      rawClient.write(`CONNECT localhost:${port} HTTP/1.1\r\nHost: localhost:${port}\r\n\r\n`);
+      rawClient.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 40));
 
       // Interrupted upstream response terminates downstream instead of hanging.
       const interrupted = await new Promise<string>((resolve) => {
@@ -504,7 +599,9 @@ describe("local CDP proxy fallback, streaming teardown and ownership", () => {
       await new Promise<void>((resolve) => appServer.close(() => resolve()));
     }
   });
+});
 
+describe("local CDP teardown ownership and study config limits", () => {
   it("clears timeout timers, checks profile inode ownership and validates study config limits", async () => {
     await expect(withClearedTimeout(Promise.resolve(42), 5_000, "nope")).resolves.toBe(42);
     await expect(

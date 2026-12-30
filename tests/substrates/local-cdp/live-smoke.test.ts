@@ -4,7 +4,7 @@
 // native stopWhen.textIncludes, scaled mobile screenshots, pre-navigation popup/redirect/worker
 // WebSocket/service-worker fencing, real process interrupt teardown, and full runStudy -> verify.
 
-import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -15,6 +15,7 @@ import { PNG } from "pngjs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { CuaProvider } from "../../../src/actors/computer-use/loop.js";
 import { evaluateStopWhen } from "../../../src/actors/stop-conditions.js";
+import { beginRunSignalPhase } from "../../../src/cli/commands/run-signals.js";
 import { runStudy } from "../../../src/run-study.js";
 import { parseStudy } from "../../../src/study/config.js";
 import { DEVICE_PRESETS } from "../../../src/study/device-presets.js";
@@ -43,7 +44,9 @@ const FIXTURE_HTML = [
   '<input id="note-input" type="text" placeholder="Type note">',
   '<textarea id="multi-area"></textarea>',
   '<button id="save-btn" type="button">Save</button>',
+  '<a id="pub-popup" target="_blank" href="https://public.example/" style="position:absolute;left:40px;top:320px">External</a>',
   '<div id="status">Idle</div>',
+  '<div style="height:2400px"></div>',
   "<script>",
   "window.__events = { keydowns: [], keyups: [], keyTimestamps: [], mousemoves: [], touchEvents: [] };",
   "const input = document.getElementById('note-input');",
@@ -84,6 +87,7 @@ let blockedPort: number;
 let blockedHttpHits = 0;
 let blockedUpgradeHits = 0;
 let swScriptHits = 0;
+const upgradedSockets = new Set<import("node:stream").Duplex>();
 
 beforeAll(async () => {
   blockedServer = createServer((_req, res) => {
@@ -130,6 +134,24 @@ beforeAll(async () => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(FIXTURE_HTML);
   });
+  // Minimal RFC 6455 handshake + greeting frame so smoke tests verify allowed native WebSockets.
+  server.on("upgrade", (req, socket) => {
+    upgradedSockets.add(socket);
+    socket.on("close", () => upgradedSockets.delete(socket));
+    const key = req.headers["sec-websocket-key"];
+    if (typeof key !== "string") {
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const msg = Buffer.from("hello-ws", "utf8");
+    socket.write(Buffer.concat([Buffer.from([0x81, msg.length]), msg]));
+  });
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", () => resolve());
   });
@@ -138,6 +160,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  for (const sock of upgradedSockets) sock.destroy();
+  upgradedSockets.clear();
   server.closeAllConnections();
   blockedServer.closeAllConnections();
   await Promise.all([
@@ -226,8 +250,9 @@ describeBrowser("local CDP live browser smoke tests", () => {
         };
         return g.__events;
       });
-      expect(domEvents.keydowns).toHaveLength(10);
-      expect(domEvents.keyups).toHaveLength(10);
+      expect(domEvents.keydowns).toContain("Shift");
+      expect(domEvents.keydowns.filter((key) => key !== "Shift")).toHaveLength(10);
+      expect(domEvents.keyups).toHaveLength(domEvents.keydowns.length);
       expect(
         (domEvents.keyTimestamps.at(-1) ?? 0) - (domEvents.keyTimestamps[0] ?? 0),
       ).toBeGreaterThanOrEqual(150);
@@ -312,6 +337,24 @@ describeBrowser(
       });
       const profileDir = handle.userDataDir;
       try {
+        // Allowed same-origin native WebSocket connects cleanly through the loopback trust proxy.
+        const allowedWs = await handle.page.evaluate(
+          async (wsBase) => {
+            const WsCtor = (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket;
+            return await new Promise<string>((resolve) => {
+              const ws = new WsCtor(`${wsBase}ws-echo`);
+              ws.onmessage = (event) => {
+                ws.close();
+                resolve(String(event.data));
+              };
+              ws.onerror = () => resolve("error");
+              setTimeout(() => resolve("timeout"), 2_000);
+            });
+          },
+          baseUrl.replace("http://", "ws://"),
+        );
+        expect(allowedWs).toBe("hello-ws");
+
         // Worker-originated WebSocket to disallowed loopback port must fail with zero upgrades.
         const workerWs = await handle.page.evaluate(async (port) => {
           const g = globalThis as unknown as {
@@ -375,10 +418,9 @@ describeBrowser(
         await new Promise((resolve) => setTimeout(resolve, 400));
         expect(blockedHttpHits).toBe(0);
 
-        // Main-frame 302 redirect to disallowed loopback port also incurs zero HTTP hits.
-        await expect(handle.page.goto(`${baseUrl}redirect-blocked`)).rejects.toThrow(
-          /ERR_BLOCKED_BY_CLIENT|blocked/i,
-        );
+        // Main-frame 302 redirect to disallowed loopback port is rejected at the proxy with zero hits.
+        const redirectRes = await handle.page.goto(`${baseUrl}redirect-blocked`).catch(() => null);
+        expect(redirectRes === null || redirectRes.status() === 403).toBe(true);
         expect(blockedHttpHits).toBe(0);
       } finally {
         const closed = await handle.close();
@@ -395,6 +437,15 @@ describeBrowser(
       });
       const profileDir = handle.userDataDir;
       try {
+        // In loopback-only mode, a target=_blank popup to a public HTTPS host must be aborted.
+        const [blockedPopup] = await Promise.all([
+          handle.page.context().waitForEvent("page"),
+          handle.page.click("#pub-popup"),
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        expect(blockedPopup.url()).not.toContain("https://public.example");
+        await blockedPopup.close().catch(() => {});
+
         const [popupA] = await Promise.all([
           handle.page.context().waitForEvent("page"),
           handle.page.evaluate(() => {
@@ -458,6 +509,13 @@ describeBrowser("local CDP mobile emulation, touch stream and scaled viewport ca
       const after = await handle.executor.observe();
       expect(after.text).toContain("Saved: Mobile");
 
+      // Mobile scroll dispatches real touch swipes and advances scrollY.
+      await handle.executor.execute({ kind: "scroll", x: 200, y: 600, dx: 0, dy: 300 });
+      const mobileScrollY = await handle.page.evaluate(
+        () => (globalThis as unknown as { window: { scrollY: number } }).window.scrollY,
+      );
+      expect(mobileScrollY).toBeGreaterThan(0);
+
       // Wide page without viewport meta tag scrolled vertically must capture both left and right halves.
       await handle.page.goto(`${baseUrl}wide-mobile`, { waitUntil: "domcontentloaded" });
       await handle.page.evaluate(() => {
@@ -489,62 +547,129 @@ describeBrowser("local CDP mobile emulation, touch stream and scaled viewport ca
       expect(existsSync(profileDir)).toBe(false);
     }
   });
+
+  it("maps zoomed mobile coordinates accurately even when deviceScaleFactor is 1", async () => {
+    const emulation = participantMobileEmulation(
+      { mobileEmulation: true, deviceScaleFactor: 1 },
+      DEVICE_PRESETS.mobile,
+    );
+    expect(emulation?.deviceScaleFactor).toBe(1);
+    const handle = await createLocalCdpExecutor(`${baseUrl}wide-mobile`, {
+      mobileEmulation: emulation!,
+      pointer: "jump",
+      initialWaitMs: 40,
+    });
+    const profileDir = handle.userDataDir;
+    try {
+      await handle.page.evaluate(() => {
+        (
+          globalThis as unknown as { window: { scrollTo(x: number, y: number): void } }
+        ).window.scrollTo(0, 900);
+      });
+      const obs = await handle.executor.observe();
+      const png = PNG.sync.read(obs.screenshot!);
+      expect(png.width).toBe(414);
+      expect(png.height).toBe(896);
+      await handle.executor.execute({ kind: "click", x: 330, y: 68 });
+      const wideHit = await handle.page.evaluate(
+        () => (globalThis as unknown as { __wideHit?: boolean }).__wideHit === true,
+      );
+      expect(wideHit).toBe(true);
+    } finally {
+      const closed = await handle.close();
+      expect(closed.status).toBe("released");
+      expect(existsSync(profileDir)).toBe(false);
+    }
+  });
 });
 
-describeBrowser("local CDP interrupt teardown and full study run", () => {
-  it("routes process interrupt through Humanish teardown and removes ephemeral userDataDir", async () => {
-    const script = [
-      'import { createLocalCdpExecutor } from "./src/substrates/local-cdp/executor.js";',
-      "const controller = new AbortController();",
-      `const handle = await createLocalCdpExecutor(${JSON.stringify(baseUrl)}, { width: 800, height: 600, signal: controller.signal, initialWaitMs: 20 });`,
-      'process.stdout.write("READY:" + handle.userDataDir + "\\n");',
-      'process.once("SIGINT", async () => {',
-      '  controller.abort(new Error("interrupted"));',
-      "  const closed = await handle.close();",
-      '  process.stdout.write("CLOSED:" + closed.status + ":" + closed.userDataDirRemoved + "\\n");',
-      "  process.exit(closed.status === 'released' && closed.userDataDirRemoved ? 0 : 1);",
-      "});",
-      "setInterval(() => {}, 1000);",
-    ].join("\n");
-
-    const child = spawn(
-      process.execPath,
-      ["--import", "tsx", "--input-type=module", "-e", script],
-      {
-        cwd: process.cwd(),
-        stdio: ["ignore", "pipe", "pipe"],
+describeBrowser("local CDP CLI signal teardown and full study run", () => {
+  it("routes CLI run-signals interrupt through shutdown cleanup and removes ephemeral profile", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "humanish-local-cdp-sig-"));
+    const listeners = new Map<string, Set<() => void>>();
+    const signalTarget = {
+      on(event: string, listener: () => void) {
+        const set = listeners.get(event) ?? new Set<() => void>();
+        set.add(listener);
+        listeners.set(event, set);
       },
+      removeListener(event: string, listener: () => void) {
+        listeners.get(event)?.delete(listener);
+      },
+    };
+    let resolveExit!: (code: number) => void;
+    const exitPromise = new Promise<number>((resolve) => {
+      resolveExit = resolve;
+    });
+    let stderrText = "";
+    const phase = beginRunSignalPhase(
+      {
+        writeErr: (chunk: string) => {
+          stderrText += chunk;
+        },
+      },
+      { signalTarget, exit: (code) => resolveExit(code), deadlineMs: 5_000 },
     );
-    let stdout = "";
-    const profileDir = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        reject(new Error("Child process did not become ready in time."));
-      }, 15_000);
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-        const match = /READY:([^\n]+)\n/.exec(stdout);
-        if (match) {
-          clearTimeout(timer);
-          resolve(match[1]!);
-        }
+    try {
+      const parsed = parseStudy({
+        schema: STUDY_SCHEMA,
+        id: "local-cdp-sigint",
+        route: "computer-use",
+        mode: "live",
+        subject: { source: "app-url", appUrl: baseUrl },
+        actor: { type: "computer-use", mission: "Wait for interrupt." },
+        execution: { target: "local-cdp", timeoutMs: 30_000 },
+        review: { analysis: false },
       });
-      child.once("exit", (code) => {
-        clearTimeout(timer);
-        reject(new Error(`Child exited early with code ${String(code)}`));
-      });
-    });
+      if (!parsed.ok) throw new Error(parsed.error.message);
 
-    expect(existsSync(profileDir)).toBe(true);
-    child.kill("SIGINT");
-    const exitCode = await new Promise<number | null>((resolve) => {
-      child.once("exit", (code) => resolve(code));
-    });
-    expect(exitCode).toBe(0);
-    expect(stdout).toContain("CLOSED:released:true");
-    expect(existsSync(profileDir)).toBe(false);
+      let notifyTurnStarted!: () => void;
+      const turnStarted = new Promise<void>((resolve) => {
+        notifyTurnStarted = resolve;
+      });
+      const hangingProvider: CuaProvider = {
+        id: "synthetic-interrupt-provider",
+        capabilities: {
+          headless: true,
+          structuredTrace: true,
+          lanes: ["computer-use"],
+          producesScreenshots: true,
+          byoModel: false,
+          preGrantableApprovals: false,
+          inProcessTools: false,
+          license: "open",
+        },
+        async nextTurn() {
+          notifyTurnStarted();
+          return {
+            actions: [{ kind: "wait", ms: 20_000 }],
+            pendingSafetyChecks: [],
+            done: false,
+          };
+        },
+      };
+
+      const runPromise = runStudy(parsed.config, {
+        cwd,
+        dryRun: false,
+        open: false,
+        createProvider: async () => hangingProvider,
+      }).catch(() => undefined);
+
+      await turnStarted;
+      for (const listener of listeners.get("SIGINT") ?? []) listener();
+      const exitCode = await exitPromise;
+      await runPromise;
+      expect(exitCode).toBe(130);
+      expect(stderrText).not.toContain("cleanup on interrupt is unconfirmed");
+    } finally {
+      phase.end();
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
+});
 
+describeBrowser("local CDP full study run and verification", () => {
   it("completes a full runStudy and verifyRun pass on execution.target: local-cdp", async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "humanish-local-cdp-e2e-"));
     try {

@@ -50,11 +50,12 @@ export async function captureViewportPng(args: {
   readonly width: number;
   readonly height: number;
   readonly deviceScaleFactor: number;
+  readonly mobileEmulated?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<CapturedViewportFrame> {
-  const { cdp, width, height, deviceScaleFactor, signal } = args;
+  const { cdp, width, height, deviceScaleFactor, mobileEmulated = false, signal } = args;
   signal?.throwIfAborted();
-  if (deviceScaleFactor === 1) {
+  if (deviceScaleFactor === 1 && !mobileEmulated) {
     const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
     return {
       png: Buffer.from(data, "base64"),
@@ -121,7 +122,9 @@ export async function readNativeDomState(
             }
           }
           if (tailMatches.length > 0) {
-            text = `${text}\n${tailMatches.join("\n")}`;
+            // Separate independent tail matches with NUL so two needles cannot synthesize a
+            // cross-needle newline match that never occurred on the page.
+            text = `${text}\0${tailMatches.join("\0")}`;
           }
         }
         return {

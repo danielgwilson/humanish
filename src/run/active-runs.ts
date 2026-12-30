@@ -13,6 +13,7 @@ export interface ActiveRun {
 }
 
 const active = new Set<ActiveRun>();
+const shutdownCleanups = new Set<() => Promise<void>>();
 
 /** Register a started run; the returned function removes it. */
 export function registerActiveRun(run: ActiveRun): () => void {
@@ -25,4 +26,20 @@ export function registerActiveRun(run: ActiveRun): () => void {
 /** The runs started in this process that have not closed, oldest first. */
 export function activeRuns(): ActiveRun[] {
   return [...active];
+}
+
+/**
+ * Register async teardown work that the CLI's signal handler runs within its interrupt deadline
+ * before exiting. The returned function removes it.
+ */
+export function registerRunShutdownCleanup(cleanup: () => Promise<void>): () => void {
+  shutdownCleanups.add(cleanup);
+  return () => {
+    shutdownCleanups.delete(cleanup);
+  };
+}
+
+/** All registered shutdown cleanups, in registration order. */
+export function registeredRunShutdownCleanups(): Array<() => Promise<void>> {
+  return [...shutdownCleanups];
 }

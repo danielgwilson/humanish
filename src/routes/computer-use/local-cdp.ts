@@ -2,6 +2,7 @@
 // computer-use route's participant plan, mobile emulation geometry, captured inbox, and
 // fail-closed cleanup accounting.
 
+import { registerRunShutdownCleanup } from "../../run/active-runs.js";
 import type { InternalRunStudyOptions } from "../../run-study.js";
 import type { RunDesktopGeometry } from "../../run/streams.js";
 import {
@@ -38,6 +39,7 @@ export type LocalCdpRunOptions = InternalRunStudyOptions & {
 
 interface LocalCdpRunState {
   readonly sessions: LocalCdpExecutorHandle[];
+  readonly inboxes: Array<{ close(): Promise<void> }>;
   cleanupUnconfirmed: boolean;
 }
 
@@ -253,6 +255,7 @@ function createLocalCdpParticipantDesktop(
     async prepare() {
       if (address && email?.kind === "fake" && email.external) {
         inbox = await startLocalCapturedInbox(email.external, address);
+        state.inboxes.push(inbox);
       }
       const targetUrl = run.planned.targetUrl ?? config.subject.appUrl!;
       const requestedBrowser = config.execution?.desktop?.browser;
@@ -361,14 +364,47 @@ export interface LocalCdpRun {
 export function prepareLocalCdpRun(options: LocalCdpRunOptions): LocalCdpRun {
   const unsupported = localCdpUnsupportedReason(options.config);
   if (unsupported) throw new Error(unsupported);
-  const state: LocalCdpRunState = { sessions: [], cleanupUnconfirmed: false };
+  const state: LocalCdpRunState = { sessions: [], inboxes: [], cleanupUnconfirmed: false };
+  const shutdownController = new AbortController();
+  const combinedSignal = options.signal
+    ? AbortSignal.any([options.signal, shutdownController.signal])
+    : shutdownController.signal;
   const context: LocalCdpParticipantContext = {
     config: options.config,
     env: options.env,
-    signal: options.signal,
+    signal: combinedSignal,
     createExecutor: options.createExecutor ?? createLocalCdpExecutor,
     state,
   };
+
+  async function closeTrackedResources(reportUnconfirmed: boolean): Promise<void> {
+    const [sessionResults] = await Promise.all([
+      Promise.allSettled(state.sessions.map((session) => session.close())),
+      Promise.allSettled(state.inboxes.map((activeInbox) => activeInbox.close())),
+    ]);
+    const unconfirmed = sessionResults.some(
+      (result) =>
+        result.status === "rejected" ||
+        result.value.status !== "released" ||
+        !result.value.userDataDirRemoved,
+    );
+    if (unconfirmed) {
+      state.cleanupUnconfirmed = true;
+      if (reportUnconfirmed) {
+        process.stderr.write(
+          "humanish: local-cdp browser cleanup on interrupt is unconfirmed; check for lingering Chromium processes or temporary humanish-local-cdp-* profile directories.\n",
+        );
+      }
+    }
+  }
+
+  // Hook into the CLI's signal shutdown registry so Ctrl-C closes Chromium and removes ephemeral
+  // userDataDir profiles inside the run-signals deadline before the CLI exits.
+  const unregisterShutdown = registerRunShutdownCleanup(async () => {
+    shutdownController.abort(new Error("Interrupted by process signal."));
+    await closeTrackedResources(true);
+  });
+
   const {
     config: _config,
     signal: _signal,
@@ -381,10 +417,11 @@ export function prepareLocalCdpRun(options: LocalCdpRunOptions): LocalCdpRun {
       desktop: (run, warnings) => createLocalCdpParticipantDesktop(context, run, warnings),
       analysisRefusal: () =>
         state.cleanupUnconfirmed ? "AUTOMATIC_ANALYSIS_CLEANUP_UNCONFIRMED" : undefined,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      signal: combinedSignal,
     },
     async close() {
-      await Promise.allSettled(state.sessions.map((session) => session.close()));
+      unregisterShutdown();
+      await closeTrackedResources(false);
     },
   };
 }

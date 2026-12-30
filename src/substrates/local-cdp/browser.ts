@@ -148,10 +148,12 @@ function familyLabelOf(
   executablePath: string,
   versionOutput: string,
 ): LocalBrowserBinary["familyLabel"] {
-  const combined = `${executablePath} ${versionOutput}`.toLowerCase();
-  if (combined.includes("edge") || combined.includes("msedge")) return "edge";
-  if (combined.includes("brave")) return "brave";
-  if (combined.includes("chromium")) return "chromium";
+  // Inspect only the executable basename and version banner so unrelated parent directories
+  // (such as a folder containing "edge") do not misclassify Chrome or Chromium.
+  const combined = `${path.basename(executablePath)} ${versionOutput}`.toLowerCase();
+  if (/\b(msedge|microsoft[- ]edge|edge)\b/.test(combined)) return "edge";
+  if (/\bbrave\b/.test(combined)) return "brave";
+  if (/\bchromium\b/.test(combined)) return "chromium";
   return "chrome";
 }
 
@@ -310,10 +312,22 @@ export async function findLocalBrowser(
   platform: NodeJS.Platform = process.platform,
 ): Promise<LocalBrowserBinary | null> {
   if (requestedBrowser === "firefox") return null;
-  const candidates: Candidate[] = [];
-  const envCandidate = resolveEnvOverride(env, platform);
-  if (envCandidate) candidates.push(envCandidate);
-  candidates.push(...systemCandidates(env, platform));
+  // When HUMANISH_BROWSER_COMMAND is explicitly configured, honor only that override rather
+  // than silently falling back to a different browser binary on the host.
+  const explicitOverride = env.HUMANISH_BROWSER_COMMAND?.trim();
+  if (explicitOverride) {
+    const envCandidate = resolveEnvOverride(env, platform);
+    if (!envCandidate) return null;
+    const probed = await probeLocalBrowser(
+      envCandidate.executablePath,
+      envCandidate.source,
+      env,
+      platform,
+    );
+    return probed !== null && matchesRequestedBrowser(probed, requestedBrowser) ? probed : null;
+  }
+
+  const candidates: Candidate[] = [...systemCandidates(env, platform)];
   const pwCandidate = playwrightCachedCandidate();
   if (pwCandidate) candidates.push(pwCandidate);
 

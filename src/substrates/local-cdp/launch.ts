@@ -152,39 +152,12 @@ async function applyEmulationToSession(
 }
 
 /**
- * Install per-hop CDP Fetch fencing on a page session to block non-network schemes (file://,
- * chrome://) and disallowed document navigations alongside the connection-layer proxy.
+ * Bypass any page-level service worker at the Chromium network layer; context-wide route fencing
+ * handles initial document/popup requests and non-network schemes while the loopback proxy fences
+ * redirects, tunnels, and page/worker WebSockets natively.
  */
-async function attachFetchBoundary(
-  cdp: CDPSession,
-  boundary: LocalCdpTrustBoundary,
-  resolveHost: HostAddressResolver,
-): Promise<void> {
+async function hardenPageSession(cdp: CDPSession): Promise<void> {
   await cdp.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
-  await cdp.send("Fetch.enable", {
-    patterns: [{ urlPattern: "*", requestStage: "Request" }],
-  });
-  cdp.on("Fetch.requestPaused", (event) => {
-    void (async () => {
-      const isNavigation = event.resourceType === "Document";
-      const allowed = await isLocalCdpRequestAllowedAsync(
-        event.request.url,
-        isNavigation,
-        boundary,
-        resolveHost,
-      ).catch(() => false);
-      if (allowed) {
-        await cdp.send("Fetch.continueRequest", { requestId: event.requestId }).catch(() => {});
-      } else {
-        await cdp
-          .send("Fetch.failRequest", {
-            requestId: event.requestId,
-            errorReason: "BlockedByClient",
-          })
-          .catch(() => {});
-      }
-    })();
-  });
 }
 
 /** Remove `userDataDir` only after confirming its filesystem identity still matches creation. */
@@ -224,6 +197,8 @@ export async function removeOwnedUserDataDir(
 function buildChromeArgs(options: LocalCdpLaunchOptions): string[] {
   return [
     "--disable-blink-features=AutomationControlled",
+    // Prevent non-proxied WebRTC transport from bypassing the loopback trust proxy.
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     `--window-size=${options.width},${options.height}`,
     ...CHROMIUM_EVIDENCE_HYGIENE_FLAGS,
     ...mobileEmulationLaunchFlags(options.mobileEmulation),
@@ -294,17 +269,21 @@ async function wireContextBoundaries(args: {
   readonly tracker: ActiveTargetTracker;
 }> {
   const { context, sessions, boundary, resolveHost, mobileEmulation } = args;
-  await context.routeWebSocket("**/*", async (ws) => {
+  // Context-wide route interception covers the very first request of new popups (including
+  // target=_blank HTTPS navigations in loopback-only mode) and blocks file:///chrome:// schemes,
+  // while the loopback trust proxy fences redirects, tunnels, and native page/worker WebSockets.
+  await context.route("**/*", async (route) => {
+    const req = route.request();
     const allowed = await isLocalCdpRequestAllowedAsync(
-      ws.url(),
-      false,
+      req.url(),
+      req.isNavigationRequest(),
       boundary,
       resolveHost,
     ).catch(() => false);
     if (allowed) {
-      ws.connectToServer();
+      await route.continue().catch(() => {});
     } else {
-      await ws.close({ code: 1008, reason: "blocked by local-cdp trust boundary" }).catch(() => {});
+      await route.abort("blockedbyclient").catch(() => {});
     }
   });
 
@@ -316,7 +295,7 @@ async function wireContextBoundaries(args: {
   };
   const page = context.pages()[0] ?? (await context.newPage());
   const cdp = await context.newCDPSession(page);
-  await attachFetchBoundary(cdp, boundary, resolveHost);
+  await hardenPageSession(cdp);
   const mobileAppliedMethods = await applyEmulationToSession(cdp, mobileEmulation);
   bindPageLifecycle(tracker, page, cdp);
 
@@ -324,21 +303,9 @@ async function wireContextBoundaries(args: {
     void (async () => {
       try {
         const newCdp = await context.newCDPSession(newPage);
-        await attachFetchBoundary(newCdp, boundary, resolveHost);
+        await hardenPageSession(newCdp);
         await applyEmulationToSession(newCdp, mobileEmulation);
         bindPageLifecycle(tracker, newPage, newCdp);
-        const initialUrl = newPage.url();
-        if (initialUrl && initialUrl !== "about:blank") {
-          const allowed = await isLocalCdpRequestAllowedAsync(
-            initialUrl,
-            true,
-            boundary,
-            resolveHost,
-          ).catch(() => false);
-          if (!allowed && !newPage.isClosed()) {
-            await newPage.close().catch(() => {});
-          }
-        }
       } catch {
         // Ignore teardown races on short-lived popups.
       }
@@ -408,22 +375,11 @@ async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseRe
 
   if (!browserClosed) {
     // Unref the proxy so an unresponsive Chromium cannot pin Node's event loop forever, and
-    // clean up the proxy and profile automatically if Chromium disconnects later.
-    state.trustProxy?.unref();
-    const browser = state.context?.browser();
-    if (browser?.isConnected()) {
-      browser.once("disconnected", () => {
-        void (async () => {
-          const proxy = state.trustProxy;
-          state.trustProxy = undefined;
-          await proxy?.close().catch(() => {});
-          await removeOwnedUserDataDir(
-            state.userDataDir,
-            state.profileIdentity,
-            Date.now() + 2_000,
-          ).catch(() => {});
-        })();
-      });
+    // clean up the proxy and profile automatically once Chromium disconnects.
+    if (state.context) {
+      scheduleCleanupOnBrowserDisconnect(state.context.browser(), state);
+    } else {
+      state.trustProxy?.unref();
     }
     return { status: "failed", userDataDirRemoved: false };
   }
@@ -449,6 +405,37 @@ async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseRe
   };
 }
 
+function finishConfirmedBrowserCleanup(state: TeardownState): Promise<void> {
+  const proxy = state.trustProxy;
+  state.trustProxy = undefined;
+  return (async () => {
+    await proxy?.close().catch(() => {});
+    await removeOwnedUserDataDir(
+      state.userDataDir,
+      state.profileIdentity,
+      Date.now() + 2_000,
+    ).catch(() => {});
+  })();
+}
+
+function scheduleCleanupOnBrowserDisconnect(
+  browser: ReturnType<BrowserContext["browser"]>,
+  state: TeardownState,
+): void {
+  if (!browser || !browser.isConnected()) {
+    void finishConfirmedBrowserCleanup(state);
+    return;
+  }
+  state.trustProxy?.unref();
+  browser.once("disconnected", () => {
+    void finishConfirmedBrowserCleanup(state);
+  });
+  // Re-check in case disconnection happened before listener attachment.
+  if (!browser.isConnected()) {
+    void finishConfirmedBrowserCleanup(state);
+  }
+}
+
 function attachLateLaunchCleanup(
   launchPromise: Promise<BrowserContext>,
   state: TeardownState,
@@ -464,51 +451,23 @@ function attachLateLaunchCleanup(
           await lateContext.close();
           closed = !(browser?.isConnected() ?? false);
         } catch {
-          closed = false;
+          closed = !(browser?.isConnected() ?? false);
         }
         if (!closed && browser?.isConnected()) {
           await browser.close().catch(() => {});
           closed = !browser.isConnected();
         }
         if (!closed) {
-          state.trustProxy?.unref();
-          browser?.once("disconnected", () => {
-            void (async () => {
-              const proxy = state.trustProxy;
-              state.trustProxy = undefined;
-              await proxy?.close().catch(() => {});
-              await removeOwnedUserDataDir(
-                state.userDataDir,
-                state.profileIdentity,
-                Date.now() + 2_000,
-              ).catch(() => {});
-            })();
-          });
+          scheduleCleanupOnBrowserDisconnect(browser, state);
           return;
         }
-        const proxy = state.trustProxy;
-        state.trustProxy = undefined;
-        await proxy?.close().catch(() => {});
-        await removeOwnedUserDataDir(
-          state.userDataDir,
-          state.profileIdentity,
-          Date.now() + 2_000,
-        ).catch(() => {});
+        await finishConfirmedBrowserCleanup(state);
       })();
     },
     () => {
       state.launchRejected = true;
       if (!state.closeRequested) return;
-      void (async () => {
-        const proxy = state.trustProxy;
-        state.trustProxy = undefined;
-        await proxy?.close().catch(() => {});
-        await removeOwnedUserDataDir(
-          state.userDataDir,
-          state.profileIdentity,
-          Date.now() + 2_000,
-        ).catch(() => {});
-      })();
+      void finishConfirmedBrowserCleanup(state);
     },
   );
 }
