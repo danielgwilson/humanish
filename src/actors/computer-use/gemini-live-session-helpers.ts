@@ -269,8 +269,9 @@ function waitForLiveClosingAudio(args: {
 
 /**
  * Wait briefly for `usageMetadata` and trailing transcription that Gemini Live emits right after
- * `toolCall`, bailing early after `idleSilenceMs` of audio/transcript silence so silent chained
- * tool calls (`providerRequestPending`) proceed promptly without burning the full cap.
+ * `toolCall`, bailing early after `idleSilenceMs` of audio, transcript or `turnComplete` silence
+ * so silent chained tool calls (`providerRequestPending`) proceed promptly without burning the
+ * full cap.
  */
 export async function settleLiveTurnCalls(args: {
   readonly calls: readonly PendingLiveFunctionCall[];
