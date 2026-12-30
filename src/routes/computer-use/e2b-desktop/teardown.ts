@@ -156,6 +156,7 @@ export async function finishE2BDesktop(
       `Desktop final evidence collection failed: ${redactText(deps.scrubKnownValues(toErrorMessage(error)))}`,
     );
   } finally {
+    await state.fastDaemon?.close().catch(() => undefined);
     state.recordingEvidence = await stopParticipantMedia({
       spec,
       deps,

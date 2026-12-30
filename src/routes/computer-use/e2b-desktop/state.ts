@@ -18,6 +18,7 @@ import {
 import type { startE2BDesktopMedia } from "../../../substrates/e2b/desktop-media.js";
 import type { startE2BDesktopRecording } from "../../../substrates/e2b/desktop-recording.js";
 import type { DesktopResourceObservation } from "../../../substrates/e2b/desktop-resources.js";
+import type { E2BFastDaemon } from "../../../substrates/e2b/fast-daemon.js";
 import type { E2BDesktopSandbox } from "../../../substrates/e2b/sdk.js";
 import type { ParticipantDesktopEvidence } from "../participant-desktop.js";
 import type { ParticipantComms, RunningCommsCatch } from "./comms.js";
@@ -80,6 +81,8 @@ export interface E2BParticipantState {
   browserTargetId: string | undefined;
   desktopGeometry: RunDesktopGeometry;
   streamUrl: string | undefined;
+  /** In-sandbox fast input and capture daemon when started on E2B; undefined on fallback or Modal. */
+  fastDaemon: E2BFastDaemon | undefined;
   /** The browser network log, when the study set execution.network. */
   network: ParticipantNetwork | undefined;
 }
@@ -129,6 +132,7 @@ export function newParticipantState(spec: DesktopParticipantRun): E2BParticipant
       },
     },
     streamUrl: undefined,
+    fastDaemon: undefined,
     network: undefined,
   };
 }

@@ -20,6 +20,7 @@ import {
 } from "../../../substrates/e2b/desktop-media.js";
 import { startE2BDesktopRecording } from "../../../substrates/e2b/desktop-recording.js";
 import { turnOffScreenSaver } from "../../../substrates/e2b/desktop-screen.js";
+import { startE2BFastDaemon } from "../../../substrates/e2b/fast-daemon.js";
 import type { E2BDesktopSandbox } from "../../../substrates/e2b/sdk.js";
 import { applyParticipantMobileFidelity, cdpEndpoint, mobileLaunchFlags } from "./fidelity.js";
 import {
@@ -360,4 +361,32 @@ export async function startParticipantStream(
       `${state.failureCode}: ${state.initialBrowserGeometry.unusable} Participant actions were not started.`,
     );
   }
+}
+
+/**
+ * Start the in-sandbox fast input and screen capture daemon on E2B desktops. Skips silently on
+ * Modal, stubbed test sandboxes, or when HUMANISH_E2B_FAST_DAEMON is disabled; any startup failure
+ * leaves state.fastDaemon undefined and records a non-fatal diagnostic warning so stock xdotool
+ * and screenshot commands take over without interrupting the study.
+ */
+export async function startParticipantFastDaemon(
+  ctx: E2BParticipantContext,
+  state: E2BParticipantState,
+  desktop: E2BDesktopSandbox,
+): Promise<void> {
+  const { spec, deps, warnings } = ctx;
+  if (deps.sandboxProvider === "modal") return;
+  const toggle = deps.env.HUMANISH_E2B_FAST_DAEMON?.trim().toLowerCase();
+  if (toggle === "0" || toggle === "false" || toggle === "off") return;
+  const verified = state.desktopGeometry.screen.verified;
+  const resolution: readonly [number, number] =
+    verified === undefined ? spec.planned.device.resolution : [verified.width, verified.height];
+  state.fastDaemon = await startE2BFastDaemon(desktop, {
+    resolution,
+    requestTimeoutMs: deps.requestTimeoutMs,
+    ...(deps.registerSecrets === undefined ? {} : { registerSecrets: deps.registerSecrets }),
+    onDiagnostic: (note) => {
+      warnings.push(redactText(deps.scrubKnownValues(note)));
+    },
+  });
 }

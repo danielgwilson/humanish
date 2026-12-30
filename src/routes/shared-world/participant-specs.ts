@@ -182,6 +182,7 @@ export function participantRunDeps(
       studyCwd: ctx.cwd,
       redactScreenshots: ctx.redactScreenshots,
       scrubKnownValues,
+      registerSecrets: (values) => ctx.run.secrets.add(values),
       // A session that throws returns no trace; the run still records that it started. Observed
       // URLs land in a shared-world bundle only as digests, so no session records its pages.
       runSession: (options) => {

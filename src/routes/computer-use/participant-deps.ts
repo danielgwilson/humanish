@@ -36,6 +36,7 @@ interface DesktopRunFacts {
   studyCwd: string;
   redactScreenshots: boolean;
   scrubKnownValues: (text: string) => string;
+  registerSecrets?: (values: readonly string[]) => void;
   runSession: CuaParticipantDeps["runSession"];
   /** The run's live-trace flush, once a live run has started it. */
   liveFlush: () => LiveTraceFlush["flush"] | undefined;
@@ -77,6 +78,7 @@ export function desktopParticipantDeps(
   const optional = {
     ...overrides,
     prepareDesktop: run.prepareDesktop,
+    registerSecrets: run.registerSecrets,
     desktopModule: seams.desktopModule,
     detachedTimers: seams.detachedTimers,
     runBudget: plan.dryRun || maxTotalUsd === undefined ? undefined : makeCuaRunBudget(maxTotalUsd),

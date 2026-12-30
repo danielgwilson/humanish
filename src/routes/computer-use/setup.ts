@@ -510,6 +510,7 @@ function cuaParticipantDeps(
       studyCwd: input.cwd,
       redactScreenshots: run.redactScreenshots,
       scrubKnownValues: admitted.secrets.scrub,
+      registerSecrets: (values) => admitted.secrets.add(values),
       runSession: admitted.runSession,
       liveFlush: () => run.liveTrace.flush,
       onStream: admitted.streams.onStream,
