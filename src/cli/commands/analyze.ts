@@ -173,7 +173,7 @@ function hasValidProviderIndependentOptions(options: {
   if (options.question !== undefined && options.question.length > 4000) return false;
   if (options.provider === "codex") return true;
   const maxCost = Number(options.maxCost);
-  if (!Number.isFinite(maxCost) || maxCost <= 0) return false;
+  if (!Number.isFinite(maxCost) || maxCost <= 0 || maxCost > 1000) return false;
   if (options.maxOutputTokens !== undefined) {
     const tokens = Number(options.maxOutputTokens);
     if (!Number.isSafeInteger(tokens) || tokens < 256 || tokens > 32_768) return false;
@@ -303,7 +303,7 @@ async function handleAnalyze(
   if (!keysDiscovered && options.dryRun !== true && selected.config.provider !== "codex") {
     await discoverCliKeys({ io, cwd: options.cwd, only: MODEL_API_KEYS });
   }
-  if (autoSelectionEligible && autoSelected !== undefined && !wantsJson(command)) {
+  if (autoSelectionEligible && autoSelected !== undefined) {
     io.writeErr(
       `Analyst: ${autoSelected.provider} ${selected.config.model} (from ${autoSelected.keyName})\n`,
     );

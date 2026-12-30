@@ -126,10 +126,11 @@ describe("humanish observe --latest-quick", () => {
     expect(parsed.error.code).toBe("HUMANISH_RUN_NOT_FOUND");
   });
 
-  it("refuses conflicting --latest-quick combinations with --all or --run", async () => {
+  it("refuses conflicting --latest-quick combinations with --all, --run, --cwd, or in-project cache", async () => {
     for (const flags of [
       ["observe", "--latest-quick", "--all", "--json"],
       ["observe", "--latest-quick", "--run", "some-id", "--json"],
+      ["observe", "--latest-quick", "--cwd", "/tmp", "--json"],
     ]) {
       const { exitCode, stdout } = await runCli(flags);
       expect(exitCode).toBe(2);
@@ -137,5 +138,13 @@ describe("humanish observe --latest-quick", () => {
       expect(parsed.ok).toBe(false);
       expect(parsed.error.code).toBe("HUMANISH_OBSERVE_OPTION_CONFLICT");
     }
+
+    vi.stubEnv("HUMANISH_QUICK_RUN_DIR", process.cwd());
+    const inRepo = await runCli(["observe", "--latest-quick", "--no-open", "--json"]);
+    expect(inRepo.exitCode).toBe(2);
+    expect(JSON.parse(inRepo.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "HUMANISH_INVALID_CWD" },
+    });
   });
 });

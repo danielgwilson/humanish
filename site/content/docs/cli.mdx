@@ -49,7 +49,7 @@ humanish [options] [command]
 
 ## humanish quick
 
-Run a zero-config ephemeral local browser study against a URL using local Chromium over CDP. Writes only to the user cache directory and leaves the current repo clean.
+Run a zero-config local browser study against a URL using local Chromium over CDP. Stores bundles under $XDG_CACHE_HOME/humanish/quick-runs (or ~/.cache/humanish/quick-runs, retaining the newest 20 runs) and writes zero files to the current repo.
 
 ```text
 humanish quick [options] <url> [mission]
@@ -69,8 +69,8 @@ humanish quick [options] <url> [mission]
 | `--turns <n>` | Maximum model turns before stopping (1-200). |
 | `--analyze` | Run post-run analysis on the quick-run bundle using the active key. |
 | `--instant` | Disable paced human pointer glide for faster mouse jumps between targets. |
-| `--max-usd <usd>` | Spend cap in USD. (default: "0.5") |
-| `--timeout <sec>` | Wall-clock timeout in seconds. (default: "90") |
+| `--max-usd <usd>` | Combined spend cap in USD. (default: "0.5") |
+| `--timeout <sec>` | Browser session timeout in seconds. (default: "90") |
 | `--open` | Open the Observer HTML in the default browser after the run. |
 | `--no-open` | Do not open a browser after the run. |
 | `--json` | Print a machine-readable JSON response. |

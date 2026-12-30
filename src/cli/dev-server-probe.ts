@@ -60,7 +60,12 @@ type ProbeOutcome =
   | { readonly state: "refused" }
   | { readonly state: "missed" };
 
-function probeHostPort(host: string, port: number, timeoutMs: number): Promise<ProbeOutcome> {
+function probeHostPort(
+  host: string,
+  port: number,
+  timeoutMs: number,
+  advertisedUrl: string,
+): Promise<ProbeOutcome> {
   return new Promise((resolve) => {
     let settled = false;
     const done = (outcome: ProbeOutcome) => {
@@ -70,14 +75,13 @@ function probeHostPort(host: string, port: number, timeoutMs: number): Promise<P
       resolve(outcome);
     };
 
-    const url = `http://localhost:${port}`;
     const req = http.request(
       {
         host,
         port,
         path: "/",
         method: "GET",
-        headers: { accept: "text/html,*/*;q=0.5" },
+        headers: { host: `localhost:${port}`, accept: "text/html,*/*;q=0.5" },
       },
       (res) => {
         const serverHeader = String(res.headers.server ?? "");
@@ -100,7 +104,7 @@ function probeHostPort(host: string, port: number, timeoutMs: number): Promise<P
         }
         if (isRedirect) {
           res.destroy();
-          done({ state: "found", server: { port, url } });
+          done({ state: "found", server: { port, url: advertisedUrl } });
           return;
         }
 
@@ -115,7 +119,7 @@ function probeHostPort(host: string, port: number, timeoutMs: number): Promise<P
               state: "found",
               server: {
                 port,
-                url,
+                url: advertisedUrl,
                 ...(title === undefined ? {} : { title }),
               },
             });
@@ -128,14 +132,14 @@ function probeHostPort(host: string, port: number, timeoutMs: number): Promise<P
             state: "found",
             server: {
               port,
-              url,
+              url: advertisedUrl,
               ...(title === undefined ? {} : { title }),
             },
           });
         });
         res.on("error", () => {
           res.destroy();
-          done({ state: "found", server: { port, url } });
+          done({ state: "found", server: { port, url: advertisedUrl } });
         });
       },
     );
@@ -155,12 +159,15 @@ function probeHostPort(host: string, port: number, timeoutMs: number): Promise<P
 
 async function probeSinglePort(port: number, timeoutMs: number): Promise<DetectedDevServer | null> {
   const startedAt = Date.now();
-  const ipv4 = await probeHostPort("127.0.0.1", port, timeoutMs);
+  const localhostUrl = `http://localhost:${port}`;
+  const ipv4 = await probeHostPort("127.0.0.1", port, timeoutMs, localhostUrl);
   if (ipv4.state === "found") return ipv4.server;
-  if (ipv4.state !== "refused") return null;
   const remaining = timeoutMs - (Date.now() - startedAt);
   if (remaining < 25) return null;
-  const ipv6 = await probeHostPort("::1", port, remaining);
+  // When IPv4 was refused, `localhost` resolves cleanly to the IPv6 listener; when a distinct
+  // non-web service answered on 127.0.0.1, advertise `[::1]` so Chrome hits the same origin.
+  const ipv6Url = ipv4.state === "refused" ? localhostUrl : `http://[::1]:${port}`;
+  const ipv6 = await probeHostPort("::1", port, remaining, ipv6Url);
   return ipv6.state === "found" ? ipv6.server : null;
 }
 

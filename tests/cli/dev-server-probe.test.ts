@@ -42,8 +42,10 @@ describe("localhost dev-server probe", () => {
     expect(DEFAULT_DEV_PROBE_TIMEOUT_MS).toBe(350);
   });
 
-  it("detects a live loopback HTML server and strips terminal escapes from its title", async () => {
-    const port = await startServer((_req, res) => {
+  it("detects a live loopback HTML server using the localhost Host header and strips terminal escapes", async () => {
+    const seenHosts: string[] = [];
+    const port = await startServer((req, res) => {
+      seenHosts.push(String(req.headers.host ?? ""));
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(
         "<!doctype html><html><head><title>\u001b[31mTiny\tTasks\u0007</title></head><body>Hi</body></html>",
@@ -52,6 +54,7 @@ describe("localhost dev-server probe", () => {
 
     const found = await probeLocalDevServers(".", { ports: [port] });
     expect(found).toEqual([{ port, url: `http://localhost:${port}`, title: "Tiny Tasks" }]);
+    expect(seenHosts).toEqual([`localhost:${port}`]);
   });
 
   it("detects a cold server responding in 180 ms under the 350 ms default budget", async () => {

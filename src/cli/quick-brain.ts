@@ -10,6 +10,7 @@ import {
   MODEL_API_KEYS,
   type KeyResolutionDeps,
 } from "../keys/key-resolution.js";
+import { cli } from "./invocation.js";
 
 export interface SelectedQuickBrain {
   readonly vendor: ParticipantVendor;
@@ -171,7 +172,7 @@ export async function selectQuickBrain(options: {
       return {
         ok: false,
         code: "HUMANISH_QUICK_KEYS_MISSING",
-        message: `Model ${model} needs ${envName}. Export ${envName} or run \`humanish keys set ${keySetAliasForVendor(resolved.vendor)}\`.`,
+        message: `Model ${model} needs ${envName}. Export ${envName} or run \`${cli(`keys set ${keySetAliasForVendor(resolved.vendor)}`)}\`.`,
       };
     }
     const defaults = defaultBrainForVendor(resolved.vendor);
@@ -204,7 +205,7 @@ export async function selectQuickBrain(options: {
       return {
         ok: false,
         code: "HUMANISH_QUICK_KEYS_MISSING",
-        message: `Provider ${normalizedProvider} needs ${envName}. Export ${envName} or run \`humanish keys set ${keySetAliasForVendor(normalizedProvider)}\`.`,
+        message: `Provider ${normalizedProvider} needs ${envName}. Export ${envName} or run \`${cli(`keys set ${keySetAliasForVendor(normalizedProvider)}`)}\`.`,
       };
     }
     return {
@@ -248,7 +249,6 @@ export async function selectQuickBrain(options: {
   return {
     ok: false,
     code: "HUMANISH_QUICK_KEYS_MISSING",
-    message:
-      "No model API key found. Export any one key (OPENAI_API_KEY, GEMINI_API_KEY, or ANTHROPIC_API_KEY) or save one with `humanish keys set openai|gemini|anthropic`.",
+    message: `No model API key found. Export any one key (OPENAI_API_KEY, GEMINI_API_KEY, or ANTHROPIC_API_KEY) or save one with \`${cli("keys set openai|gemini|anthropic")}\`.`,
   };
 }

@@ -114,8 +114,12 @@ describe("quick-run URL detection, normalization, and cache boundary", () => {
     );
   });
 
-  it("refuses cache directories inside cwd and symlinked cache roots", async () => {
+  it("refuses cache directories inside cwd/repo and symlinked roots, allows home/root default cache, and prunes old runs", async () => {
+    const fakeHome = await makeTempDir("humanish-quick-home-");
     const repoDir = await makeTempDir("humanish-quick-cwd-");
+    const subDir = path.join(repoDir, "app");
+    await mkdir(path.join(repoDir, ".git"), { recursive: true });
+    await mkdir(subDir, { recursive: true });
     const outsideDir = await makeTempDir("humanish-quick-outside-");
     const symlinkRoot = path.join(outsideDir, "link-root");
     await symlink(outsideDir, symlinkRoot);
@@ -123,15 +127,51 @@ describe("quick-run URL detection, normalization, and cache boundary", () => {
     const runId = "quick-2026-12-30T01-02-03Z-abcdef";
     await expect(
       prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: repoDir }),
-    ).rejects.toThrow(/outside the project/);
+    ).rejects.toThrow(/inside the repository/);
     await expect(
-      prepareQuickRunCacheDir(runId, repoDir, {
-        HUMANISH_QUICK_RUN_DIR: path.join(repoDir, "nested-cache"),
+      prepareQuickRunCacheDir(runId, subDir, {
+        HUMANISH_QUICK_RUN_DIR: path.join(repoDir, "sibling-cache"),
       }),
-    ).rejects.toThrow(/outside the project/);
+    ).rejects.toThrow(/inside the repository/);
     await expect(
       prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: symlinkRoot }),
     ).rejects.toThrow(/non-symlink directory/);
+
+    // Default ~/.cache root is allowed when running from the home directory or /.
+    const fromHome = await prepareQuickRunCacheDir(runId, fakeHome, {}, fakeHome);
+    expect(fromHome.cacheDir).toBe(path.join(fakeHome, ".cache", "humanish", "quick-runs", runId));
+    const fromRoot = await prepareQuickRunCacheDir(
+      "quick-2026-12-30T01-02-04Z-abcde1",
+      path.parse(fakeHome).root,
+      {},
+      fakeHome,
+    );
+    expect(fromRoot.root).toBe(path.join(fakeHome, ".cache", "humanish", "quick-runs"));
+
+    // Prunes older quick-run bundles beyond maxRetained while keeping newest ones.
+    const pruneRoot = await makeTempDir("humanish-quick-prune-");
+    await prepareQuickRunCacheDir(
+      "quick-2026-12-30T01-00-00Z-000001",
+      outsideDir,
+      { HUMANISH_QUICK_RUN_DIR: pruneRoot },
+      fakeHome,
+      2,
+    );
+    await prepareQuickRunCacheDir(
+      "quick-2026-12-30T02-00-00Z-000002",
+      outsideDir,
+      { HUMANISH_QUICK_RUN_DIR: pruneRoot },
+      fakeHome,
+      2,
+    );
+    await prepareQuickRunCacheDir(
+      "quick-2026-12-30T03-00-00Z-000003",
+      outsideDir,
+      { HUMANISH_QUICK_RUN_DIR: pruneRoot },
+      fakeHome,
+      2,
+    );
+    expect(await readdir(pruneRoot)).toHaveLength(2);
   });
 });
 
@@ -183,19 +223,36 @@ describe("quick-run CLI routing, validation, and redaction", () => {
     expect(parsed.error?.code).toBe("HUMANISH_QUICK_KEYS_MISSING");
   });
 
-  it("redacts rejected credentialed URLs from both JSON and human error output", async () => {
-    const secretUrl = "https://alice:supersecretpassword@example.com/app";
+  it("redacts credentials (even with slashes) and strips query strings from URL output", async () => {
+    const secretUrl = "https://alice:super/secretpassword@example.com/app?magic=onetime123";
     const jsonRes = await runCli([secretUrl, "Check login", "--json"]);
     expect(jsonRes.exitCode).toBe(2);
     expect(jsonRes.stdout).not.toContain("alice");
-    expect(jsonRes.stdout).not.toContain("supersecretpassword");
-    expect(jsonRes.stderr).not.toContain("supersecretpassword");
+    expect(jsonRes.stdout).not.toContain("secretpassword");
+    expect(jsonRes.stdout).not.toContain("onetime123");
+    expect(jsonRes.stderr).not.toContain("secretpassword");
     const parsed = JSON.parse(jsonRes.stdout) as QuickRunResult;
     expect(parsed.error?.code).toBe("HUMANISH_QUICK_INVALID_URL");
 
     const humanRes = await runCli([secretUrl, "Check login"]);
     expect(humanRes.exitCode).toBe(2);
-    expect(humanRes.stdout + humanRes.stderr).not.toContain("supersecretpassword");
+    expect(humanRes.stdout + humanRes.stderr).not.toContain("secretpassword");
+
+    // Valid URL with sensitive query params still strips query/fragment in error output.
+    const validWithQuery = await runCli([
+      "http://127.0.0.1:1/login?token=secretqueryvalue123456#frag",
+      "Check login",
+      "--turns",
+      "0",
+      "--json",
+    ]);
+    expect(validWithQuery.exitCode).toBe(2);
+    expect(validWithQuery.stdout).not.toContain("secretqueryvalue123456");
+    expect(validWithQuery.stdout).not.toContain("#frag");
+    expect(JSON.parse(validWithQuery.stdout)).toMatchObject({
+      url: "http://127.0.0.1:1/login",
+      error: { code: "HUMANISH_QUICK_INVALID_OPTION" },
+    });
   });
 
   it("validates brain options before contacting a loopback server and distinguishes INVALID_OPTION", async () => {
@@ -284,9 +341,20 @@ describe("quick-run formatting, provider proxy, and orientation", () => {
       ...base,
       ok: false,
       outcome: "incomplete",
+      analysis: {
+        ok: true,
+        status: "partial",
+        provider: "anthropic",
+        model: "claude-sonnet-5-6",
+        findingsCount: 1,
+        estimatedCostUsd: 0.04,
+        dispatched: true,
+        headlines: ["Save button gave no feedback"],
+      },
       error: { code: "HUMANISH_QUICK_RUN_FAILED", message: "Stopped at turn cap." },
     });
     expect(failedWithBundle).toContain("humanish quick-run failed: Stopped at turn cap.");
+    expect(failedWithBundle).toContain("partial coverage");
     expect(failedWithBundle).toContain("reopen:   humanish observe --latest-quick");
     expect(failedWithBundle).toContain("verify:   passed (local_only) (unredacted screenshots)");
   });
@@ -307,7 +375,9 @@ describe("quick-run formatting, provider proxy, and orientation", () => {
     expect(clean.findings).toEqual([]);
     expect(clean.summary).toContain("I did not see any error");
   });
+});
 
+describe("quick-run provider proxy, orientation, and post-run analysis limits", () => {
   it("forwards all inner provider properties through Proxy and throws admission limit on --turns", async () => {
     const inner: CuaProvider = {
       id: "synthetic-anthropic",
@@ -331,6 +401,7 @@ describe("quick-run formatting, provider proxy, and orientation", () => {
     const req = {} as Parameters<CuaProvider["nextTurn"]>[0];
     const sig = new AbortController().signal;
     await wrapped.provider.nextTurn(req, sig);
+    expect(wrapped.isUsageComplete()).toBe(true);
     let thrown: unknown;
     try {
       await wrapped.provider.nextTurn(req, sig);
@@ -338,6 +409,22 @@ describe("quick-run formatting, provider proxy, and orientation", () => {
       thrown = error;
     }
     expect(isComputerUseAdmissionLimitError(thrown)).toBe(true);
+
+    // Partial token usage (input without output) marks usage incomplete.
+    const partialInner: CuaProvider = {
+      ...inner,
+      async nextTurn() {
+        return {
+          actions: [],
+          pendingSafetyChecks: [],
+          done: true,
+          usage: { input: 50 },
+        };
+      },
+    };
+    const partialWrapped = wrapQuickProvider(partialInner, { onStep: () => {} });
+    await partialWrapped.provider.nextTurn(req, sig);
+    expect(partialWrapped.isUsageComplete()).toBe(false);
   });
 
   it("preserves project status alongside detected dev server in bare orientation", async () => {
@@ -354,7 +441,7 @@ describe("quick-run formatting, provider proxy, and orientation", () => {
     expect(text).toContain('humanish http://localhost:3099 "<goal>"');
   });
 
-  it("enforces remaining --max-usd budget and --timeout deadline in runQuickPostAnalysis", async () => {
+  it("enforces remaining --max-usd budget and cancellation in runQuickPostAnalysis", async () => {
     const brain = {
       vendor: "openai" as const,
       model: "gpt-6.1-terra",
@@ -364,13 +451,26 @@ describe("quick-run formatting, provider proxy, and orientation", () => {
       keySource: "process env",
     };
 
+    const aborted = new AbortController();
+    aborted.abort();
+    const cancelled = await runQuickPostAnalysis({
+      cacheDir: "/tmp/unused",
+      runId: "quick-2026-12-30T00-00-00Z-abc123",
+      brain,
+      maxUsd: 0.5,
+      participantCostUsd: 0.02,
+      signal: aborted.signal,
+      log: () => {},
+    });
+    expect(cancelled).toMatchObject({ ok: false, dispatched: false, estimatedCostUsd: 0 });
+    expect(cancelled.error).toContain("cancelled");
+
     const unknownCost = await runQuickPostAnalysis({
       cacheDir: "/tmp/unused",
       runId: "quick-2026-12-30T00-00-00Z-abc123",
       brain,
       maxUsd: 0.1,
       participantCostUsd: null,
-      deadlineMs: Date.now() + 30_000,
       log: () => {},
     });
     expect(unknownCost).toMatchObject({ ok: false, dispatched: false, estimatedCostUsd: null });
@@ -382,23 +482,10 @@ describe("quick-run formatting, provider proxy, and orientation", () => {
       brain,
       maxUsd: 0.1,
       participantCostUsd: 0.12,
-      deadlineMs: Date.now() + 30_000,
       log: () => {},
     });
     expect(exhausted).toMatchObject({ ok: false, dispatched: false, estimatedCostUsd: 0 });
     expect(exhausted.error).toContain("--max-usd limit was already reached");
-
-    const expired = await runQuickPostAnalysis({
-      cacheDir: "/tmp/unused",
-      runId: "quick-2026-12-30T00-00-00Z-abc123",
-      brain,
-      maxUsd: 0.5,
-      participantCostUsd: 0.02,
-      deadlineMs: Date.now() - 100,
-      log: () => {},
-    });
-    expect(expired).toMatchObject({ ok: false, dispatched: false, estimatedCostUsd: 0 });
-    expect(expired.error).toContain("--timeout deadline elapsed");
   });
 });
 
@@ -461,7 +548,7 @@ describe("quick-run execution over local-cdp with zero repo writes", () => {
               exitCode = code;
             },
           },
-          `http://127.0.0.1:${port}`,
+          `http://127.0.0.1:${port}/?one_time_secret=neverinprompt999`,
           "Try clicking Save",
           options,
           cmd,
@@ -512,6 +599,8 @@ describe("quick-run execution over local-cdp with zero repo writes", () => {
     });
     expect(passRun.exitCode, passRun.stderr).toBe(0);
     expect(seenInstructions[0]).toContain("Skeptical Buyer");
+    expect(seenInstructions[0]).not.toContain("neverinprompt999");
+    expect(passRun.parsed.url).not.toContain("neverinprompt999");
     expect(passRun.parsed).toMatchObject({
       ok: true,
       persona: "skeptic",

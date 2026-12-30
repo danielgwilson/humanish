@@ -63,7 +63,7 @@ For coding agents: `npx skills add danielgwilson/humanish --skill humanish`
 
 This command index is generated from the shipped CLI. Full arguments and options: https://humanish.dev/docs/cli
 
-- `humanish quick`: Run a zero-config ephemeral local browser study against a URL using local Chromium over CDP. Writes only to the user cache directory and leaves the current repo clean.
+- `humanish quick`: Run a zero-config local browser study against a URL using local Chromium over CDP. Stores bundles under $XDG_CACHE_HOME/humanish/quick-runs (or ~/.cache/humanish/quick-runs, retaining the newest 20 runs) and writes zero files to the current repo.
 - `humanish init`: Set up committed humanish/ source files and ignored .humanish/ runtime state.
 - `humanish doctor`: Explain project readiness and missing humanish setup.
 - `humanish run`: Run a study, as a dry run or with live participants. This is the everyday command.

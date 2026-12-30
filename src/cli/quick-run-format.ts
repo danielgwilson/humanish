@@ -21,16 +21,20 @@ import {
 import { loadAnalysis } from "../analysis/load.js";
 import { DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS } from "../analysis/output-limit.js";
 import { analyzeRun } from "../analysis/service.js";
-import type { AnalysisConfig } from "../analysis/types.js";
+import type { AnalysisArtifact, AnalysisConfig } from "../analysis/types.js";
+import { redactText } from "../evidence/redaction.js";
+import { renderObserver } from "../observer/render.js";
 import { resolveRunPath } from "../run/locate.js";
 import type { VerifyResult } from "../verify/verify.js";
 import { cwdFlag } from "./findings.js";
+import { cli } from "./invocation.js";
 import type { SelectedQuickBrain } from "./quick-brain.js";
 
 export const QUICK_RUN_SCHEMA = "humanish.quick-run-result.v1" as const;
 
 export interface QuickRunAnalysisSummary {
   readonly ok: boolean;
+  readonly status?: AnalysisArtifact["status"];
   readonly provider: string;
   readonly model: string;
   readonly findingsCount: number;
@@ -38,6 +42,7 @@ export interface QuickRunAnalysisSummary {
   readonly dispatched: boolean;
   readonly artifactPath?: string;
   readonly headlines?: string[];
+  readonly warnings?: string[];
   readonly error?: string;
 }
 
@@ -128,9 +133,9 @@ function formatVerifyClarity(verify: NonNullable<QuickRunResult["verify"]>): str
 }
 
 function formatVerifyCommand(cacheDir: string | undefined): string {
-  if (!cacheDir) return "humanish verify";
+  if (!cacheDir) return cli("verify");
   const flag = cwdFlag(cacheDir);
-  return flag ? `humanish verify${flag}` : `humanish verify --cwd ${cacheDir}`;
+  return flag ? cli(`verify${flag}`) : cli(`verify --cwd ${cacheDir}`);
 }
 
 /** Render a plain-English terminal summary for one zero-config quick-run result. */
@@ -178,8 +183,9 @@ export function formatQuickRunHuman(result: QuickRunResult): string {
         result.analysis.estimatedCostUsd === null
           ? "unpriced"
           : `~$${result.analysis.estimatedCostUsd.toFixed(4)}`;
+      const statusLabel = result.analysis.status === "partial" ? ", partial coverage" : "";
       lines.push(
-        `Analysis (${result.analysis.provider} ${result.analysis.model}, ${analysisCost}): ${result.analysis.findingsCount} finding${result.analysis.findingsCount === 1 ? "" : "s"}`,
+        `Analysis (${result.analysis.provider} ${result.analysis.model}${statusLabel}, ${analysisCost}): ${result.analysis.findingsCount} finding${result.analysis.findingsCount === 1 ? "" : "s"}`,
       );
       for (const headline of result.analysis.headlines ?? []) {
         lines.push(`  - ${headline}`);
@@ -207,7 +213,7 @@ export function formatQuickRunHuman(result: QuickRunResult): string {
   }
   if (result.observerPath) lines.push(`observer: ${result.observerPath}`);
   if (result.bundleDir) {
-    lines.push("reopen:   humanish observe --latest-quick");
+    lines.push(`reopen:   ${cli("observe --latest-quick")}`);
     lines.push(`bundle:   ${result.bundleDir} (0 repo files written)`);
   } else if (result.cacheDir) {
     lines.push(`cache:    ${result.cacheDir}`);
@@ -238,12 +244,18 @@ export function wrapQuickProvider(
   let usageComplete = true;
 
   const recordUsage = (u: CuaTurn["usage"]) => {
-    if (!u) {
+    if (
+      !u ||
+      typeof u.input !== "number" ||
+      !Number.isFinite(u.input) ||
+      typeof u.output !== "number" ||
+      !Number.isFinite(u.output)
+    ) {
       usageComplete = false;
       return;
     }
-    usage.input = (usage.input ?? 0) + (u.input ?? 0);
-    usage.output = (usage.output ?? 0) + (u.output ?? 0);
+    usage.input = (usage.input ?? 0) + u.input;
+    usage.output = (usage.output ?? 0) + u.output;
     if (u.cachedInput !== undefined) {
       usage.cachedInput = (usage.cachedInput ?? 0) + u.cachedInput;
     }
@@ -308,19 +320,14 @@ export function wrapQuickProvider(
   };
 }
 
-function analysisConfigForBrain(
-  brain: SelectedQuickBrain,
-  maxCostUsd: number,
-  timeoutMs: number,
-): AnalysisConfig {
-  const boundedTimeout = Math.max(1, Math.min(DEFAULT_ANALYSIS_TIMEOUT_MS, Math.floor(timeoutMs)));
+function analysisConfigForBrain(brain: SelectedQuickBrain, maxCostUsd: number): AnalysisConfig {
   if (brain.vendor === "google") {
     return {
       provider: "gemini",
       model: DEFAULT_AUTO_GEMINI_ANALYSIS_MODEL,
       question: null,
       maxCostUsd,
-      timeoutMs: boundedTimeout,
+      timeoutMs: DEFAULT_ANALYSIS_TIMEOUT_MS,
       maxOutputTokens: DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS,
     };
   }
@@ -330,7 +337,7 @@ function analysisConfigForBrain(
       model: DEFAULT_ANTHROPIC_ANALYSIS_MODEL,
       question: null,
       maxCostUsd,
-      timeoutMs: boundedTimeout,
+      timeoutMs: DEFAULT_ANALYSIS_TIMEOUT_MS,
       maxOutputTokens: DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS,
     };
   }
@@ -339,15 +346,165 @@ function analysisConfigForBrain(
     reasoningEffort: DEFAULT_ANALYSIS_EFFORT,
     question: null,
     maxCostUsd,
-    timeoutMs: boundedTimeout,
+    timeoutMs: DEFAULT_ANALYSIS_TIMEOUT_MS,
     maxOutputTokens: DEFAULT_ANALYSIS_MAX_OUTPUT_TOKENS,
   };
 }
 
+/** Compute a quick-run's structured error envelope when the run, verification, or analysis failed. */
+export function resolveQuickRunError(args: {
+  readonly runOk: boolean;
+  readonly outcomeError?: { readonly code: string; readonly message: string };
+  readonly verifyOk: boolean;
+  readonly analysisOk: boolean;
+  readonly analysisError?: string;
+}): QuickRunResult["error"] {
+  if (args.runOk) return undefined;
+  if (args.outcomeError !== undefined) {
+    return { code: args.outcomeError.code, message: redactText(args.outcomeError.message) };
+  }
+  if (!args.verifyOk) {
+    return {
+      code: "HUMANISH_QUICK_VERIFY_FAILED",
+      message: "Quick-run bundle failed verification.",
+    };
+  }
+  if (!args.analysisOk) {
+    return {
+      code: "HUMANISH_QUICK_ANALYSIS_FAILED",
+      message: redactText(args.analysisError ?? "Post-run analysis failed."),
+    };
+  }
+  return {
+    code: "HUMANISH_QUICK_RUN_FAILED",
+    message: "Quick-run session did not complete cleanly.",
+  };
+}
+
+/** Combine participant and dispatched post-run analysis costs, preserving null when either is unknown. */
+export function combineQuickRunCost(
+  participantCostUsd: number | null,
+  analysis: QuickRunResult["analysis"],
+): number | null {
+  if (analysis === undefined || !analysis.dispatched) return participantCostUsd;
+  if (participantCostUsd === null || analysis.estimatedCostUsd === null) return null;
+  return Number((participantCostUsd + analysis.estimatedCostUsd).toFixed(6));
+}
+
+/** Refresh and confirm the final Observer path after optional post-run analysis. */
+export async function resolveFinalQuickObserverPath(args: {
+  readonly cacheDir: string;
+  readonly runId: string;
+  readonly initialObserver:
+    | { readonly ok: boolean; readonly observerPath?: string; readonly error?: { message: string } }
+    | undefined;
+  readonly analysisSucceeded: boolean;
+  readonly warnings: string[];
+}): Promise<string | undefined> {
+  const { cacheDir, runId, initialObserver, analysisSucceeded, warnings } = args;
+  if (analysisSucceeded) {
+    const refreshed = await renderObserver(cacheDir, runId, { open: false }).catch(() => null);
+    if (refreshed?.ok === true && refreshed.observerPath !== undefined) {
+      return path.resolve(cacheDir, refreshed.observerPath);
+    }
+    warnings.push(
+      `Observer HTML could not be refreshed after analysis: ${redactText(refreshed?.error?.message ?? "unknown render error")}.`,
+    );
+    return undefined;
+  }
+  if (initialObserver?.ok === true && initialObserver.observerPath !== undefined) {
+    return path.resolve(cacheDir, initialObserver.observerPath);
+  }
+  if (initialObserver !== undefined && !initialObserver.ok) {
+    warnings.push(
+      `Observer HTML could not be rendered: ${redactText(initialObserver.error?.message ?? "unknown render error")}.`,
+    );
+  }
+  return undefined;
+}
+
+/** Floor remaining spend to microdollars so rounding never raises the authorized cap. */
+function remainingBudgetFloor(maxUsd: number, spentUsd: number): number {
+  return Math.floor((maxUsd - spentUsd) * 1e6) / 1e6;
+}
+
+async function admitQuickPostAnalysis(args: {
+  readonly cacheDir: string;
+  readonly runId: string;
+  readonly brain: SelectedQuickBrain;
+  readonly maxUsd: number;
+  readonly participantCostUsd: number | null;
+  readonly signal?: AbortSignal;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly config: AnalysisConfig;
+      readonly provider: string;
+      readonly model: string;
+      readonly remainingBudgetUsd: number;
+      readonly worstCaseUsd: number;
+    }
+  | { readonly ok: false; readonly refusal: QuickRunAnalysisSummary }
+> {
+  const { cacheDir, runId, brain, maxUsd, participantCostUsd, signal } = args;
+  const previewConfig = analysisConfigForBrain(brain, maxUsd);
+  const provider = previewConfig.provider ?? "openai";
+  const model = previewConfig.model;
+  const refuse = (error: string, estimatedCostUsd: number | null = 0) => ({
+    ok: false as const,
+    refusal: {
+      ok: false,
+      provider,
+      model,
+      findingsCount: 0,
+      estimatedCostUsd,
+      dispatched: false,
+      error,
+    },
+  });
+
+  if (signal?.aborted) {
+    return refuse("Post-run analysis skipped because the quick-run was cancelled.");
+  }
+  if (participantCostUsd === null) {
+    return refuse(
+      "Cannot establish the remaining --max-usd budget for post-run analysis because participant cost is unknown.",
+      null,
+    );
+  }
+  const remainingBudgetUsd = remainingBudgetFloor(maxUsd, participantCostUsd);
+  if (remainingBudgetUsd <= 0) {
+    return refuse(
+      `The $${maxUsd.toFixed(2)} --max-usd limit was already reached by participant spend ($${participantCostUsd.toFixed(4)}). Raise --max-usd to include post-run analysis.`,
+    );
+  }
+  const config = analysisConfigForBrain(brain, remainingBudgetUsd);
+  const check = await analyzeRun(
+    cacheDir,
+    runId,
+    { config, dryRun: true, preferLargerOutput: true },
+    ...(signal === undefined ? [] : [{ signal }]),
+  );
+  if (!check.ok || !check.admission?.allowed) {
+    return refuse(check.error?.message ?? "Post-run analysis was refused at admission.");
+  }
+  const worstCaseUsd = check.admission.worstCaseCostUsd;
+  if (worstCaseUsd === null || worstCaseUsd > remainingBudgetUsd) {
+    const needed = worstCaseUsd === null ? maxUsd : participantCostUsd + worstCaseUsd;
+    return refuse(
+      `Analysis worst-case estimate ($${worstCaseUsd === null ? "unknown" : worstCaseUsd.toFixed(4)}) exceeds the remaining $${remainingBudgetUsd.toFixed(4)} budget under --max-usd ${maxUsd}. Retry with --max-usd ${Math.ceil(needed * 100) / 100} (admission checks estimates before dispatch, not provider billing).`,
+    );
+  }
+  if (signal?.aborted) {
+    return refuse("Post-run analysis skipped because the quick-run was cancelled.");
+  }
+  return { ok: true, config, provider, model, remainingBudgetUsd, worstCaseUsd };
+}
+
 /**
  * Run optional single-key post-run analysis (`--analyze`) under the remaining `--max-usd`
- * admission budget and remaining `--timeout` deadline. Admission caps check expected cost before
- * dispatch and are not a provider billing guarantee.
+ * budget with its own standard analysis timeout and Ctrl-C cancellation support. Requires the
+ * pre-dispatch worst-case estimate to fit the remaining balance (not a provider billing guarantee).
  */
 export async function runQuickPostAnalysis(args: {
   readonly cacheDir: string;
@@ -355,62 +512,22 @@ export async function runQuickPostAnalysis(args: {
   readonly brain: SelectedQuickBrain;
   readonly maxUsd: number;
   readonly participantCostUsd: number | null;
-  readonly deadlineMs: number;
+  readonly signal?: AbortSignal;
   readonly log: (line: string) => void;
 }): Promise<QuickRunAnalysisSummary> {
-  const { cacheDir, runId, brain, maxUsd, participantCostUsd, deadlineMs, log } = args;
-  const previewConfig = analysisConfigForBrain(brain, maxUsd, DEFAULT_ANALYSIS_TIMEOUT_MS);
-  const analysisProviderName = previewConfig.provider ?? "openai";
-  const model = previewConfig.model;
+  const { cacheDir, runId, brain, signal, log } = args;
+  const admitted = await admitQuickPostAnalysis(args);
+  if (!admitted.ok) return admitted.refusal;
 
-  if (participantCostUsd === null) {
-    return {
-      ok: false,
-      provider: analysisProviderName,
-      model,
-      findingsCount: 0,
-      estimatedCostUsd: null,
-      dispatched: false,
-      error:
-        "Cannot establish the remaining --max-usd budget for post-run analysis because participant cost is unknown.",
-    };
-  }
-
-  const remainingBudgetUsd = Number((maxUsd - participantCostUsd).toFixed(4));
-  if (remainingBudgetUsd <= 0) {
-    return {
-      ok: false,
-      provider: analysisProviderName,
-      model,
-      findingsCount: 0,
-      estimatedCostUsd: 0,
-      dispatched: false,
-      error: `The $${maxUsd.toFixed(2)} --max-usd limit was already reached by participant spend ($${participantCostUsd.toFixed(4)}). Raise --max-usd to include post-run analysis.`,
-    };
-  }
-
-  const remainingTimeoutMs = Math.floor(deadlineMs - Date.now());
-  if (remainingTimeoutMs < 1_000) {
-    return {
-      ok: false,
-      provider: analysisProviderName,
-      model,
-      findingsCount: 0,
-      estimatedCostUsd: 0,
-      dispatched: false,
-      error: "The --timeout deadline elapsed before post-run analysis could start.",
-    };
-  }
-
-  const analysisConfig = analysisConfigForBrain(brain, remainingBudgetUsd, remainingTimeoutMs);
+  const { config, provider, model, remainingBudgetUsd, worstCaseUsd } = admitted;
   log(
-    `running post-run analysis (${analysisProviderName} ${model}, remaining admission budget $${remainingBudgetUsd.toFixed(4)})...`,
+    `running post-run analysis (${provider} ${model}, worst-case estimate $${worstCaseUsd.toFixed(4)} within $${remainingBudgetUsd.toFixed(4)} remaining)...`,
   );
   const analyzed = await analyzeRun(
     cacheDir,
     runId,
-    { config: analysisConfig, preferLargerOutput: true },
-    { apiKey: brain.apiKey },
+    { config, preferLargerOutput: true },
+    { apiKey: brain.apiKey, ...(signal === undefined ? {} : { signal }) },
   );
   const dispatched = analyzed.usage?.dispatched === true;
   const estimatedCostUsd = !dispatched
@@ -422,11 +539,13 @@ export async function runQuickPostAnalysis(args: {
   if (!analyzed.ok) {
     return {
       ok: false,
-      provider: analysisProviderName,
+      ...(analyzed.status === undefined ? {} : { status: analyzed.status }),
+      provider,
       model,
       findingsCount: 0,
       estimatedCostUsd,
       dispatched,
+      ...(analyzed.warnings.length > 0 ? { warnings: analyzed.warnings } : {}),
       error: analyzed.error?.message ?? "Analysis failed.",
     };
   }
@@ -442,7 +561,8 @@ export async function runQuickPostAnalysis(args: {
   ) {
     return {
       ok: false,
-      provider: analysisProviderName,
+      ...(analyzed.status === undefined ? {} : { status: analyzed.status }),
+      provider,
       model,
       findingsCount: 0,
       estimatedCostUsd,
@@ -450,6 +570,7 @@ export async function runQuickPostAnalysis(args: {
       ...(analyzed.artifactPath === undefined
         ? {}
         : { artifactPath: path.resolve(cacheDir, analyzed.artifactPath) }),
+      ...(analyzed.warnings.length > 0 ? { warnings: analyzed.warnings } : {}),
       error: "Analysis finished, but the saved analysis artifact could not be read.",
     };
   }
@@ -457,7 +578,8 @@ export async function runQuickPostAnalysis(args: {
   const foundList = loadedAnalysis.analysis.result.findings;
   return {
     ok: true,
-    provider: analysisProviderName,
+    ...(analyzed.status === undefined ? {} : { status: analyzed.status }),
+    provider,
     model,
     findingsCount: foundList.length,
     estimatedCostUsd,
@@ -469,5 +591,6 @@ export async function runQuickPostAnalysis(args: {
       .slice(0, 5)
       .map((item) => (item.headline ?? item.title).trim())
       .filter(Boolean),
+    ...(analyzed.warnings.length > 0 ? { warnings: analyzed.warnings } : {}),
   };
 }

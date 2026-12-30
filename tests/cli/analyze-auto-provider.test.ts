@@ -164,9 +164,9 @@ describe("CLI analyze single-key auto-selection", () => {
     expect(sent.calls[0]?.headers["x-goog-api-key"]).toBe("synthetic-google-only");
   });
 
-  it("dispatches Anthropic claude-sonnet-5-6 when only ANTHROPIC_API_KEY is exported", async () => {
+  it("dispatches Anthropic claude-sonnet-5-6 when only ANTHROPIC_API_KEY is exported and announces on stderr in JSON mode", async () => {
     vi.stubEnv("ANTHROPIC_API_KEY", "synthetic-ant-only");
-    const { stderr } = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"], { json: false });
+    const { stderr } = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "5"], { json: true });
     expect(sent.calls).toHaveLength(1);
     expect(sent.calls[0]?.url).toBe("https://api.anthropic.com/v1/messages");
     expect(sent.calls[0]?.headers["x-api-key"]).toBe("synthetic-ant-only");
@@ -204,16 +204,18 @@ describe("CLI analyze single-key auto-selection", () => {
     expect(sent.calls[0]?.headers["x-goog-api-key"]).toBe("synthetic-stored-gemini");
   });
 
-  it("validates --max-cost before running key discovery", async () => {
+  it("validates --max-cost syntax and upper bound before running key discovery", async () => {
     vi.stubEnv("HUMANISH_STRICT_KEYS", "");
-    const res = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", "nonsense"]);
-    expect(res.exitCode).toBe(2);
-    expect(res.discoveries).toBe(0);
-    expect(sent.calls).toHaveLength(0);
-    expect(JSON.parse(res.stdout)).toMatchObject({
-      ok: false,
-      error: { code: "ANALYSIS_CONFIG_INVALID" },
-    });
+    for (const bad of ["nonsense", "1001"]) {
+      const res = await runAnalyzeCli(["--run", RUN_ID, "--max-cost", bad]);
+      expect(res.exitCode).toBe(2);
+      expect(res.discoveries).toBe(0);
+      expect(sent.calls).toHaveLength(0);
+      expect(JSON.parse(res.stdout)).toMatchObject({
+        ok: false,
+        error: { code: "ANALYSIS_CONFIG_INVALID" },
+      });
+    }
   });
 
   it("infers provider anthropic when --model claude-sonnet-5-6 is passed without --provider", async () => {

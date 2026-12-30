@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { Command, Option } from "commander";
 import { openTarget, renderObserver, serveObserver } from "../../observer/render.js";
 import type { ObserverResult } from "../../observer/render.js";
+import { cli } from "../invocation.js";
 import { findLatestQuickRun, quickRunsCacheRoot } from "../quick-run-cache.js";
 import { type HiddenRunGroup, SERVE_SCHEMA, serveObserverLibrary } from "../../observer/serve.js";
 import type { ServeErrorCode, ServeLibraryServer, ServeResult } from "../../observer/serve.js";
@@ -181,15 +182,32 @@ async function handleObserve(io: CliIo, options: ObserveOptions, command: Comman
       });
       return;
     }
+    if (command.getOptionValueSource("cwd") === "cli") {
+      refuseObserve(command, io, options.cwd, {
+        code: "HUMANISH_OBSERVE_OPTION_CONFLICT",
+        message:
+          "--latest-quick reads from the user quick-runs cache and cannot be combined with --cwd.",
+      });
+      return;
+    }
     const libraryOnly = libraryOnlyFlags(options);
     if (libraryOnly.length > 0) {
       refuseObserve(command, io, options.cwd, {
         code: "HUMANISH_OBSERVE_OPTION_CONFLICT",
-        message: `${libraryOnly.join(", ")} ${libraryOnly.length === 1 ? "needs" : "need"} --all: humanish observe --all ${libraryOnly.join(" ")}.`,
+        message: `${libraryOnly.join(", ")} ${libraryOnly.length === 1 ? "needs" : "need"} --all: ${cli(`observe --all ${libraryOnly.join(" ")}`)}.`,
       });
       return;
     }
-    const latest = await findLatestQuickRun(process.env);
+    let latest;
+    try {
+      latest = await findLatestQuickRun(process.env, process.cwd());
+    } catch (error) {
+      refuseObserve(command, io, quickRunsCacheRoot(process.env), {
+        code: "HUMANISH_INVALID_CWD",
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
     if (latest === null) {
       const missing: ObserverResult = {
         schema: "humanish.observer-result.v1",
@@ -199,8 +217,7 @@ async function handleObserve(io: CliIo, options: ObserveOptions, command: Comman
         warnings: [],
         error: {
           code: "HUMANISH_RUN_NOT_FOUND",
-          message:
-            'No quick-run found in the user cache. Run `humanish http://localhost:3000 "<goal>"` first.',
+          message: `No quick-run found in the user cache. Run \`${cli('http://localhost:3000 "<goal>"')}\` first.`,
         },
       };
       writeResult(command, io, missing, formatObserverHuman);

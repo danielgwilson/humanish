@@ -241,15 +241,17 @@ function analyzeCommand(source: FindingsSource, analyst: Analyst | undefined): s
       analyst.reasoningEffort === undefined ? "" : ` --reasoning-effort ${analyst.reasoningEffort}`;
     return `${run} --provider ${analyst.provider}${model}${effort} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
   }
-  // A named model or effort stays in the command, so the rerun is the same analyst. The default
-  // analyst needs neither: `analyze` without flags runs it.
+  // A named model or effort stays in the command, so the rerun is the same analyst. When OpenAI
+  // is explicitly known (such as an OpenAI key-missing skip), pin `--provider openai` so single-key
+  // auto-selection never redirects the retry to another vendor.
   const isDefault =
     (analyst?.model ?? DEFAULT_ANALYSIS_MODEL) === DEFAULT_ANALYSIS_MODEL &&
     (analyst?.model === undefined || analyst.reasoningEffort === DEFAULT_ANALYSIS_EFFORT);
+  const providerFlag = analyst?.provider === "openai" ? " --provider openai" : "";
   const flags = isDefault
     ? ""
     : ` --model ${analyst!.model}${analyst!.reasoningEffort === undefined ? "" : ` --reasoning-effort ${analyst!.reasoningEffort}`}`;
-  return `${run}${flags} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
+  return `${run}${providerFlag}${flags} --max-cost ${DEFAULT_ANALYSIS_MAX_COST_USD}`;
 }
 
 /** The cited items the analysis evidence resolves, each once, in citation order. */
@@ -439,12 +441,12 @@ function missingKeyFindings(source: FindingsSource, reason: string): AnalysisFin
       "skipped",
       reason,
       `${opening} Set it with ${cli("keys set openai")}, then run the next command.`,
-      analyzeCommand(
-        source,
-        source.analyst?.provider === "gemini" || source.analyst?.provider === "anthropic"
-          ? undefined
-          : source.analyst,
-      ),
+      analyzeCommand(source, {
+        ...(source.analyst?.provider === "gemini" || source.analyst?.provider === "anthropic"
+          ? {}
+          : source.analyst),
+        provider: "openai",
+      }),
     );
   const file = source.study?.path === undefined ? "the study file" : source.study.path;
   return withoutFindings(
