@@ -158,9 +158,10 @@ async function applyEmulationToSession(
 }
 
 /**
- * Bypass any page-level service worker at the Chromium network layer; context-wide route fencing
- * handles initial document/popup requests and non-network schemes while the loopback proxy fences
- * redirects, tunnels, and page/worker WebSockets natively.
+ * Bypass any page-level service worker at the Chromium network layer; browser-level CDP Fetch
+ * fences every Document navigation and HTTP/HTTPS redirect hop, context-wide route interception
+ * handles subresources and non-network schemes, and the loopback proxy enforces resolved-IP and
+ * native page/worker WebSocket boundaries below TLS.
  */
 async function hardenPageSession(cdp: CDPSession): Promise<void> {
   await cdp.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
@@ -309,7 +310,6 @@ async function wireContextBoundaries(args: {
   readonly mobileEmulation: MobileEmulationRequest | undefined;
 }): Promise<{
   readonly page: Page;
-  readonly browserCdp: CDPSession;
   readonly mobileAppliedMethods: readonly string[];
   readonly tracker: ActiveTargetTracker;
 }> {
@@ -318,7 +318,7 @@ async function wireContextBoundaries(args: {
   if (!browser) {
     throw new Error("Local CDP browser context did not expose a parent browser for Fetch fencing.");
   }
-  const browserCdp = await installBrowserFetchFencing(browser, boundary, resolveHost);
+  await installBrowserFetchFencing(browser, boundary, resolveHost);
   // Context-wide route interception complements browser-level Fetch by blocking disallowed
   // subresources and non-network schemes, while the loopback trust proxy enforces resolved-IP
   // and native page/worker WebSocket boundaries below TLS.
@@ -362,12 +362,11 @@ async function wireContextBoundaries(args: {
     })();
   });
 
-  return { page, browserCdp, mobileAppliedMethods, tracker };
+  return { page, mobileAppliedMethods, tracker };
 }
 
 interface TeardownState {
   context: BrowserContext | undefined;
-  browserCdp: CDPSession | undefined;
   launchPromise: Promise<BrowserContext> | undefined;
   launchRejected: boolean;
   trustProxy: LocalCdpTrustProxy | undefined;
@@ -436,14 +435,18 @@ async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseRe
   }
 
   state.sessions.clear();
-  state.browserCdp = undefined;
+  let proxyClosed = true;
   if (state.trustProxy) {
-    await withClearedTimeout(
-      state.trustProxy.close(),
-      Math.max(500, remaining()),
-      "Local CDP trust proxy close timed out.",
-    ).catch(() => {});
-    state.trustProxy = undefined;
+    try {
+      await withClearedTimeout(
+        state.trustProxy.close(),
+        Math.max(500, remaining()),
+        "Local CDP trust proxy close timed out.",
+      );
+      state.trustProxy = undefined;
+    } catch {
+      proxyClosed = false;
+    }
   }
 
   const userDataDirRemoved = await removeOwnedUserDataDir(
@@ -452,7 +455,7 @@ async function runBoundedTeardown(state: TeardownState): Promise<LocalCdpCloseRe
     deadline,
   );
   return {
-    status: userDataDirRemoved ? "released" : "failed",
+    status: proxyClosed && userDataDirRemoved ? "released" : "failed",
     userDataDirRemoved,
   };
 }
@@ -556,7 +559,6 @@ export async function launchLocalCdpBrowser(
   };
   const teardownState: TeardownState = {
     context: undefined,
-    browserCdp: undefined,
     launchPromise: undefined,
     launchRejected: false,
     trustProxy: undefined,
@@ -619,14 +621,13 @@ export async function launchLocalCdpBrowser(
     teardownState.context = context;
     options.signal?.addEventListener("abort", onSignalAbort, { once: true });
 
-    const { page, browserCdp, mobileAppliedMethods, tracker } = await wireContextBoundaries({
+    const { page, mobileAppliedMethods, tracker } = await wireContextBoundaries({
       context,
       sessions: teardownState.sessions,
       boundary,
       resolveHost,
       mobileEmulation: options.mobileEmulation,
     });
-    teardownState.browserCdp = browserCdp;
 
     await raceWithAbort(
       page.goto(appUrl, {

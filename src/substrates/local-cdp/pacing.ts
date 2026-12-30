@@ -542,7 +542,12 @@ export function planTouchScrollSwipes(args: {
   const availY = dy >= 0 ? startY - minY : maxY - startY;
   const swipesX = Math.abs(dx) > 0 && availX > 0 ? Math.ceil(Math.abs(dx) / availX) : 1;
   const swipesY = Math.abs(dy) > 0 && availY > 0 ? Math.ceil(Math.abs(dy) / availY) : 1;
-  const swipes = Math.min(MAX_TOUCH_SWIPES, Math.max(1, swipesX, swipesY));
+  const swipes = Math.max(1, swipesX, swipesY);
+  if (swipes > MAX_TOUCH_SWIPES) {
+    throw new RangeError(
+      `Touch scroll delta (${dx}, ${dy}) exceeds the ${MAX_TOUCH_SWIPES}-swipe limit for a ${width}x${height} viewport.`,
+    );
+  }
 
   const planned: TouchScrollSwipe[] = [];
   for (let i = 0; i < swipes; i += 1) {

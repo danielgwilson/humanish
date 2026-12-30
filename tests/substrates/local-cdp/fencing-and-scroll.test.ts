@@ -32,6 +32,13 @@ function sendConnectTunnel(
     let buf = "";
     let headerDone = false;
     let statusLine = "";
+    let settled = false;
+    const finish = (line: string, echoed: string) => {
+      if (settled) return;
+      settled = true;
+      client.destroy();
+      resolve({ statusLine: line, echoed });
+    };
     client.once("connect", () => {
       client.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
     });
@@ -44,18 +51,17 @@ function sendConnectTunnel(
         statusLine = buf.slice(0, buf.indexOf("\r\n"));
         buf = buf.slice(idx + 4);
         if (!statusLine.includes("200") || payload === undefined) {
-          client.destroy();
-          resolve({ statusLine, echoed: buf });
+          finish(statusLine, buf);
           return;
         }
         client.write(payload);
       }
       if (payload !== undefined && buf.length >= payload.length) {
-        client.destroy();
-        resolve({ statusLine, echoed: buf });
+        finish(statusLine, buf);
       }
     });
-    client.on("error", () => resolve({ statusLine: "error", echoed: "" }));
+    client.on("close", () => finish(statusLine || "closed", buf));
+    client.on("error", () => finish("error", ""));
   });
 }
 
@@ -127,6 +133,11 @@ describe("planTouchScrollSwipes anchor preservation and cumulative distance", ()
     expect(largeEdge.every((s) => s.startY >= 48 && s.startY <= 592)).toBe(true);
     expect(largeEdge.every((s) => s.endY >= 48 && s.endY <= 592)).toBe(true);
     expect(largeEdge.reduce((sum, s) => sum + (s.startY - s.endY), 0)).toBe(4200);
+
+    // Deltas beyond the 64-swipe safety cap fail explicitly instead of silently truncating.
+    expect(() =>
+      planTouchScrollSwipes({ x: 180, y: 320, dx: 0, dy: 35_000, width: 360, height: 640 }),
+    ).toThrow(RangeError);
   });
 });
 
@@ -218,6 +229,30 @@ describe("local CDP loopback-only proxy subresource tunnels vs private-IP denial
         expect(denied.statusLine).toContain("403");
       }
       expect(dialed.length).toBe(dialedBefore);
+
+      // Slow DNS resolution completing after proxy.close() must never initiate an upstream dial.
+      let releaseSlowDns!: (ips: readonly string[]) => void;
+      const slowDialed: string[] = [];
+      const slowProxy = await startLocalCdpTrustProxy(
+        boundary,
+        () =>
+          new Promise<readonly string[]>((resolve) => {
+            releaseSlowDns = resolve;
+          }),
+        {
+          connectSocket: (ip, port) => {
+            slowDialed.push(`${ip}:${port}`);
+            return netConnect({ host: "127.0.0.1", port: echoPort });
+          },
+        },
+      );
+      const pendingTunnel = sendConnectTunnel(slowProxy.port, "slow.example:443");
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await slowProxy.close();
+      releaseSlowDns(["93.184.216.34"]);
+      await pendingTunnel;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(slowDialed).toEqual([]);
     } finally {
       await proxy.close();
       for (const sock of echoSockets) sock.destroy();
@@ -249,20 +284,46 @@ describeBrowser("browser-level CDP Fetch fencing for main-frame and popup redire
     await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
     const port = (srv.address() as AddressInfo).port;
     const baseUrl = `http://127.0.0.1:${port}/`;
+
+    // Passthrough proxy that forwards loopback HTTP without rewriting 302s and records every
+    // outbound tunnel attempt so we can observe actual zero-dial proof on redirect hops.
+    const outboundConnects: string[] = [];
+    const probeProxy = createHttpServer((req, res) => {
+      const target = new URL(req.url ?? "/");
+      const up = httpRequest(
+        {
+          host: target.hostname,
+          port: Number(target.port || 80),
+          method: req.method,
+          path: `${target.pathname}${target.search}`,
+          headers: req.headers,
+        },
+        (upRes) => {
+          res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+          upRes.pipe(res);
+        },
+      );
+      up.on("error", () => res.destroy());
+      req.pipe(up);
+    });
+    probeProxy.on("connect", (req, sock) => {
+      outboundConnects.push(req.url ?? "");
+      sock.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+      sock.destroy();
+    });
+    await new Promise<void>((resolve) => probeProxy.listen(0, "127.0.0.1", () => resolve()));
+    const probeProxyPort = (probeProxy.address() as AddressInfo).port;
     const profileDir = await mkdtemp(path.join(tmpdir(), "humanish-fetch-fence-"));
 
     const context = await chromium.launchPersistentContext(profileDir, {
       headless: true,
       executablePath: localBrowser!.executablePath,
       chromiumSandbox: true,
+      proxy: { server: `http://127.0.0.1:${probeProxyPort}`, bypass: "<-loopback>" },
     });
     try {
       const boundary = validateLocalCdpEntryUrl(baseUrl, false);
-      const resolvedHosts: string[] = [];
-      await installBrowserFetchFencing(context.browser()!, boundary, async (host) => {
-        resolvedHosts.push(host);
-        return ["93.184.216.34"];
-      });
+      await installBrowserFetchFencing(context.browser()!, boundary, async () => ["93.184.216.34"]);
 
       const page = context.pages()[0] ?? (await context.newPage());
       await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
@@ -275,16 +336,27 @@ describeBrowser("browser-level CDP Fetch fencing for main-frame and popup redire
       await expect(page.goto(`${baseUrl}redir-public`)).rejects.toThrow(/ERR_BLOCKED_BY_CLIENT/i);
       await new Promise((resolve) => setTimeout(resolve, 60));
 
-      // Popup 302 redirect hop to https://public.example/checkout is also blocked before connect.
+      // Popup 302 redirect hop fails with ERR_BLOCKED_BY_CLIENT and zero outbound proxy dials.
       await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
-      const [popup] = await Promise.all([context.waitForEvent("page"), page.click("#pop")]);
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      const popupFailed = context.waitForEvent("requestfailed", {
+        predicate: (req) => req.url() === "https://public.example/checkout",
+      });
+      const [popup, failedReq] = await Promise.all([
+        context.waitForEvent("page"),
+        popupFailed,
+        page.click("#pop"),
+      ]);
+      expect(failedReq.failure()?.errorText).toBe("net::ERR_BLOCKED_BY_CLIENT");
       expect(popup.url()).not.toContain("https://public.example");
-      expect(resolvedHosts).not.toContain("public.example");
+      expect(outboundConnects.filter((host) => host.startsWith("public.example"))).toEqual([]);
     } finally {
       await context.close();
+      probeProxy.closeAllConnections();
       srv.closeAllConnections();
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await Promise.all([
+        new Promise<void>((resolve) => probeProxy.close(() => resolve())),
+        new Promise<void>((resolve) => srv.close(() => resolve())),
+      ]);
       await rm(profileDir, { recursive: true, force: true });
     }
   });

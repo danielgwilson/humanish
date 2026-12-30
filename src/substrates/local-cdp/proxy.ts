@@ -133,6 +133,7 @@ interface ProxyTrackers {
   readonly sockets: Set<Socket>;
   readonly activeRequests: Set<ClientRequest>;
   readonly dial: (ip: string, port: number) => Socket;
+  isClosed(): boolean;
   isUnreffed(): boolean;
   trackSocket(socket: Socket): void;
 }
@@ -145,6 +146,9 @@ async function connectAcrossValidatedIps(
 ): Promise<Socket> {
   let lastError: unknown;
   for (const ip of ips) {
+    if (trackers.isClosed()) {
+      throw new Error("Local CDP trust proxy is closed.");
+    }
     try {
       return await new Promise<Socket>((resolve, reject) => {
         const socket = trackers.dial(ip, port);
@@ -155,12 +159,18 @@ async function connectAcrossValidatedIps(
         };
         socket.once("connect", () => {
           socket.removeListener("error", onError);
+          if (trackers.isClosed()) {
+            socket.destroy();
+            reject(new Error("Local CDP trust proxy is closed."));
+            return;
+          }
           resolve(socket);
         });
         socket.once("error", onError);
       });
     } catch (error) {
       lastError = error;
+      if (trackers.isClosed()) break;
     }
   }
   throw lastError ?? new Error("Unable to connect to validated destination.");
@@ -342,13 +352,19 @@ export async function startLocalCdpTrustProxy(
   const activeRequests = new Set<ClientRequest>();
   const dial =
     options?.connectSocket ?? ((ip: string, port: number) => netConnect({ host: ip, port }));
+  let closed = false;
   let unreffed = false;
   const trackers: ProxyTrackers = {
     sockets,
     activeRequests,
     dial,
+    isClosed: () => closed,
     isUnreffed: () => unreffed,
     trackSocket(socket: Socket) {
+      if (closed) {
+        socket.destroy();
+        return;
+      }
       sockets.add(socket);
       if (unreffed) socket.unref();
       socket.on("close", () => sockets.delete(socket));
@@ -445,6 +461,7 @@ export async function startLocalCdpTrustProxy(
       for (const socket of sockets) socket.unref();
     },
     close() {
+      closed = true;
       return (closing ??= new Promise<void>((resolve) => {
         for (const upstream of activeRequests) upstream.destroy();
         activeRequests.clear();
