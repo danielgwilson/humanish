@@ -43,7 +43,13 @@ export interface ParsedQuickRunInput {
 
 type QuickRunInputParse =
   | { readonly ok: true; readonly parsed: ParsedQuickRunInput }
-  | { readonly ok: false; readonly url: string; readonly code: string; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly url: string;
+      readonly navigationUrl?: string;
+      readonly code: string;
+      readonly message: string;
+    };
 
 /** True when the first CLI word looks like a target URL or localhost port shorthand. */
 export function isQuickRunUrlArg(value: string): boolean {
@@ -150,6 +156,7 @@ export function parseQuickRunInput(
       return {
         ok: false,
         url: displayUrl,
+        navigationUrl: normalizedUrl,
         code: "HUMANISH_QUICK_INVALID_OPTION",
         message: `Unsupported --effort "${options.effort}".`,
       };
@@ -165,6 +172,7 @@ export function parseQuickRunInput(
       return {
         ok: false,
         url: displayUrl,
+        navigationUrl: normalizedUrl,
         code: "HUMANISH_QUICK_INVALID_OPTION",
         message: `--turns must be a whole number between 1 and ${MAX_TURNS_CEILING}.`,
       };
@@ -180,6 +188,7 @@ export function parseQuickRunInput(
       return {
         ok: false,
         url: displayUrl,
+        navigationUrl: normalizedUrl,
         code: "HUMANISH_QUICK_INVALID_OPTION",
         message: "--max-usd must be greater than 0 and at most 25.",
       };
@@ -194,6 +203,7 @@ export function parseQuickRunInput(
       return {
         ok: false,
         url: displayUrl,
+        navigationUrl: normalizedUrl,
         code: "HUMANISH_QUICK_INVALID_OPTION",
         message: "--timeout must be a whole number between 10 and 600 seconds.",
       };

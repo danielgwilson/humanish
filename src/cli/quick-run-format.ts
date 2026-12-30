@@ -264,17 +264,27 @@ export function wrapQuickProvider(
     }
   };
 
+  const dispatchTurn = async (invoke: () => Promise<CuaTurn>): Promise<CuaTurn> => {
+    if (options.maxTurns !== undefined && turnCount >= options.maxTurns) {
+      throw new ComputerUseAdmissionLimitError();
+    }
+    turnCount += 1;
+    try {
+      const turn = await invoke();
+      recordUsage(turn.usage);
+      return turn;
+    } catch (error) {
+      usageComplete = false;
+      throw error;
+    }
+  };
+
   const nextTurn = async (
     req: CuaTurnRequest,
     signal: AbortSignal,
     spend?: CuaSpendGate,
   ): Promise<CuaTurn> => {
-    if (options.maxTurns !== undefined && turnCount >= options.maxTurns) {
-      throw new ComputerUseAdmissionLimitError();
-    }
-    turnCount += 1;
-    const turn = await inner.nextTurn(req, signal, spend);
-    recordUsage(turn.usage);
+    const turn = await dispatchTurn(() => inner.nextTurn(req, signal, spend));
     actionCount += turn.actions.length;
     const labels = turn.actions.map((action) => {
       if (action.kind === "click") return `click(${action.x},${action.y})`;
@@ -287,19 +297,13 @@ export function wrapQuickProvider(
   };
 
   const debrief = inner.debrief
-    ? async (req: CuaTurnRequest, signal: AbortSignal): Promise<CuaTurn> => {
-        const turn = await inner.debrief!(req, signal);
-        recordUsage(turn.usage);
-        return turn;
-      }
+    ? (req: CuaTurnRequest, signal: AbortSignal): Promise<CuaTurn> =>
+        dispatchTurn(() => inner.debrief!(req, signal))
     : undefined;
 
   const requestImpressions = inner.requestImpressions
-    ? async (req: CuaTurnRequest, signal: AbortSignal): Promise<CuaTurn> => {
-        const turn = await inner.requestImpressions!(req, signal);
-        recordUsage(turn.usage);
-        return turn;
-      }
+    ? (req: CuaTurnRequest, signal: AbortSignal): Promise<CuaTurn> =>
+        dispatchTurn(() => inner.requestImpressions!(req, signal))
     : undefined;
 
   const provider = new Proxy(inner, {
@@ -378,6 +382,7 @@ export function scrubQuickRunText(
 export function resolveQuickRunError(args: {
   readonly runOk: boolean;
   readonly interrupted: boolean;
+  readonly signalInterrupted?: boolean;
   readonly outcomeError?: { readonly code: string; readonly message: string };
   readonly verifyOk: boolean;
   readonly analysisOk: boolean;
@@ -387,6 +392,13 @@ export function resolveQuickRunError(args: {
 }): QuickRunResult["error"] {
   if (args.runOk) return undefined;
   const scrub = (msg: string) => scrubQuickRunText(msg, args.navigationUrl, args.displayUrl);
+  if (args.signalInterrupted) {
+    const detail = args.outcomeError?.message ? ` (${scrub(args.outcomeError.message)})` : "";
+    return {
+      code: "HUMANISH_RUN_INTERRUPTED",
+      message: `Quick-run was interrupted before finishing${detail}.`,
+    };
+  }
   if (args.outcomeError !== undefined) {
     return { code: args.outcomeError.code, message: scrub(args.outcomeError.message) };
   }
@@ -519,30 +531,29 @@ async function admitQuickPostAnalysis(args: {
   let check = await analyzeRun(
     cacheDir,
     runId,
-    { config, dryRun: true, preferLargerOutput: true, allowOutputRetry: false },
+    {
+      config,
+      dryRun: true,
+      preferLargerOutput: true,
+      allowOutputRetry: false,
+      enforceWorstCaseCap: true,
+    },
     ...(signal === undefined ? [] : [{ signal }]),
   );
-  if (
-    !check.ok ||
-    !check.admission?.allowed ||
-    check.admission.worstCaseCostUsd === null ||
-    check.admission.worstCaseCostUsd > remainingBudgetUsd
-  ) {
+  if (!check.ok || !check.admission?.allowed) {
     const fallback = await analyzeRun(
       cacheDir,
       runId,
-      { config, dryRun: true, preferLargerOutput: false, allowOutputRetry: false },
+      {
+        config,
+        dryRun: true,
+        preferLargerOutput: false,
+        allowOutputRetry: false,
+        enforceWorstCaseCap: true,
+      },
       ...(signal === undefined ? [] : [{ signal }]),
     );
-    if (
-      fallback.ok &&
-      fallback.admission?.allowed &&
-      fallback.admission.worstCaseCostUsd !== null &&
-      fallback.admission.worstCaseCostUsd <= remainingBudgetUsd
-    ) {
-      check = fallback;
-      chosenPreferLarger = false;
-    } else if (!check.ok && fallback.ok) {
+    if (fallback.ok && fallback.admission?.allowed) {
       check = fallback;
       chosenPreferLarger = false;
     }
@@ -598,7 +609,7 @@ export async function runQuickPostAnalysis(args: {
   const analyzed = await analyzeRun(
     cacheDir,
     runId,
-    { config, preferLargerOutput, allowOutputRetry: false },
+    { config, preferLargerOutput, allowOutputRetry: false, enforceWorstCaseCap: true },
     { apiKey: brain.apiKey, ...(signal === undefined ? {} : { signal }) },
   );
   const dispatched = analyzed.usage?.dispatched === true;

@@ -16,20 +16,25 @@ const count = (value: unknown): value is number =>
   Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= 1e12;
 
 /**
- * The response schema as Anthropic accepts it, and the array limits it leaves out. The Messages
- * API refuses output schemas carrying `maxItems` with HTTP 400, so array limits travel in the
- * system instructions and validation.ts checks the full schema after parsing.
+ * The response schema as Anthropic accepts it, and the constraints it leaves out. The Messages
+ * API refuses output schemas carrying unsupported numeric bounds (`maxItems`, `minLength`,
+ * `maxLength`) with HTTP 400, so those limits travel in the system instructions and
+ * validation.ts checks the full schema after parsing.
  */
-function withoutArrayLimits(schema: unknown): { schema: unknown; limits: string[] } {
+function withoutUnsupportedSchemaLimits(schema: unknown): { schema: unknown; limits: string[] } {
   const limits: string[] = [];
   const strip = (value: unknown, path: string): unknown => {
     if (Array.isArray(value)) return value.map((item) => strip(item, path));
     if (!isRecord(value)) return value;
-    if (typeof value.maxItems === "number")
-      limits.push(`${path || "the answer"}: ${value.maxItems}`);
+    const label = path || "the answer";
+    if (typeof value.maxItems === "number") limits.push(`${label} maxItems <= ${value.maxItems}`);
+    if (typeof value.minLength === "number")
+      limits.push(`${label} minLength >= ${value.minLength}`);
+    if (typeof value.maxLength === "number")
+      limits.push(`${label} maxLength <= ${value.maxLength}`);
     return Object.fromEntries(
       Object.entries(value)
-        .filter(([key]) => key !== "maxItems")
+        .filter(([key]) => key !== "maxItems" && key !== "minLength" && key !== "maxLength")
         .map(([key, child]) => [
           key,
           key === "properties" && isRecord(child)
@@ -130,11 +135,11 @@ export const anthropicWire: AnalysisWire = {
     "Content-Type": "application/json",
   }),
   body: (request) => {
-    const { schema, limits } = withoutArrayLimits(request.schema);
+    const { schema, limits } = withoutUnsupportedSchemaLimits(request.schema);
     const limitText =
       limits.length === 0
         ? ""
-        : `\n\nThe response schema sent with this request omits its array limits. Keep each array at or under its limit, by field path: ${limits.join("; ")}.`;
+        : `\n\nThe response schema sent with this request omits its array and string length limits. Keep each field within its limit, by path: ${limits.join("; ")}.`;
     return {
       model: request.model,
       max_tokens: request.maxOutputTokens,

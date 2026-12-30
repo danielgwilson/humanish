@@ -4,7 +4,7 @@
 // finalized runs (never pruning active sessions, locked analyses, or unowned folders), and refuse
 // symlinked roots or repository/project-internal destinations so quick-runs write zero repo files.
 
-import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -29,6 +29,8 @@ export const DEFAULT_MAX_RETAINED_QUICK_RUNS = 20;
 
 const MAX_QUICK_RUN_JSON_BYTES = 16 * 1024 * 1024;
 const MAX_QUICK_STATUS_BYTES = 64 * 1024;
+/** Grace window before an incomplete quick-run directory without `run.json` may be reclaimed. */
+const ORPHAN_QUICK_DIR_GRACE_MS = 5 * 60_000;
 
 interface QuickRunsRootInfo {
   readonly root: string;
@@ -90,7 +92,7 @@ async function findContainingRepoRoot(startDir: string): Promise<string | null> 
   while (true) {
     const gitEntry = path.join(cursor, ".git");
     const stat = await lstat(gitEntry).catch(() => null);
-    if (stat !== null && (stat.isDirectory() || stat.isFile())) {
+    if (stat !== null && (stat.isDirectory() || stat.isFile() || stat.isSymbolicLink())) {
       return cursor;
     }
     const parent = path.dirname(cursor);
@@ -225,10 +227,94 @@ async function inspectValidatedQuickRun(
 }
 
 /**
+ * Remove the empty `.humanish/runs`, `.humanish`, and `<cacheDir>` wrapper directories around a
+ * removed or never-started quick-run. Removes `latest.json` only when it is the sole entry in
+ * `.humanish/runs` and points to `runId`, and uses non-recursive `rmdir` so sibling runs or
+ * unrelated files are never deleted.
+ */
+export async function cleanupEmptyQuickRunWrapper(cacheDir: string, runId: string): Promise<void> {
+  const humanishDir = path.join(cacheDir, ".humanish");
+  const runsDir = path.join(humanishDir, "runs");
+  const runEntries = await readdir(runsDir).catch(() => null);
+  if (runEntries !== null && runEntries.length === 1 && runEntries[0] === "latest.json") {
+    const latestPath = path.join(runsDir, "latest.json");
+    const latestStat = await lstat(latestPath).catch(() => null);
+    if (
+      latestStat !== null &&
+      !latestStat.isSymbolicLink() &&
+      latestStat.isFile() &&
+      latestStat.nlink === 1 &&
+      latestStat.size <= MAX_QUICK_STATUS_BYTES
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(await readFile(latestPath, "utf8"));
+        if (isRecord(parsed) && parsed.runId === runId) {
+          await unlink(latestPath).catch(() => undefined);
+        }
+      } catch {
+        // Leave unreadable latest.json alone.
+      }
+    }
+  }
+  await rmdir(runsDir).catch(() => undefined);
+  await rmdir(humanishDir).catch(() => undefined);
+  await rmdir(cacheDir).catch(() => undefined);
+}
+
+/**
+ * Reclaim an abandoned quick-run directory that never produced `run.json` (for example after an
+ * early crash or signal) once past the grace window, removing only verified non-live run state
+ * and empty wrapper directories. Never touches directories containing unrelated files.
+ */
+async function reclaimOrphanQuickDir(root: string, name: string, nowMs: number): Promise<void> {
+  if (!QUICK_RUN_ID_PATTERN.test(name)) return;
+  const candidateDir = path.join(root, name);
+  const dirStat = await lstat(candidateDir).catch(() => null);
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+  if (nowMs - dirStat.mtimeMs < ORPHAN_QUICK_DIR_GRACE_MS) return;
+
+  const orphanRunDir = await resolveExistingRunDirectory(candidateDir, name).catch(() => null);
+  if (orphanRunDir !== null) {
+    const bundleExists =
+      (await lstat(path.join(orphanRunDir, "run.json")).catch(() => null)) !== null;
+    if (bundleExists) return;
+    const statusPath = path.join(orphanRunDir, RUN_STATUS_FILE);
+    const statusStat = await lstat(statusPath).catch(() => null);
+    if (statusStat !== null) {
+      if (
+        statusStat.isSymbolicLink() ||
+        !statusStat.isFile() ||
+        statusStat.nlink > 1 ||
+        statusStat.size > MAX_QUICK_STATUS_BYTES
+      ) {
+        return;
+      }
+      try {
+        const parsed: unknown = JSON.parse(await readFile(statusPath, "utf8"));
+        if (!isRecord(parsed) || parsed.runId !== name || runIsLive(parsed, nowMs)) return;
+      } catch {
+        return;
+      }
+      const prepared = await bindExistingRunArtifactPaths(candidateDir, name).catch(() => null);
+      if (prepared === null) return;
+      await withAnalysisLock(prepared, async () => {
+        await validatePreparedRunRootIdentity(prepared);
+        if (await isRunStatusLiveOrUnresolved(prepared.physicalRunRoot, nowMs)) return;
+        await rm(prepared.physicalRunRoot, { recursive: true, force: true });
+      }).catch(() => undefined);
+    } else {
+      await rmdir(orphanRunDir).catch(() => undefined);
+    }
+  }
+  await cleanupEmptyQuickRunWrapper(candidateDir, name);
+}
+
+/**
  * Prune finalized older quick-run bundles beyond `maxRetained` (preserving `currentRunId`).
- * Coordinates each deletion with `withAnalysisLock`, re-checks `runIsLive` and directory identity
- * inside the lock so active runs or concurrently starting analyses are never deleted, and returns
- * warnings for any older bundle that could not be removed.
+ * Counts all validated bundles toward the retention limit separately from liveness checks,
+ * coordinates each deletion under `withAnalysisLock`, removes only the verified run directory
+ * (never sibling runs or unrelated files) plus empty enclosing wrappers, and reclaims stale
+ * incomplete quick-run directories without `run.json`.
  */
 export async function pruneRetainedQuickRuns(
   root: string,
@@ -240,7 +326,7 @@ export async function pruneRetainedQuickRuns(
   if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
 
   const entries = await readdir(root).catch(() => [] as string[]);
-  const finalized: Array<{
+  const validated: Array<{
     readonly cacheDir: string;
     readonly runDir: string;
     readonly runId: string;
@@ -250,17 +336,20 @@ export async function pruneRetainedQuickRuns(
   for (const name of entries) {
     if (name === currentRunId) continue;
     const inspected = await inspectValidatedQuickRun(root, name);
-    if (inspected === null) continue;
-    if (await isRunStatusLiveOrUnresolved(inspected.runDir, nowMs)) continue;
-    finalized.push(inspected);
+    if (inspected !== null) {
+      validated.push(inspected);
+    } else {
+      await reclaimOrphanQuickDir(root, name, nowMs);
+    }
   }
 
   const maxOlderToKeep = Math.max(0, maxRetained - 1);
-  if (finalized.length <= maxOlderToKeep) return [];
-  finalized.sort((a, b) => b.mtimeMs - a.mtimeMs || (b.runId > a.runId ? 1 : -1));
+  if (validated.length <= maxOlderToKeep) return [];
+  validated.sort((a, b) => b.mtimeMs - a.mtimeMs || (b.runId > a.runId ? 1 : -1));
 
   const warnings: string[] = [];
-  for (const old of finalized.slice(maxOlderToKeep)) {
+  for (const old of validated.slice(maxOlderToKeep)) {
+    if (await isRunStatusLiveOrUnresolved(old.runDir, nowMs)) continue;
     let prepared;
     try {
       prepared = await bindExistingRunArtifactPaths(old.cacheDir, old.runId);
@@ -268,11 +357,16 @@ export async function pruneRetainedQuickRuns(
       continue;
     }
     try {
+      let removed = false;
       await withAnalysisLock(prepared, async () => {
         await validatePreparedRunRootIdentity(prepared);
         if (await isRunStatusLiveOrUnresolved(prepared.physicalRunRoot, nowMs)) return;
-        await rm(old.cacheDir, { recursive: true, force: true });
+        await rm(prepared.physicalRunRoot, { recursive: true, force: true });
+        removed = true;
       });
+      if (removed) {
+        await cleanupEmptyQuickRunWrapper(old.cacheDir, old.runId);
+      }
     } catch (error) {
       if (error instanceof Error && error.message === "ANALYSIS_BUSY") continue;
       const detail = error instanceof Error ? error.message : String(error);

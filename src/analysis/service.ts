@@ -69,6 +69,8 @@ export interface AnalyzeOptions {
   preferLargerOutput?: boolean;
   /** False disables output-limit retries so a single admitted request bounds worst-case spend. */
   allowOutputRetry?: boolean;
+  /** True requires the captured input's worst-case cost estimate to fit `config.maxCostUsd`. */
+  enforceWorstCaseCap?: boolean;
 }
 export interface AnalyzeResult {
   schema: typeof ANALYZE_RESULT_SCHEMA;
@@ -426,6 +428,22 @@ async function executeAnalysis(attempt: AnalyzeAttempt): Promise<AnalyzeResult> 
     admission,
     warnings: [] as string[],
   };
+  if (
+    options.enforceWorstCaseCap &&
+    admission.allowed &&
+    config.provider !== "codex" &&
+    (admission.worstCaseCostUsd === null || admission.worstCaseCostUsd > config.maxCostUsd)
+  ) {
+    return {
+      ...base,
+      ok: false,
+      admission: { ...admission, allowed: false, error: "analysis_cost_limit_exceeded" },
+      error: {
+        code: "analysis_cost_limit_exceeded",
+        message: `Analysis worst-case estimate ($${admission.worstCaseCostUsd === null ? "unknown" : admission.worstCaseCostUsd.toFixed(4)}) exceeds the $${config.maxCostUsd.toFixed(4)} cap. No provider request was sent.`,
+      },
+    };
+  }
   if (!admission.allowed || dryRun) return admissionOnlyResult(base, config);
   // The report, its reuse key and the launcher all name the release that will run.
   if (

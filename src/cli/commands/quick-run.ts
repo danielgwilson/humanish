@@ -27,6 +27,7 @@ import { type CliIo, JSON_OPTION_DESCRIPTION, wantsJson, writeResult } from "../
 import { selectQuickBrain, type SelectedQuickBrain } from "../quick-brain.js";
 import {
   DEFAULT_MAX_RETAINED_QUICK_RUNS,
+  cleanupEmptyQuickRunWrapper,
   prepareQuickRunCacheDir,
   pruneRetainedQuickRuns,
 } from "../quick-run-cache.js";
@@ -52,7 +53,7 @@ import {
   type ParsedQuickRunInput,
   type QuickRunOptions,
 } from "../quick-run-url.js";
-import { beginRunSignalPhase } from "./run-signals.js";
+import { beginRunSignalPhase, handOverRunSignals } from "./run-signals.js";
 
 export type { QuickRunOptions };
 
@@ -151,7 +152,7 @@ function failQuickRun(
     ok: false,
     runId: partial.runId ?? "not-created",
     url: partial.url,
-    mission: partial.mission,
+    mission: redactText(partial.mission),
     inputMode: partial.inputMode,
     wallTimeSec: Number(((Date.now() - partial.wallStartMs) / 1000).toFixed(2)),
     estimatedCostUsd: null,
@@ -234,6 +235,7 @@ async function maybeRunQuickAnalysis(args: {
   readonly maxUsd: number;
   readonly participantCostUsd: number | null;
   readonly signal: AbortSignal;
+  readonly onAnalysisSignal: () => void;
   readonly log: (line: string) => void;
 }): Promise<QuickRunAnalysisSummary | undefined> {
   if (!args.requested || args.interrupted) return undefined;
@@ -261,7 +263,17 @@ async function maybeRunQuickAnalysis(args: {
         "Post-run analysis could not run because the participant trace was unavailable in the bundle.",
     };
   }
-  return runQuickPostAnalysis(args);
+  // Hand off process signals from run-signals.ts (which exits immediately when no run is active)
+  // to abort-only listeners so Ctrl-C cancels analysis cleanly, releases .analysis-lock, and
+  // still emits the structured quick-run result.
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  handOverRunSignals();
+  for (const sig of signals) process.on(sig, args.onAnalysisSignal);
+  try {
+    return await runQuickPostAnalysis(args);
+  } finally {
+    for (const sig of signals) process.off(sig, args.onAnalysisSignal);
+  }
 }
 
 function assembleQuickRunResult(args: {
@@ -284,13 +296,17 @@ function assembleQuickRunResult(args: {
   readonly verify: VerifyResult;
   readonly analysisSummary?: QuickRunAnalysisSummary;
   readonly interrupted: boolean;
+  readonly signalInterrupted: boolean;
 }): QuickRunResult {
+  const scrub = (text: string) =>
+    scrubQuickRunText(text, args.input.navigationUrl, args.input.displayUrl);
   const verifyReasons = args.verify.shareSafety.reasons.map((reason) => reason.code);
   const analysisOk = args.analysisSummary === undefined || args.analysisSummary.ok;
   const runOk = args.outcomeOk && args.verify.ok && analysisOk && !args.interrupted;
   const error = resolveQuickRunError({
     runOk,
     interrupted: args.interrupted,
+    signalInterrupted: args.signalInterrupted,
     ...(args.outcomeError === undefined ? {} : { outcomeError: args.outcomeError }),
     verifyOk: args.verify.ok,
     analysisOk,
@@ -306,8 +322,8 @@ function assembleQuickRunResult(args: {
     ok: runOk,
     runId: args.runId,
     url: args.input.displayUrl,
-    mission: args.input.mission,
-    ...(args.personaLabel === undefined ? {} : { persona: args.personaLabel }),
+    mission: scrub(args.input.mission),
+    ...(args.personaLabel === undefined ? {} : { persona: scrub(args.personaLabel) }),
     brain: brainSummary,
     inputMode: args.input.inputMode,
     wallTimeSec: Number(((Date.now() - args.wallStartMs) / 1000).toFixed(2)),
@@ -315,8 +331,8 @@ function assembleQuickRunResult(args: {
     ...(args.analysisSummary !== undefined ? { participantCostUsd: args.participantCostUsd } : {}),
     steps: args.steps,
     ...(args.outcomeStatus ? { outcome: args.outcomeStatus } : {}),
-    ...(args.summary ? { summary: args.summary } : {}),
-    findings: args.findings,
+    ...(args.summary ? { summary: scrub(args.summary) } : {}),
+    findings: args.findings.map(scrub),
     ...(args.warnings.length > 0 ? { warnings: args.warnings } : {}),
     cacheDir: args.cacheDir,
     ...(args.bundleDir === undefined ? {} : { bundleDir: args.bundleDir }),
@@ -363,8 +379,13 @@ async function runQuickSession(args: {
   } = args;
   const elapsedLabel = () => `${((Date.now() - wallStartMs) / 1000).toFixed(1)}s`;
   const sessionAbort = new AbortController();
-  const unregisterAbort = registerRunShutdownCleanup(async () => {
+  let signalInterrupted = false;
+  const markSignalInterrupted = () => {
+    signalInterrupted = true;
     sessionAbort.abort();
+  };
+  const unregisterAbort = registerRunShutdownCleanup(async () => {
+    markSignalInterrupted();
   });
 
   try {
@@ -402,15 +423,21 @@ async function runQuickSession(args: {
     const { summary, findings } = extractClosingSummary(trace);
     const traceSteps = (trace?.items ?? []).filter((item) => item.kind === "ui_action").length;
     const steps = traceSteps > 0 ? traceSteps : wrapped.getActionCount();
-    const participantCostUsd =
-      trace?.estimatedCost !== undefined
+    const participantUsageComplete =
+      wrapped.isUsageComplete() &&
+      !wrapped.provider.interactionUsageIncomplete &&
+      trace?.interactionUsageIncomplete !== true &&
+      trace?.debrief?.usageReported !== false &&
+      loaded?.bundle.cost?.fullyEstimated !== false;
+    const participantCostUsd = !participantUsageComplete
+      ? null
+      : trace?.estimatedCost !== undefined
         ? trace.estimatedCost.estimatedCostUsd
-        : wrapped.isUsageComplete() && !wrapped.provider.interactionUsageIncomplete
-          ? estimateActorCost(wrapped.getUsage(), brain.model).estimatedCostUsd
-          : null;
+        : estimateActorCost(wrapped.getUsage(), brain.model).estimatedCostUsd;
 
     const verify = await verifyRun(cacheDir, runId);
     const preAnalysisInterrupted =
+      signalInterrupted ||
       sessionAbort.signal.aborted ||
       trace?.stopCause === "harness_aborted" ||
       trace?.completionReason === "harness_error";
@@ -425,6 +452,7 @@ async function runQuickSession(args: {
       maxUsd: input.maxUsd,
       participantCostUsd,
       signal: sessionAbort.signal,
+      onAnalysisSignal: markSignalInterrupted,
       log,
     });
     const analysisSummary = scrubAnalysisSummary(
@@ -469,7 +497,8 @@ async function runQuickSession(args: {
       warnings,
       verify,
       ...(analysisSummary === undefined ? {} : { analysisSummary }),
-      interrupted: preAnalysisInterrupted || sessionAbort.signal.aborted,
+      interrupted: preAnalysisInterrupted || signalInterrupted || sessionAbort.signal.aborted,
+      signalInterrupted,
     });
   } finally {
     unregisterAbort();
@@ -492,10 +521,23 @@ export async function executeQuickRun(
 
   const parsedInput = parseQuickRunInput(rawUrl, rawMission, options);
   if (!parsedInput.ok) {
+    const replacedRaw = rawUrl.trim()
+      ? fallbackMission.split(rawUrl.trim()).join(parsedInput.url)
+      : fallbackMission;
+    const safeFallbackMission = scrubQuickRunText(
+      replacedRaw,
+      parsedInput.navigationUrl,
+      parsedInput.url,
+    );
     failQuickRun(
       command,
       io,
-      { url: parsedInput.url, mission: fallbackMission, inputMode: fallbackMode, wallStartMs },
+      {
+        url: parsedInput.url,
+        mission: safeFallbackMission,
+        inputMode: fallbackMode,
+        wallStartMs,
+      },
       parsedInput.code,
       parsedInput.message,
     );
@@ -508,7 +550,7 @@ export async function executeQuickRun(
       io,
       {
         url: input.displayUrl,
-        mission: input.mission,
+        mission: scrubQuickRunText(input.mission, input.navigationUrl, input.displayUrl),
         inputMode: input.inputMode,
         wallStartMs,
         ...extra,
@@ -555,6 +597,15 @@ export async function executeQuickRun(
   }
 
   const persona = await resolveQuickPersona(process.cwd(), options.persona);
+  const participantTimeoutMs = Math.floor(wallStartMs + input.timeoutSec * 1000 - Date.now());
+  if (participantTimeoutMs < 1_000) {
+    fail(
+      "HUMANISH_QUICK_TIMEOUT_EXCEEDED",
+      `The ${input.timeoutSec}s --timeout budget elapsed during preflight before the browser session started.`,
+    );
+    return;
+  }
+
   const runId = mintQuickRunId();
   let cacheRoot: string;
   let cacheDir: string;
@@ -566,16 +617,6 @@ export async function executeQuickRun(
     ));
   } catch (error) {
     fail("HUMANISH_QUICK_CACHE_INVALID", error instanceof Error ? error.message : String(error));
-    return;
-  }
-
-  const participantTimeoutMs = Math.floor(wallStartMs + input.timeoutSec * 1000 - Date.now());
-  if (participantTimeoutMs < 1_000) {
-    fail(
-      "HUMANISH_QUICK_TIMEOUT_EXCEEDED",
-      `The ${input.timeoutSec}s --timeout budget elapsed during preflight before the browser session started.`,
-      { runId, cacheDir },
-    );
     return;
   }
 
@@ -616,6 +657,7 @@ export async function executeQuickRun(
     writeResult(command, io, result, formatQuickRunHuman);
     io.setExitCode(result.ok ? 0 : 2);
   } catch (error) {
+    await cleanupEmptyQuickRunWrapper(cacheDir, runId);
     fail("HUMANISH_QUICK_RUN_ERROR", error instanceof Error ? error.message : String(error), {
       runId,
       cacheDir,

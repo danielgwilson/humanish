@@ -221,10 +221,10 @@ describe("quick-run URL redaction and target safety", () => {
       });
     }
 
-    // Valid URL with sensitive query params still strips query/fragment in error output.
+    // Valid URL with sensitive query params still strips query/fragment in error output and mission.
     const validWithQuery = await runCli([
       "http://127.0.0.1:1/login?token=secretqueryvalue123456#frag",
-      "Check login",
+      "Visit http://127.0.0.1:1/login?token=secretqueryvalue123456#frag and sign in",
       "--turns",
       "0",
       "--json",
@@ -234,6 +234,7 @@ describe("quick-run URL redaction and target safety", () => {
     expect(validWithQuery.stdout).not.toContain("#frag");
     expect(JSON.parse(validWithQuery.stdout)).toMatchObject({
       url: "http://127.0.0.1:1/login",
+      mission: "Visit http://127.0.0.1:1/login and sign in",
       error: { code: "HUMANISH_QUICK_INVALID_OPTION" },
     });
 
@@ -261,15 +262,26 @@ describe("quick-run URL redaction and target safety", () => {
       ),
     ).not.toContain("xyz9");
 
-    // Interrupted sessions always return HUMANISH_RUN_INTERRUPTED even if verify passed.
+    // Confirmed signal interruption takes precedence over secondary shutdown outcome errors.
     expect(
       resolveQuickRunError({
         runOk: false,
         interrupted: true,
+        signalInterrupted: true,
+        outcomeError: {
+          code: "HUMANISH_COMPUTER_USE_FAILED",
+          message: "browser target closed at https://127.0.0.1:3000/cb?k=abc123",
+        },
         verifyOk: true,
         analysisOk: true,
+        navigationUrl: "https://127.0.0.1:3000/cb?k=abc123",
+        displayUrl: "https://127.0.0.1:3000/cb",
       }),
-    ).toMatchObject({ code: "HUMANISH_RUN_INTERRUPTED" });
+    ).toEqual({
+      code: "HUMANISH_RUN_INTERRUPTED",
+      message:
+        "Quick-run was interrupted before finishing (browser target closed at https://127.0.0.1:3000/cb).",
+    });
   });
 
   it("validates brain options before contacting a loopback server and distinguishes INVALID_OPTION", async () => {
@@ -410,6 +422,12 @@ describe("quick-run provider proxy, orientation, and post-run analysis limits", 
           usage: { input: 10, output: 5 },
         };
       },
+      async debrief() {
+        return { actions: [], pendingSafetyChecks: [], done: true, usage: { input: 5, output: 5 } };
+      },
+      async requestImpressions() {
+        return { actions: [], pendingSafetyChecks: [], done: true, usage: { input: 5, output: 5 } };
+      },
     };
     const wrapped = wrapQuickProvider(inner, { maxTurns: 1, onStep: () => {} });
     expect(wrapped.provider.requireReportedUsageForSpendCap).toBe(true);
@@ -419,13 +437,46 @@ describe("quick-run provider proxy, orientation, and post-run analysis limits", 
     const sig = new AbortController().signal;
     await wrapped.provider.nextTurn(req, sig);
     expect(wrapped.isUsageComplete()).toBe(true);
-    let thrown: unknown;
-    try {
-      await wrapped.provider.nextTurn(req, sig);
-    } catch (error) {
-      thrown = error;
+    // All three provider methods respect maxTurns without marking usage incomplete.
+    for (const call of [
+      () => wrapped.provider.nextTurn(req, sig),
+      () => wrapped.provider.debrief!(req, sig),
+      () => wrapped.provider.requestImpressions!(req, sig),
+    ]) {
+      let thrown: unknown;
+      try {
+        await call();
+      } catch (error) {
+        thrown = error;
+      }
+      expect(isComputerUseAdmissionLimitError(thrown)).toBe(true);
     }
-    expect(isComputerUseAdmissionLimitError(thrown)).toBe(true);
+    expect(wrapped.isUsageComplete()).toBe(true);
+
+    // Rejected provider calls mark usage incomplete so partial spend is never billed as total.
+    let rejectCount = 0;
+    const failingWrapped = wrapQuickProvider(
+      {
+        ...inner,
+        async nextTurn() {
+          rejectCount += 1;
+          if (rejectCount === 1) {
+            return {
+              actions: [],
+              pendingSafetyChecks: [],
+              done: false,
+              usage: { input: 10, output: 5 },
+            };
+          }
+          throw new Error("provider socket closed mid-request");
+        },
+      },
+      { onStep: () => {} },
+    );
+    await failingWrapped.provider.nextTurn(req, sig);
+    expect(failingWrapped.isUsageComplete()).toBe(true);
+    await expect(failingWrapped.provider.nextTurn(req, sig)).rejects.toThrow(/socket closed/);
+    expect(failingWrapped.isUsageComplete()).toBe(false);
 
     // Partial token usage (input without output) marks usage incomplete.
     const partialInner: CuaProvider = {

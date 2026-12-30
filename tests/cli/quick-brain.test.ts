@@ -1,11 +1,11 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { normalizeQuickProvider, selectQuickBrain } from "../../src/cli/quick-brain.js";
-import { setUserKey } from "../../src/keys/key-resolution.js";
+import { discoverProviderKeys, setUserKey } from "../../src/keys/key-resolution.js";
 
 const cleanup: string[] = [];
 
@@ -147,6 +147,18 @@ describe("single-key auto-brain selection", () => {
       keyName: "ANTHROPIC_API_KEY",
     });
     expect(execText).not.toHaveBeenCalled();
+
+    // Non-provider names already set in process env must not emit "ignored" warnings.
+    await mkdir(path.join(cwd, ".humanish"), { recursive: true });
+    await writeFile(path.join(cwd, ".humanish", ".env.local"), "DATABASE_URL=postgres://local\n");
+    const announcements: string[] = [];
+    await discoverProviderKeys({
+      cwd,
+      env: { DATABASE_URL: "postgres://already-set", XDG_CONFIG_HOME: path.join(home, ".config") },
+      announce: (line) => announcements.push(line),
+      deps: { homeDir: home, execText },
+    });
+    expect(announcements.some((line) => line.includes("DATABASE_URL"))).toBe(false);
   });
 });
 

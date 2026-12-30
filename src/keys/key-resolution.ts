@@ -362,12 +362,11 @@ export async function discoverProviderKeys(args: {
     if (overlay.ok) {
       for (const name of overlay.loaded) {
         const value = scratch[name];
-        if (value === undefined) continue;
+        if (value === undefined || !fillable(name)) continue;
         if (!PROVIDER_KEY_SET.has(name)) {
-          if (only === undefined) ignored.push(`${name} (${PROJECT_OVERLAY_RELATIVE})`);
+          ignored.push(`${name} (${PROJECT_OVERLAY_RELATIVE})`);
           continue;
         }
-        if (!fillable(name)) continue;
         fill(name, value, PROJECT_OVERLAY_RELATIVE);
       }
     }
@@ -406,11 +405,11 @@ export async function discoverProviderKeys(args: {
   const storePath = userKeyStorePath(env, deps);
   if (isRegularFile(storePath) && !dirIsSymlink(storePath)) {
     for (const [name, value] of readStoreEntries(storePath)) {
+      if (!fillable(name)) continue;
       if (!PROVIDER_KEY_SET.has(name)) {
-        if (only === undefined) ignored.push(`${name} (${storeLabel(env, deps)})`);
+        ignored.push(`${name} (${storeLabel(env, deps)})`);
         continue;
       }
-      if (!fillable(name)) continue;
       fill(name, value, storeLabel(env, deps));
     }
   }

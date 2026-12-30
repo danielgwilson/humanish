@@ -16,6 +16,7 @@ import {
 import { analyzeRun, showAnalysis } from "../../src/analysis/service.js";
 import { listAnalysisExecutions } from "../../src/analysis/store-executions.js";
 import type { AnalysisConfig, AnalysisInput } from "../../src/analysis/types.js";
+import { analysisResultJsonSchema } from "../../src/analysis/validation.js";
 import type { RunBundle } from "../../src/run/bundle.js";
 import { runDryRun } from "../../src/run/dry-run.js";
 import { resolveRunPath } from "../../src/run/locate.js";
@@ -118,7 +119,7 @@ describe("the Anthropic analysis wire", () => {
     });
   });
 
-  it("sends base64 captures labelled by evidence key and strips maxItems into system instructions", async () => {
+  it("sends base64 captures labelled by evidence key and strips maxItems, minLength, and maxLength into instructions", async () => {
     const fetchFn = vi.fn<AnalysisFetch>(async () => response());
     await anthropic(fetchFn)({
       ...request,
@@ -127,18 +128,22 @@ describe("the Anthropic analysis wire", () => {
         type: "object",
         properties: {
           ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 20 },
+          note: { type: "string", minLength: 1, maxLength: 200 },
         },
-        required: ["ids"],
+        required: ["ids", "note"],
       },
     });
     const body = sent(fetchFn);
-    expect(body.system[0].text).toContain(
-      "Keep each array at or under its limit, by field path: ids: 20.",
-    );
+    expect(body.system[0].text).toContain("ids maxItems <= 20");
+    expect(body.system[0].text).toContain("note minLength >= 1");
+    expect(body.system[0].text).toContain("note maxLength <= 200");
     expect(body.output_config.format.schema).toEqual({
       type: "object",
-      properties: { ids: { type: "array", items: { type: "string" }, minItems: 1 } },
-      required: ["ids"],
+      properties: {
+        ids: { type: "array", items: { type: "string" }, minItems: 1 },
+        note: { type: "string" },
+      },
+      required: ["ids", "note"],
     });
     expect(body.messages[0].content).toEqual([
       { type: "text", text: "Synthetic evidence." },
@@ -148,6 +153,28 @@ describe("the Anthropic analysis wire", () => {
         source: { type: "base64", media_type: "image/webp", data: "c3ludGhldGlj" },
       },
     ]);
+
+    // Real production analysis schema must have zero unsupported length/item bounds on the wire.
+    const fullFetch = vi.fn<AnalysisFetch>(async () => response());
+    await anthropic(fullFetch)({ ...request, schema: analysisResultJsonSchema });
+    const fullBody = sent(fullFetch);
+    const forbiddenKeys: string[] = [];
+    const walk = (node: unknown): void => {
+      if (Array.isArray(node)) {
+        node.forEach(walk);
+        return;
+      }
+      if (node && typeof node === "object") {
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          if (k === "maxItems" || k === "minLength" || k === "maxLength") forbiddenKeys.push(k);
+          walk(v);
+        }
+      }
+    };
+    walk(fullBody.output_config.format.schema);
+    expect(forbiddenKeys).toEqual([]);
+    expect(fullBody.system[0].text).toContain("summary minLength >= 1");
+    expect(fullBody.system[0].text).toContain("summary maxLength <= 4000");
   });
 });
 
@@ -308,6 +335,48 @@ describe("end-to-end study analysis on Anthropic and image token sizing", () => 
 
     const executions = await listAnalysisExecutions(prepared);
     expect(executions.receipts).toMatchObject([{ provider: "anthropic" }]);
+
+    // Live admission with enforceWorstCaseCap refuses before dispatch when worstCase > maxCostUsd
+    // even if expected cost fits the cap.
+    const dryCheck = await analyzeRun(cwd, "ant-flow", {
+      config: {
+        provider: "openai",
+        model: "gpt-6.1-sol",
+        question: null,
+        maxCostUsd: 5,
+        timeoutMs: 60_000,
+        maxOutputTokens: 32_768,
+      },
+      dryRun: true,
+    });
+    expect(dryCheck.ok).toBe(true);
+    const expected = dryCheck.admission!.estimatedCostUsd!;
+    const worstCase = dryCheck.admission!.worstCaseCostUsd!;
+    expect(worstCase).toBeGreaterThan(expected * 1.25);
+    const tightCap = Number(((expected * 1.25 + worstCase) / 2).toFixed(6));
+    const tightFetch = vi.fn<AnalysisFetch>(async () => new Response("{}"));
+    const refused = await analyzeRun(
+      cwd,
+      "ant-flow",
+      {
+        config: {
+          provider: "openai",
+          model: "gpt-6.1-sol",
+          question: null,
+          maxCostUsd: tightCap,
+          timeoutMs: 60_000,
+          maxOutputTokens: 32_768,
+        },
+        enforceWorstCaseCap: true,
+      },
+      { apiKey: "sk-synthetic", fetch: tightFetch },
+    );
+    expect(refused).toMatchObject({
+      ok: false,
+      admission: { allowed: false, error: "analysis_cost_limit_exceeded" },
+      error: { code: "analysis_cost_limit_exceeded" },
+    });
+    expect(tightFetch).not.toHaveBeenCalled();
   });
 
   it("records AUTOMATIC_ANALYSIS_ANTHROPIC_KEY_MISSING when automatic Anthropic analysis lacks a key", async () => {

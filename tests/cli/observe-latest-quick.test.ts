@@ -185,6 +185,18 @@ describe("quick-run cache boundary and safe pruning", () => {
         fakeHome,
       ),
     ).rejects.toThrow(/inside a git repository/);
+    // Symlinked .git marker is also recognized as a repository boundary.
+    const symlinkGitRepo = await makeTempDir("humanish-quick-symgit-");
+    const externalGitDir = await makeTempDir("humanish-quick-gitdir-");
+    await symlink(externalGitDir, path.join(symlinkGitRepo, ".git"));
+    const symSubDir = path.join(symlinkGitRepo, "pkg");
+    await mkdir(symSubDir, { recursive: true });
+    await expect(
+      prepareQuickRunCacheDir(runId, symSubDir, {
+        HUMANISH_QUICK_RUN_DIR: path.join(symlinkGitRepo, "sibling-cache"),
+      }),
+    ).rejects.toThrow(/inside a git repository/);
+
     await expect(
       prepareQuickRunCacheDir(runId, repoDir, { HUMANISH_QUICK_RUN_DIR: symlinkRoot }),
     ).rejects.toThrow(/non-symlink directory/);
@@ -266,5 +278,79 @@ describe("quick-run cache boundary and safe pruning", () => {
       "quick-2026-12-30T06-00-00Z-000006",
       "unowned-folder",
     ]);
+  });
+});
+
+describe("quick-run safe deletion and orphan reclamation", () => {
+  it("removes only the verified run directory (preserving sibling runs/files), counts recent finished runs, and reclaims stale orphans", async () => {
+    const pruneRoot = await makeTempDir("humanish-quick-prune-safe-");
+    const nowMs = Date.parse("2026-12-30T12:00:00Z");
+    const oldDate = new Date("2026-12-30T10:00:00Z");
+    const freshStamp = "2026-12-30T11:59:30Z";
+    const oldStamp = "2026-12-30T10:00:00Z";
+
+    const makeBundle = async (id: string, status: Record<string, unknown>, mtime: Date) => {
+      const runDir = path.join(pruneRoot, id, ".humanish", "runs", id);
+      await mkdir(runDir, { recursive: true });
+      const bundlePath = path.join(runDir, "run.json");
+      await writeFile(
+        bundlePath,
+        `${JSON.stringify({ schema: RUN_BUNDLE_SCHEMA, runId: id })}\n`,
+        "utf8",
+      );
+      await writeFile(path.join(runDir, "status.json"), `${JSON.stringify(status)}\n`, "utf8");
+      await utimes(bundlePath, mtime, mtime);
+      return path.join(pruneRoot, id);
+    };
+
+    // Old finalized bundle whose enclosing dir also has a sibling run + foreign file: only the
+    // verified run directory is removed; sibling run and foreign file stay intact.
+    const sharedCache = await makeBundle(
+      "quick-2026-12-30T01-00-00Z-111111",
+      { state: "finished", updatedAt: oldStamp },
+      oldDate,
+    );
+    const siblingDir = path.join(sharedCache, ".humanish", "runs", "sibling-other-run");
+    await mkdir(siblingDir, { recursive: true });
+    await writeFile(path.join(siblingDir, "run.json"), '{"keep":true}\n', "utf8");
+    await writeFile(path.join(sharedCache, "keep-me.txt"), "foreign\n", "utf8");
+
+    // Recently finished run (fresh heartbeat) counts toward maxRetained=2 so the older run
+    // above is pushed past the retention quota and pruned.
+    await makeBundle(
+      "quick-2026-12-30T11-59-00Z-222222",
+      { state: "finished", updatedAt: freshStamp },
+      new Date("2026-12-30T11:59:30Z"),
+    );
+
+    // Stale empty orphan quick-run dir (>5 min old, no run.json) -> reclaimed.
+    const staleOrphan = path.join(pruneRoot, "quick-2026-12-30T02-00-00Z-333333");
+    await mkdir(staleOrphan, { recursive: true });
+    await utimes(staleOrphan, oldDate, oldDate);
+
+    // Fresh empty orphan (<5 min old) -> kept while startup may still be in progress.
+    const freshOrphan = path.join(pruneRoot, "quick-2026-12-30T11-59-30Z-444444");
+    await mkdir(freshOrphan, { recursive: true });
+    const freshDate = new Date("2026-12-30T11:59:30Z");
+    await utimes(freshOrphan, freshDate, freshDate);
+
+    const currentRunId = "quick-2026-12-30T12-00-00Z-555555";
+    await mkdir(path.join(pruneRoot, currentRunId), { recursive: true });
+
+    const warnings = await pruneRetainedQuickRuns(pruneRoot, currentRunId, 2, nowMs);
+    expect(warnings).toEqual([]);
+
+    // Verified run was removed, but sibling run and foreign file in sharedCache survived.
+    expect(await readdir(path.join(sharedCache, ".humanish", "runs"))).toEqual([
+      "sibling-other-run",
+    ]);
+    expect(await readdir(sharedCache)).toContain("keep-me.txt");
+
+    // Stale orphan was reclaimed; fresh orphan, recent finished run, and currentRunId remain.
+    const topEntries = (await readdir(pruneRoot)).sort();
+    expect(topEntries).not.toContain("quick-2026-12-30T02-00-00Z-333333");
+    expect(topEntries).toContain("quick-2026-12-30T11-59-00Z-222222");
+    expect(topEntries).toContain("quick-2026-12-30T11-59-30Z-444444");
+    expect(topEntries).toContain(currentRunId);
   });
 });
