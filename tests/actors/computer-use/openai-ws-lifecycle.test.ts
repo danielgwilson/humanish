@@ -533,8 +533,20 @@ describe("OpenAI Responses stalled TLS and mid-session close timeouts", () => {
   });
 });
 
+const DETECTED_BUN_BIN = ["bun", path.join(os.homedir(), ".bun", "bin", "bun")].find((bin) => {
+  if (bin.includes(path.sep) && !fs.existsSync(bin)) return false;
+  try {
+    execFileSync(bin, ["--version"], { stdio: "ignore", timeout: 5_000 });
+    return true;
+  } catch {
+    return false;
+  }
+});
+
 describe("OpenAiResponsesWsClient agent teardown without close or destroy", () => {
-  it("closes cleanly when undici Agent lacks close and destroy methods", async () => {
+  it("closes cleanly when undici Agent lacks close and destroy methods", async ({
+    signal: testSignal,
+  }) => {
     const wsSockets: Socket[] = [];
     const server = http.createServer();
     server.on("upgrade", (req, socket) => {
@@ -590,7 +602,7 @@ describe("OpenAiResponsesWsClient agent teardown without close or destroy", () =
           classifyError: (status) => ({ error: new Error(`err ${status}`), terminal: true }),
         },
       );
-      const res = (await client.send({ input: [] }, signal)) as { id?: string };
+      const res = (await client.send({ input: [] }, testSignal)) as { id?: string };
       expect(res.id).toBe("r_no_agent_fn");
       await expect(client.close()).resolves.toBeUndefined();
       expect(uncaught).toEqual([]);
@@ -605,38 +617,55 @@ describe("OpenAiResponsesWsClient agent teardown without close or destroy", () =
     }
   });
 
-  it("sends and closes cleanly under Bun when Bun is installed", () => {
-    const candidates = [path.join(os.homedir(), ".bun", "bin", "bun"), "bun"];
-    const bunBin = candidates.find((bin) => {
-      if (bin.includes(path.sep) && !fs.existsSync(bin)) return false;
-      try {
-        execFileSync(bin, ["--version"], { stdio: "ignore", timeout: 5_000 });
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    if (!bunBin) return;
-    const modulePath = path.resolve(process.cwd(), "src/actors/computer-use/openai-ws.ts");
-    const script = [
-      `import { OpenAiResponsesWsClient } from ${JSON.stringify(modulePath)};`,
-      `let authSeen = "";`,
-      `const server = Bun.serve({`,
-      `  hostname: "127.0.0.1", port: 0,`,
-      `  fetch(req, srv) { authSeen = req.headers.get("authorization") ?? ""; return srv.upgrade(req) ? undefined : new Response("no", { status: 400 }); },`,
-      `  websocket: { message(ws) { ws.send(JSON.stringify({ type: "response.completed", response: { id: "r_bun_ok", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }], usage: { input_tokens: 10, output_tokens: 5 } } })); } },`,
-      `});`,
-      `try {`,
-      `  const client = new OpenAiResponsesWsClient("http://127.0.0.1:" + server.port + "/v1/responses", "sk-bun-test", { classifyError: (s) => ({ error: new Error("err " + s), terminal: true }) });`,
-      `  const res = await client.send({ input: [] }, new AbortController().signal);`,
-      `  await client.close();`,
-      `  console.log(JSON.stringify({ id: res.id, authOk: authSeen === "Bearer sk-bun-test" }));`,
-      `} finally { server.stop(true); }`,
-    ].join("\n");
-    const out = execFileSync(bunBin, ["-e", script], {
-      encoding: "utf8",
-      timeout: 15_000,
-    }).trim();
-    expect(JSON.parse(out)).toEqual({ id: "r_bun_ok", authOk: true });
-  });
+  it.skipIf(!DETECTED_BUN_BIN)(
+    "sends, closes open sockets, and cancels stalled connects cleanly under Bun",
+    () => {
+      const modulePath = path.resolve(
+        import.meta.dirname,
+        "../../../src/actors/computer-use/openai-ws.ts",
+      );
+      const script = [
+        `import net from "node:net";`,
+        `import { OpenAiResponsesWsClient, OpenAiWsClosedError } from ${JSON.stringify(modulePath)};`,
+        `let authSeen = "";`,
+        `const server = Bun.serve({`,
+        `  hostname: "127.0.0.1", port: 0,`,
+        `  fetch(req, srv) { authSeen = req.headers.get("authorization") ?? ""; return srv.upgrade(req) ? undefined : new Response("no", { status: 400 }); },`,
+        `  websocket: { message(ws) { ws.send(JSON.stringify({ type: "response.completed", response: { id: "r_bun_ok", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }], usage: { input_tokens: 10, output_tokens: 5 } } })); } },`,
+        `});`,
+        `let stalledClosed = false;`,
+        `const stalledSockets = [];`,
+        `let onAccepted;`,
+        `const accepted = new Promise((resolve) => { onAccepted = resolve; });`,
+        `const stalled = net.createServer((sock) => { sock.resume(); stalledSockets.push(sock); sock.once("close", () => { stalledClosed = true; }); onAccepted?.(sock); });`,
+        `await new Promise((r) => stalled.listen(0, "127.0.0.1", r));`,
+        `const stalledPort = stalled.address().port;`,
+        `try {`,
+        `  const client = new OpenAiResponsesWsClient("http://127.0.0.1:" + server.port + "/v1/responses", "sk-bun-test", { closeTimeoutMs: 500, classifyError: (s) => ({ error: new Error("err " + s), terminal: true }) });`,
+        `  const res = await client.send({ input: [] }, new AbortController().signal);`,
+        `  await client.close();`,
+        `  const client2 = new OpenAiResponsesWsClient("http://127.0.0.1:" + stalledPort + "/v1/responses", "sk-bun-test", { closeTimeoutMs: 250, classifyError: (s) => ({ error: new Error("err " + s), terminal: true }) });`,
+        `  const pending = client2.send({ input: [] }, new AbortController().signal);`,
+        `  const srvSock = await accepted;`,
+        `  const peerClosed = new Promise((resolve) => { const t = setTimeout(() => resolve(false), 1000); srvSock.once("close", () => { clearTimeout(t); resolve(true); }); });`,
+        `  await client2.close();`,
+        `  let closedErr = false;`,
+        `  try { await pending; } catch (e) { closedErr = e instanceof OpenAiWsClosedError; }`,
+        `  const tcpDropped = await peerClosed;`,
+        `  console.log(JSON.stringify({ id: res.id, authOk: authSeen === "Bearer sk-bun-test", closedErr, tcpDropped, stalledClosed }));`,
+        `} finally { server.stop(true); for (const s of stalledSockets) s.destroy(); await new Promise((r) => stalled.close(() => r())); }`,
+      ].join("\n");
+      const out = execFileSync(DETECTED_BUN_BIN!, ["-e", script], {
+        encoding: "utf8",
+        timeout: 15_000,
+      }).trim();
+      expect(JSON.parse(out)).toEqual({
+        id: "r_bun_ok",
+        authOk: true,
+        closedErr: true,
+        tcpDropped: true,
+        stalledClosed: true,
+      });
+    },
+  );
 });

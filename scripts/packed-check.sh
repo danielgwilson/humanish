@@ -3361,6 +3361,75 @@ else
   record "analysis provider under Bun with a fake fetch" FAIL "bun '${pv_bun}', node '${pv_node}'; see logs/provider-*" "#1753, #1752"
 fi
 
+# 20cm. OpenAI Responses WebSocket client under Bun. Under Bun, built-in undici Agent omits
+# close() and destroy(), and closing a connecting WebSocket drops TCP without firing close.
+cat >"$lib/openai-ws-bun.mjs" <<'JS'
+import net from "node:net";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const file = path.join(process.cwd(), "node_modules/humanish/dist/actors/computer-use/openai-ws.js");
+const { OpenAiResponsesWsClient, OpenAiWsClosedError } = await import(pathToFileURL(file).href);
+let authSeen = "";
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch(req, srv) {
+    authSeen = req.headers.get("authorization") ?? "";
+    return srv.upgrade(req) ? undefined : new Response("no", { status: 400 });
+  },
+  websocket: {
+    message(ws) {
+      ws.send(JSON.stringify({
+        type: "response.completed",
+        response: {
+          id: "r_bun_packed",
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }],
+          usage: { input_tokens: 10, output_tokens: 5 },
+        },
+      }));
+    },
+  },
+});
+const stalledSockets = [];
+let onAccepted;
+const accepted = new Promise((resolve) => { onAccepted = resolve; });
+const stalled = net.createServer((sock) => { sock.resume(); stalledSockets.push(sock); onAccepted?.(sock); });
+await new Promise((r) => stalled.listen(0, "127.0.0.1", r));
+try {
+  const client = new OpenAiResponsesWsClient(`http://127.0.0.1:${server.port}/v1/responses`, "sk-bun-packed", {
+    closeTimeoutMs: 500,
+    classifyError: (s) => ({ error: new Error(`err ${s}`), terminal: true }),
+  });
+  const res = await client.send({ input: [] }, new AbortController().signal);
+  await client.close();
+  const client2 = new OpenAiResponsesWsClient(`http://127.0.0.1:${stalled.address().port}/v1/responses`, "sk-bun-packed", {
+    closeTimeoutMs: 250,
+    classifyError: (s) => ({ error: new Error(`err ${s}`), terminal: true }),
+  });
+  const pending = client2.send({ input: [] }, new AbortController().signal);
+  const srvSock = await accepted;
+  const tcpDropped = new Promise((resolve) => {
+    const t = setTimeout(() => resolve(false), 1000);
+    srvSock.once("close", () => { clearTimeout(t); resolve(true); });
+  });
+  await client2.close();
+  let closedErr = false;
+  try { await pending; } catch (e) { closedErr = e instanceof OpenAiWsClosedError; }
+  console.log(`${res.id}:${authSeen === "Bearer sk-bun-packed"}:${closedErr}:${await tcpDropped}`);
+} finally {
+  server.stop(true);
+  for (const s of stalledSockets) s.destroy();
+  await new Promise((r) => stalled.close(() => r()));
+}
+JS
+ws_bun=$(cd "$lib" && timeout 120 "${run_env[@]}" "$bun_bin" openai-ws-bun.mjs 2>"$work/logs/openai-ws-bun.err" | tail -n 1)
+if [ "$ws_bun" = "r_bun_packed:true:true:true" ]; then
+  record "openai-ws client under Bun: send, close and stalled-connect teardown" PASS "Bun $("$bun_bin" --version 2>/dev/null): open close and connecting cancel both clean" "0.163.1"
+else
+  record "openai-ws client under Bun: send, close and stalled-connect teardown" FAIL "bun '${ws_bun}'; see logs/openai-ws-bun.err" "0.163.1"
+fi
+
 # 21. Sandbox ids stay in sandbox-receipts.ndjson (#1548). A dry run creates no sandbox,
 # so this writes a receipt with a synthetic id into check 4's run dir, which no later check reads.
 # Its pass is the one a live run's check uses: every receipt id, grepped in every other
