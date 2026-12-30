@@ -106,6 +106,23 @@ export function recordedPersonaId(
   return bundle.simulations.find((record) => record?.id === stream.simId)?.personaId;
 }
 
+/** The start date recorded for a stream (arrival start, record start, or run creation). */
+export function recordedPricingDate(
+  bundle: Partial<Pick<RunBundle, "simulations" | "createdAt">>,
+  stream: Partial<Pick<RunStream, "simId">>,
+): Date | undefined {
+  const record =
+    stream.simId === undefined || !Array.isArray(bundle.simulations)
+      ? undefined
+      : bundle.simulations.find((entry) => entry?.id === stream.simId);
+  for (const raw of [record?.arrival?.startedAt, record?.startedAt, bundle.createdAt]) {
+    if (typeof raw !== "string") continue;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) return new Date(ms);
+  }
+  return undefined;
+}
+
 /** Each participant's caption, by stream id, as the Observer and the TUI name them. */
 export function runParticipantCaptions(
   bundle: Pick<RunBundle, "streams" | "simulations">,

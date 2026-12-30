@@ -4,6 +4,7 @@
 // Parsing, planning and the benchmark resolve a participant's model here and nowhere else.
 
 import { OPENAI_MODEL_EFFORTS, type ReasoningEffort } from "../reasoning-effort.js";
+import { GEMINI_MODEL_EFFORTS } from "./google-wire.js";
 import {
   PARTICIPANT_VENDORS,
   PARTICIPANT_VENDOR_NAMES,
@@ -34,9 +35,17 @@ export const PARTICIPANT_MODELS: Readonly<Record<string, ParticipantModel>> = {
   "gpt-5.6-cyber": openai(PARTICIPANT_VENDORS.openai.efforts),
   "daybreak-blue-latest": openai(PARTICIPANT_VENDORS.openai.efforts),
   "daybreak-red-latest": openai(PARTICIPANT_VENDORS.openai.efforts),
-  // Anthropic's effort documentation, read 2026-10-26: Claude Haiku 5.5 takes output_config.effort
+  // Anthropic's effort documentation: Claude Haiku 5.5 and Sonnet 5.6 take output_config.effort
   // low, medium, high, xhigh and max.
   "claude-haiku-5-5": { vendor: "anthropic", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  "claude-sonnet-5-6": { vendor: "anthropic", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  // Google Gemini 4 computer-use models (verified 2026-12-25).
+  ...Object.fromEntries(
+    Object.entries(GEMINI_MODEL_EFFORTS).map(([model, efforts]) => [
+      model,
+      { vendor: "google" as const, efforts },
+    ]),
+  ),
 };
 
 /** The vendor a study with no model and no actor.provider runs on. */

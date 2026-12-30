@@ -31,6 +31,53 @@ function readyEncoder(): Promise<void> {
   return ready;
 }
 
+/** Whether `bytes` begins with a JPEG `SOI` marker. */
+export function isJpegBuffer(bytes: Buffer | undefined): bytes is Buffer {
+  return bytes !== undefined && bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8;
+}
+
+/** Whether `bytes` begins with the 8-byte PNG signature. */
+export function isPngBuffer(bytes: Buffer | undefined): bytes is Buffer {
+  return (
+    bytes !== undefined &&
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  );
+}
+
+/** A JPEG's width and height from its `SOF` marker, or undefined when unreadable. */
+export function jpegSize(bytes: Buffer | undefined): { width: number; height: number } | undefined {
+  if (!isJpegBuffer(bytes)) return undefined;
+  let offset = 2;
+  while (offset + 1 < bytes.length) {
+    if (bytes[offset] !== 0xff) return undefined;
+    while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
+    if (offset >= bytes.length) return undefined;
+    const marker = bytes[offset]!;
+    offset += 1;
+    if (marker === 0xd9 || marker === 0xda) return undefined;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (offset + 2 > bytes.length) return undefined;
+    const segLen = bytes.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > bytes.length) return undefined;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (offset + 7 > bytes.length) return undefined;
+      const height = bytes.readUInt16BE(offset + 3);
+      const width = bytes.readUInt16BE(offset + 5);
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    offset += segLen;
+  }
+  return undefined;
+}
+
 /** The JPEG of a PNG frame, at the frame's own size. */
 export async function screenJpeg(png: Buffer): Promise<Buffer> {
   await readyEncoder();

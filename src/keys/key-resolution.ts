@@ -66,7 +66,7 @@ interface ProviderKey {
  * participant runs on its own login and never receives it. CODEX_API_KEY is an alternative spelling
  * of the OpenAI key for terminal studies. Doctor reports AGENTMAIL_API_KEY only under `--study`, for
  * a study whose email connection names it, since a connection may name another variable, and
- * GEMINI_API_KEY only for a study whose analysis runs on Gemini.
+ * GEMINI_API_KEY only for a study whose participant or analysis runs on Gemini.
  */
 const PROVIDER_KEYS: readonly ProviderKey[] = [
   {
@@ -105,7 +105,11 @@ const PROVIDER_KEYS: readonly ProviderKey[] = [
   { name: "GITHUB_TOKEN", spellingOf: "GH_TOKEN" },
   { name: "CODEX_API_KEY", doctor: true },
   { name: "AGENTMAIL_API_KEY", vendor: "agentmail", listed: { order: 4, use: "email in studies" } },
-  { name: "GEMINI_API_KEY", vendor: "gemini", listed: { order: 5, use: "analysis on Gemini" } },
+  {
+    name: "GEMINI_API_KEY",
+    vendor: "gemini",
+    listed: { order: 5, use: "participant model and analysis on Gemini" },
+  },
   // Google's client libraries also read GOOGLE_API_KEY, and prefer it when both are set. humanish
   // reads GEMINI_API_KEY first: a GOOGLE_API_KEY exported for Maps or Firebase must not take the
   // place of the key `humanish keys set gemini` stored.
@@ -481,23 +485,34 @@ export async function probeKeySources(
     announce: () => {},
     ...(args.deps === undefined ? {} : { deps: args.deps }),
   });
-  const bySource = new Map(fills.map((fill) => [fill.name, fill.source]));
+  const bySource = new Map(
+    fills
+      .filter((fill) => (scratch[fill.name]?.trim() ?? "") !== "")
+      .map((fill) => [fill.name, fill.source]),
+  );
   const setInEnv = (name: string): boolean =>
     args.env[name] !== undefined && args.env[name]?.trim() !== "";
   return names.map((name) => {
     const inEnv = setInEnv(name) && !placeholder(name);
-    // A second spelling of the key in the env, such as GITHUB_TOKEN for GH_TOKEN, is the same
-    // credential; a doctor row that says "missing" while it sits in the env would be wrong.
+    // A second spelling of the key in the env or discovered stores (such as GITHUB_TOKEN for
+    // GH_TOKEN, or GOOGLE_API_KEY for GEMINI_API_KEY) is the same credential; reporting "missing"
+    // while it is present would disagree with runtime admission.
     const spelling = PROVIDER_KEYS.find(
-      (key) => key.spellingOf === name && setInEnv(key.name),
+      (key) => key.spellingOf === name && setInEnv(key.name) && !placeholder(key.name),
     )?.name;
+    const discoveredSpelling = PROVIDER_KEYS.find(
+      (key) => key.spellingOf === name && bySource.has(key.name),
+    );
     const source = inEnv
       ? args.dotenv?.names.includes(name)
         ? `--dotenv ${args.dotenv.path}`
         : "process env"
       : spelling !== undefined
         ? `process env (${spelling})`
-        : (bySource.get(name) ?? null);
+        : (bySource.get(name) ??
+          (discoveredSpelling === undefined
+            ? null
+            : `${bySource.get(discoveredSpelling.name)!} (${discoveredSpelling.name})`));
     return {
       name,
       source,

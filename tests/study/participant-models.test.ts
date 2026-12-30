@@ -59,7 +59,7 @@ describe("actor.type: computer-use", () => {
     expect(planned({ type: "computer-use" }).brain).toEqual({
       kind: "provider-key",
       vendor: "openai",
-      model: "gpt-6.1-sol",
+      model: "gpt-6.1-terra",
     });
   });
 
@@ -67,6 +67,10 @@ describe("actor.type: computer-use", () => {
     expect(planned({ type: "computer-use", provider: "anthropic" }).brain).toMatchObject({
       vendor: "anthropic",
       model: "claude-haiku-5-5",
+    });
+    expect(planned({ type: "computer-use", provider: "google" }).brain).toMatchObject({
+      vendor: "google",
+      model: "gemini-helium",
     });
   });
 
@@ -102,7 +106,7 @@ describe("actor.type: computer-use", () => {
   it("refuses an unlisted model without a provider, naming the listed models and the escape", () => {
     const message = refusal(study({ type: "computer-use", model: "claude-sonnet-9" }));
     expect(message).toMatch(/^actor\.model "claude-sonnet-9" is not a participant model/);
-    expect(message).toMatch(/claude-haiku-5-5, computer-use-preview/);
+    expect(message).toMatch(/claude-haiku-5-5, claude-sonnet-5-6, computer-use-preview/);
     expect(message).toMatch(/set actor\.provider/);
   });
 
@@ -225,11 +229,32 @@ describe("the participant model table", () => {
     expect(
       refusal(study({ type: "computer-use", model: "claude-haiku-5-5", serviceTier: "fast" })),
     ).toMatch(/Fast mode rate for model "claude-haiku-5-5"/);
+    expect(
+      refusal(
+        study({
+          type: "computer-use",
+          provider: "google",
+          model: "GPT-6.2-SOL",
+          serviceTier: "ultrafast",
+        }),
+      ),
+    ).toMatch(/Ultrafast mode rate/);
   });
 
   it("takes maxOutputTokens for any API participant", () => {
     expect(
       refusal(study({ type: "computer-use", model: "claude-haiku-5-5", maxOutputTokens: 4096 })),
     ).toBe("accepted");
+  });
+
+  it("validates local-browser implicit-model effort against gpt-6-astra instead of Terra", () => {
+    expect(
+      refusal(
+        study(
+          { type: "computer-use", reasoningEffort: "none" },
+          { execution: { target: "local", timeoutMs: 60_000 } },
+        ),
+      ),
+    ).toMatch(/gpt-6-astra/);
   });
 });

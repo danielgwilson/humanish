@@ -1,4 +1,5 @@
 import { asArray, asRecord, inputMessage, openAiActionToCua } from "./openai-wire.js";
+import { jpegSize } from "./screen-jpeg.js";
 import type { CuaAction } from "./loop.js";
 
 // The conversation an explicit-context request carries, kept on the client because the server
@@ -302,17 +303,29 @@ export function estimateTokens(items: readonly unknown[]): number {
 }
 
 function imageTokens(dataUrl: string): number {
-  const size = pngSize(dataUrl);
+  const size = imageSize(dataUrl);
   if (size === undefined) return UNKNOWN_IMAGE_TOKENS;
   const patches = Math.ceil(size.width / 32) * Math.ceil(size.height / 32);
   return Math.ceil(patches * TOKENS_PER_PATCH);
 }
 
-/** A PNG's width and height, from the IHDR chunk at the start of its data URL. */
-function pngSize(dataUrl: string): { width: number; height: number } | undefined {
-  const prefix = "data:image/png;base64,";
-  if (!dataUrl.startsWith(prefix)) return undefined;
-  const head = Buffer.from(dataUrl.slice(prefix.length, prefix.length + 32), "base64");
-  if (head.length < 24 || head.toString("ascii", 12, 16) !== "IHDR") return undefined;
-  return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) };
+/** A PNG or JPEG's width and height, read from the header bytes of its data URL. */
+function imageSize(dataUrl: string): { width: number; height: number } | undefined {
+  const pngPrefix = "data:image/png;base64,";
+  if (dataUrl.startsWith(pngPrefix)) {
+    const head = Buffer.from(dataUrl.slice(pngPrefix.length, pngPrefix.length + 32), "base64");
+    if (head.length < 24 || head.toString("ascii", 12, 16) !== "IHDR") return undefined;
+    return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) };
+  }
+  const jpegPrefix = "data:image/jpeg;base64,";
+  if (dataUrl.startsWith(jpegPrefix)) {
+    // Most JPEGs place the `SOF` marker within the first 3 KB; scan a prefix slice first to avoid
+    // decoding the full base64 image on every trim pass.
+    const head = Buffer.from(dataUrl.slice(jpegPrefix.length, jpegPrefix.length + 4096), "base64");
+    const fromHead = jpegSize(head);
+    if (fromHead !== undefined) return fromHead;
+    if (dataUrl.length <= jpegPrefix.length + 4096) return undefined;
+    return jpegSize(Buffer.from(dataUrl.slice(jpegPrefix.length), "base64"));
+  }
+  return undefined;
 }

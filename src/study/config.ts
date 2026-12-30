@@ -348,6 +348,8 @@ function checkStudyConfig(config: StudyConfig): StudyParseResult {
   if (analysisReason) return invalid(analysisReason);
   const normalized = localBrowserDefaults(config);
   if (isLocalBrowserStudy(normalized)) {
+    const localModelReason = participantModelValidationReason(normalized);
+    if (localModelReason) return invalid(localModelReason);
     const reason = localBrowserUnsupportedReason(normalized);
     if (reason) return invalid(reason);
   }

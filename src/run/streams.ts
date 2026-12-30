@@ -391,6 +391,8 @@ export interface RunStream {
     tokenUsage?: ActorTrace["tokenUsage"];
     estimatedCost?: ActorTrace["estimatedCost"];
     ids?: ActorTrace["ids"];
+    /** When this participant started executing (ISO-8601), pinning live rate lookups. */
+    startedAt?: string;
     /** When this flush was written (ISO-8601). */
     updatedAt: string;
     items: ActorTraceItem[];

@@ -478,13 +478,61 @@ describe("estimateActorCost: a dated price change", () => {
     const at = new Date("2027-01-01T00:00:00Z");
     expect(estimateActorCost(usage, "dated-model", DATED, at).estimatedCostUsd).toBe(1.9);
   });
+
+  it("transitions gpt-6.2-sol Ultrafast from 3x promo to 6x standard after 2027-02-28 Pacific Time", () => {
+    const ufUsage = {
+      input: 100_000,
+      output: 10_000,
+      turns: [{ input: 100_000, output: 10_000, serviceTier: "ultrafast" }],
+    };
+    expect(
+      estimateActorCost(ufUsage, "gpt-6.2-sol", MODEL_RATES, new Date("2027-03-01T07:59:59Z"))
+        .estimatedCostUsd,
+    ).toBe(0.9);
+    expect(
+      estimateActorCost(ufUsage, "gpt-6.2-sol", MODEL_RATES, new Date("2027-03-01T08:00:00Z"))
+        .estimatedCostUsd,
+    ).toBe(1.8);
+  });
+
+  it("applies 1.25x Gemini 4 cache writes from 2027-01-12 and prices Sonnet 5.6 cache reads at $0.10/M", () => {
+    const geminiUsage = { input: 1_000_000, cacheWriteInput: 400_000, output: 0 };
+    expect(
+      estimateActorCost(geminiUsage, "gemini-4-neon", MODEL_RATES, new Date("2027-01-11T23:59:59Z"))
+        .estimatedCostUsd,
+    ).toBe(3);
+    expect(
+      estimateActorCost(geminiUsage, "gemini-4-neon", MODEL_RATES, new Date("2027-01-12T00:00:00Z"))
+        .estimatedCostUsd,
+    ).toBe(3.3);
+
+    const sonnetUsage = { input: 1_000_000, cachedInput: 500_000, output: 0 };
+    // 500k full at $2/M ($1.00) + 500k cached at $0.10/M ($0.05) = $1.05
+    expect(estimateActorCost(sonnetUsage, "claude-sonnet-5-6").estimatedCostUsd).toBe(1.05);
+  });
+
+  it("returns null for unrecognized service tiers instead of falling back to standard rates", () => {
+    const unknownTier = {
+      input: 100_000,
+      output: 10_000,
+      turns: [{ input: 100_000, output: 10_000, serviceTier: "scale" }],
+    };
+    const est = estimateActorCost(unknownTier, "gpt-6.2-sol");
+    expect(est.estimatedCostUsd).toBeNull();
+    expect(est.reason).toBe("no_rate_for_model");
+  });
 });
 
 describe("participant cap pricing", () => {
   it("never offers an analysis-only model to a participant", () => {
     expect(participantRate("gpt-6-astra")).toBeDefined();
     expect(participantRate("gemini-3.8-flash")).toBeUndefined();
-    expect(unpricedCapMessage("unpriced-model")).not.toMatch(/gemini/);
+    expect(unpricedCapMessage("unpriced-model")).not.toMatch(/gemini-3\.8-flash/);
+    expect(participantRate("gemini-4-neon")).toBeDefined();
+    expect(participantRate("gemini-helium")).toBeDefined();
+    expect(participantRate("gpt-6.2-sol")?.ultrafast).toBeDefined();
+    expect(participantRate("gpt-6.1-terra")?.fast).toBeDefined();
+    expect(participantRate("claude-sonnet-5-6")).toBeDefined();
   });
 });
 

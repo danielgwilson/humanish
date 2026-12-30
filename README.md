@@ -102,13 +102,14 @@ a copy installed elsewhere. The keyless preview and a study in a local browser d
 
 Choose how the participant runs:
 
-| Setup                                                                                                     | Participant authentication            | Desktop                                              | Automatic findings                               |
-| --------------------------------------------------------------------------------------------------------- | ------------------------------------- | ---------------------------------------------------- | ------------------------------------------------ |
-| `first-run` preview                                                                                       | None; synthetic evidence only         | None                                                 | No model analysis                                |
-| [Local browser study](https://humanish.dev/docs/local-browser)                                            | Codex ChatGPT login; remote inference | Linux x64 + Docker/KVM or M3+ Mac + Lima; no E2B key | Separate Codex account analyst by default        |
-| `openai-computer-use`, or `computer-use` on a `gpt-*` model                                               | `OPENAI_API_KEY`                      | `E2B_API_KEY` + desktop SDK                          | Separate OpenAI request                          |
-| [`computer-use`](https://humanish.dev/docs/computer-use#pick-the-participant-model) on `claude-haiku-5-5` | `ANTHROPIC_API_KEY`                   | `E2B_API_KEY` + desktop SDK, or Modal                | Still needs `OPENAI_API_KEY`; skipped without it |
-| [`local-agent`](https://humanish.dev/docs/local-agents)                                                   | Codex or Claude Code's own login      | `E2B_API_KEY` + desktop SDK                          | Still needs `OPENAI_API_KEY`; skipped without it |
+| Setup                                                                                             | Participant authentication            | Desktop                                              | Automatic findings                               |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------- | ---------------------------------------------------- | ------------------------------------------------ |
+| `first-run` preview                                                                               | None; synthetic evidence only         | None                                                 | No model analysis                                |
+| [Local browser study](https://humanish.dev/docs/local-browser)                                    | Codex ChatGPT login; remote inference | Linux x64 + Docker/KVM or M3+ Mac + Lima; no E2B key | Separate Codex account analyst by default        |
+| `openai-computer-use`, or `computer-use` on a `gpt-*` model (`gpt-6.1-terra` default)             | `OPENAI_API_KEY`                      | `E2B_API_KEY` + desktop SDK                          | Separate OpenAI request                          |
+| [`computer-use`](https://humanish.dev/docs/computer-use#pick-the-participant-model) on `claude-*` | `ANTHROPIC_API_KEY`                   | `E2B_API_KEY` + desktop SDK, or Modal                | Still needs `OPENAI_API_KEY`; skipped without it |
+| [`computer-use`](https://humanish.dev/docs/computer-use#pick-the-participant-model) on `gemini-*` | `GEMINI_API_KEY`                      | `E2B_API_KEY` + desktop SDK, or Modal                | Still needs `OPENAI_API_KEY`; skipped without it |
+| [`local-agent`](https://humanish.dev/docs/local-agents)                                           | Codex or Claude Code's own login      | `E2B_API_KEY` + desktop SDK                          | Still needs `OPENAI_API_KEY`; skipped without it |
 
 A Codex ChatGPT login can power a `local-agent` participant. It does not
 authenticate humanish's OpenAI API requests. Choose the actor explicitly in

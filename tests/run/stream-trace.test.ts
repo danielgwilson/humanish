@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ActorTrace } from "../../src/actors/contract.js";
 import type { RunBundle, StoredRunBundle } from "../../src/run/bundle.js";
@@ -191,6 +191,60 @@ function withLists(stream: RunStream): RunStream {
     },
   };
 }
+
+describe("live Ultrafast pricing date pinning", () => {
+  it("pins live Ultrafast pricing to the run start time instead of repricing after expiry", () => {
+    const { actor: _actor, ...base } = v1.streams[0]!;
+    const running: RunStream = {
+      ...base,
+      status: "running",
+      liveActor: {
+        schema: "humanish.live-actor.v1",
+        updatedAt: "2027-03-01T08:05:00.000Z",
+        ids: { model: "gpt-6.2-sol" },
+        tokenUsage: {
+          input: 100_000,
+          output: 10_000,
+          turns: [{ input: 100_000, output: 10_000, serviceTier: "ultrafast" }],
+        },
+        items: [],
+      },
+    };
+    const startedBeforeCutoff = {
+      ...v1,
+      createdAt: "2027-03-01T07:55:00.000Z",
+      simulations: v1.simulations.map((entry) => ({
+        ...entry,
+        startedAt: "2027-03-01T07:55:00.000Z",
+      })),
+      streams: [running],
+    };
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2027-03-01T08:05:00.000Z"));
+      const liveBefore = splitStreamTraces(startedBeforeCutoff).bundle.streams[0]!.liveActor!;
+      expect(liveBefore.estimatedCost?.estimatedCostUsd).toBe(0.9);
+      expect(liveBefore.estimatedCost?.breakdown?.ultrafastTurns).toBe(1);
+
+      // An unscheduled participant waiting for a slot across the cutoff carries its own startedAt
+      // on liveActor and prices at the post-promo rate even while bundle/record startedAt predate it.
+      const queuedAfterCutoff = {
+        ...startedBeforeCutoff,
+        streams: [
+          {
+            ...running,
+            liveActor: { ...running.liveActor!, startedAt: "2027-03-01T08:05:00.000Z" },
+          },
+        ],
+      };
+      const liveAfter = splitStreamTraces(queuedAfterCutoff).bundle.streams[0]!.liveActor!;
+      expect(liveAfter.estimatedCost?.estimatedCostUsd).toBe(1.8);
+      expect(liveAfter.estimatedCost?.breakdown?.ultrafastTurns).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("run bundle v4's per-request lists", () => {
   it("writes each finished participant's lists only in its trace file", async () => {

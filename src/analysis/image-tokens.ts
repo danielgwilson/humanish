@@ -19,6 +19,9 @@ export const INPUT_IMAGE_DATA_URL = /^data:image\/(png|jpeg|webp);base64,([A-Za-
 const HIGH_DETAIL_SIZING: Readonly<
   Record<string, { patchBudget: number; multiplierTenths: number }>
 > = Object.freeze({
+  "gpt-6.3-astra": { patchBudget: 2500, multiplierTenths: 12 },
+  "gpt-6.2-sol": { patchBudget: 2500, multiplierTenths: 12 },
+  "gpt-6.1-terra": { patchBudget: 2500, multiplierTenths: 12 },
   "gpt-6-astra": { patchBudget: 2500, multiplierTenths: 12 },
   "gpt-6.1-sol": { patchBudget: 2500, multiplierTenths: 12 },
   "gpt-6-luna": { patchBudget: 2500, multiplierTenths: 12 },

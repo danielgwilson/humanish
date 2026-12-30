@@ -8,6 +8,7 @@ import {
 import { ComputerUseExecutorError } from "../../../src/actors/computer-use/executor-error.js";
 import type { LoopRunOptions } from "../../../src/actors/computer-use/loop/types.js";
 import { createOpenAiResponsesProvider } from "../../../src/actors/computer-use/openai-provider.js";
+import { screenJpeg } from "../../../src/actors/computer-use/screen-jpeg.js";
 import { type FetchLike } from "../../../src/actors/computer-use/provider-http.js";
 import { perceptualSignature } from "../../../src/evidence/frame-signature.js";
 import { defaultRedactionHooks } from "../../../src/evidence/redaction.js";
@@ -83,7 +84,7 @@ const computerCall = (callId: string, actions: unknown[]) => ({
   call_id: callId,
   actions,
 });
-const IMAGE = `data:image/png;base64,${QUIET.toString("base64")}`;
+const IMAGE = `data:image/jpeg;base64,${(await screenJpeg(QUIET)).toString("base64")}`;
 /** How many times a request body carries the screenshot. */
 const imagesIn = (body: Body): number => JSON.stringify(body.input).split(IMAGE).length - 1;
 
@@ -195,7 +196,7 @@ describe("the wait_minutes tool", () => {
               /^Your wait lasted 3 minutes; no change on the screen held still long enough to end it\./,
             ),
           },
-          { type: "input_image", image_url: `data:image/png;base64,${QUIET.toString("base64")}` },
+          { type: "input_image", image_url: IMAGE },
         ],
       },
     ]);
@@ -244,9 +245,7 @@ describe("the wait_minutes tool", () => {
       {
         type: "function_call_output",
         call_id: "call_1",
-        output: [
-          { type: "input_image", image_url: `data:image/png;base64,${QUIET.toString("base64")}` },
-        ],
+        output: [{ type: "input_image", image_url: IMAGE }],
       },
       {
         role: "user",

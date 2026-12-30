@@ -40,9 +40,13 @@ export function reasoningEffortNames(): string {
 
 /**
  * `reasoning.effort` values from each model's page under developers.openai.com/api/docs/models
- * (read 2026-10-21). None of them lists `minimal`; gpt-6-astra and gpt-6.1-sol also refuse `none`.
+ * (read 2026-12-25). None of them lists `minimal`; `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.2-sol`
+ * and `gpt-6.3-astra` also refuse `none`.
  */
 export const OPENAI_MODEL_EFFORTS = {
+  "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.1-terra": ["none", "low", "medium", "high", "xhigh", "max"],
   "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
   "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
   "gpt-6-luna": ["none", "low", "medium", "high", "xhigh", "max"],

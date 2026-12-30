@@ -6,6 +6,7 @@ import path from "node:path";
 import type { SandboxProviderId } from "../run/sandbox-receipts.js";
 import type { StudyConfig } from "../study/types.js";
 import type { ComputerUsePlan, StudyPlan, TerminalPlan } from "../study/plan-types.js";
+import { participantKeyNames } from "../actors/computer-use/providers.js";
 import { analysisKeyNames } from "../keys/key-resolution.js";
 import { terminalSandboxTimeoutMs } from "../routes/terminal/lifetime.js";
 import { TERMINAL_RUNTIME_KEY_NAMES } from "../routes/terminal/credentials.js";
@@ -136,7 +137,11 @@ export function planRemoteRun(args: {
       envNames: [
         ...new Set([...keyNamesOf(plan), ...PROVIDER_KEYS[route.provider], ...PLAN_SETTINGS]),
       ].sort(),
-      alternatives: [...analystKeyNames(plan), ...route.alternatives],
+      alternatives: dedupeAlternatives([
+        ...participantKeyAlternatives(plan),
+        ...analystKeyNames(plan),
+        ...route.alternatives,
+      ]),
       plainKeys: route.plainKeys,
       bearerTokens: route.bearerTokens,
       settings,
@@ -215,7 +220,7 @@ function readsAsKey(plan: StudyPlan, provider: SandboxProviderId, name: string):
     analysisReads(plan, name) ||
     plan.requirements.some((requirement) =>
       requirement.kind === "key"
-        ? requirement.name === name
+        ? participantKeyNames(requirement.name).includes(name)
         : requirement.kind === "key-one-of" &&
           (requirement.names as readonly string[]).includes(name),
     )
@@ -299,6 +304,25 @@ function analysisReads(plan: StudyPlan, name: string): boolean {
     analyst !== "codex" &&
     analysisKeyNames(analyst ?? "openai").includes(name)
   );
+}
+
+/** Participant key groups with a fallback spelling (such as GEMINI_API_KEY / GOOGLE_API_KEY). */
+function participantKeyAlternatives(plan: StudyPlan): (readonly string[])[] {
+  return plan.requirements.flatMap((requirement) => {
+    if (requirement.kind !== "key") return [];
+    const names = participantKeyNames(requirement.name);
+    return names.length > 1 ? [names] : [];
+  });
+}
+
+function dedupeAlternatives(groups: (readonly string[])[]): (readonly string[])[] {
+  const seen = new Set<string>();
+  return groups.filter((group) => {
+    const key = group.join("\0");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 /** The analyst's key names, when it reads the first one set of several. */

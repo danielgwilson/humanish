@@ -1,5 +1,6 @@
 import type { CuaAction, CuaSafetyCheck, CuaTurn } from "./loop.js";
 import type { ReasoningEffort } from "../reasoning-effort.js";
+import { isJpegBuffer } from "./screen-jpeg.js";
 
 // The OpenAI Responses computer-use wire shape, mapped to and from the provider-neutral CuaAction
 // and CuaTurn types. Everything here is pure: the action mapper, the response parser and the
@@ -373,8 +374,8 @@ export interface OpenAiCuContext {
   /** When set, request provider-sanctioned reasoning summaries. Absent = do not ask. */
   reasoningSummary?: OpenAiReasoningSummary;
   safetyIdentifier?: string;
-  /** OpenAI Fast mode (`service_tier: "fast"`). Absent sends no tier: the project's default. */
-  serviceTier?: "fast";
+  /** OpenAI Fast or Ultrafast mode (`service_tier: "fast" | "ultrafast"`). Absent sends no tier. */
+  serviceTier?: "fast" | "ultrafast";
 }
 
 // The fields shared by the initial and continuation requests: the tool spec,
@@ -450,7 +451,7 @@ export function openingMessage(instructions: string, screenshot?: Buffer): Recor
       : [
           {
             type: "input_image",
-            image_url: `data:image/png;base64,${screenshot.toString("base64")}`,
+            image_url: screenshotUrl(screenshot),
           },
         ]),
   ]);
@@ -516,7 +517,8 @@ function screenshotUrl(screenshot: Buffer | undefined): string {
       "openai-responses-cu requires observation.screenshot (it is a vision provider; pair a state-only executor with a non-vision provider)",
     );
   }
-  return `data:image/png;base64,${screenshot.toString("base64")}`;
+  const mime = isJpegBuffer(screenshot) ? "image/jpeg" : "image/png";
+  return `data:${mime};base64,${screenshot.toString("base64")}`;
 }
 
 export interface ContinuationRequestArgs {

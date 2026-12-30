@@ -29,6 +29,7 @@ import { computerUseParticipantCount, isComputerUseComposition } from "./routing
 import type { StudyConfig, StudyDesktopBrowser } from "./types.js";
 import type { StudyRoute } from "./routing.js";
 import { actorParticipantModel } from "../actors/computer-use/models.js";
+import { PARTICIPANT_VENDORS } from "../actors/computer-use/providers.js";
 import { probeKeySources, type KeyResolutionDeps } from "../keys/key-resolution.js";
 import { receivingRequiredKey } from "../comms/setup.js";
 import { participantList, declaredParticipantCount } from "./study-fields.js";
@@ -94,8 +95,15 @@ export interface StudySummary {
  * inherits the actor's, and an actor that declares nothing gets the provider default, which is
  * reported as the resolved value, exactly as `model` reports its default rather than hiding it.
  */
-function reasoningEffortOf(config: StudyConfig): string {
-  const fallback = config.actor?.reasoningEffort ?? DEFAULT_OPENAI_CU_REASONING_EFFORT;
+function reasoningEffortOf(config: StudyConfig, route: StudyRoute | undefined): string | undefined {
+  if (route === "preview" || route === "scripted") return undefined;
+  if (route === "terminal") return config.actor?.reasoningEffort;
+  const resolvedActor = actorParticipantModel(config.actor);
+  const vendorDefault =
+    resolvedActor?.ok === true
+      ? PARTICIPANT_VENDORS[resolvedActor.vendor].defaultEffort
+      : DEFAULT_OPENAI_CU_REASONING_EFFORT;
+  const fallback = config.actor?.reasoningEffort ?? vendorDefault;
   const roster = participantList(config) ?? [];
   const resolved = new Set(roster.map((entry) => entry.reasoningEffort ?? fallback));
   if (resolved.size > 1) return "per-lane";
@@ -235,6 +243,8 @@ export async function readStudySummary(
       ? await localCodexParticipantCheck({ env: options.env ?? process.env })
       : undefined;
 
+  const model = summaryModelOf(inspected.config.actor, route);
+  const reasoningEffort = reasoningEffortOf(inspected.config, route);
   return {
     ...(analysis
       ? { analysis: { ...analysis, line: formatAutomaticAnalysisBudget(analysis) } }
@@ -261,8 +271,8 @@ export async function readStudySummary(
     ...(typeof config.description === "string" ? { description: config.description.trim() } : {}),
     ...(subject === undefined ? {} : { subject }),
     ...(participants === undefined ? {} : { participants }),
-    model: inspected.config.actor?.model ?? defaultModelOf(inspected.config.actor, route),
-    reasoningEffort: reasoningEffortOf(inspected.config),
+    ...(model === undefined ? {} : { model }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     ...(caps === undefined ? {} : { caps }),
     mode,
     ...(keysReady === undefined ? {} : { keysReady }),
@@ -271,9 +281,14 @@ export async function readStudySummary(
   };
 }
 
-/** The model a study that names none runs: Codex's on the terminal route, else its vendor's. */
-function defaultModelOf(actor: StudyConfig["actor"], route: StudyRoute | undefined): string {
-  if (route === "terminal") return DEFAULT_CODEX_MODEL;
+/** The model a study runs: absent on keyless/scripted routes unless declared, Codex on terminal, else vendor default. */
+function summaryModelOf(
+  actor: StudyConfig["actor"],
+  route: StudyRoute | undefined,
+): string | undefined {
+  if (route === "preview" || route === "scripted") return actor?.model;
+  if (route === "terminal") return actor?.model ?? DEFAULT_CODEX_MODEL;
+  if (actor?.model !== undefined) return actor.model;
   const resolved = actorParticipantModel(actor);
   return resolved?.ok === true ? resolved.model : DEFAULT_OPENAI_CU_MODEL;
 }

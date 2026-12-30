@@ -487,12 +487,12 @@ export interface StudyActor {
    */
   reasoningEffort?: ReasoningEffort;
   /**
-   * `fast` sends every participant request in OpenAI Fast mode (`service_tier: "fast"`), which
-   * bills at its own per-token rates. Absent sends no tier. API participants only, and only for
-   * a model whose Fast mode rate src/run/pricing.ts carries, so the spend estimate and caps price it.
-   * Each request's trace usage records the tier that served it.
+   * `fast` or `ultrafast` sends every participant request in OpenAI Fast or Ultrafast mode
+   * (`service_tier`), which bills at its own per-token rates. Absent sends no tier. API
+   * participants only, and only for a model whose tier rate src/run/pricing.ts carries, so the
+   * spend estimate and caps price it. Each request's trace usage records the tier that served it.
    */
-  serviceTier?: "fast";
+  serviceTier?: "fast" | "ultrafast";
   /**
    * Deterministic completion guard used as the default for CUA participants. A `participants` entry's stopWhen
    * overrides this value.

@@ -1,6 +1,7 @@
 import type { CuaTurn, CuaTurnRequest } from "./loop.js";
 import type { ReasoningEffort } from "../reasoning-effort.js";
 import type { ActorConversation } from "../contract.js";
+import { participantRate } from "../../run/pricing.js";
 import { isIdleTurn } from "./loop/actions.js";
 import {
   closingAccount,
@@ -38,8 +39,8 @@ export interface OpenAiConversationSettings {
   readonly reasoningEffort: ReasoningEffort;
   readonly maxOutputTokens?: number;
   readonly safetyIdentifier?: string;
-  /** OpenAI Fast mode for every request of the session. */
-  readonly serviceTier?: "fast";
+  /** OpenAI Fast or Ultrafast mode for every request of the session. */
+  readonly serviceTier?: "fast" | "ultrafast";
   /** The summaries to ask for until the account or model rejects them; undefined asks for none. */
   readonly reasoningSummary: OpenAiReasoningSummary | undefined;
   /** Carry the conversation on the client from the first request (explicit_context). */
@@ -70,6 +71,10 @@ export type ZdrRejection = NonNullable<ActorConversation["rejection"]>;
  * counts reasoning too, and leaves room for six impressions after the summary and friction reports.
  */
 const CLOSING_OUTPUT_LIMIT = 3072;
+
+const STANDARD_SERVICE_TIERS = new Set(["default", "standard", "auto", "flex"]);
+const FAST_SERVICE_TIERS = new Set(["fast", "priority"]);
+const ULTRAFAST_SERVICE_TIERS = new Set(["ultrafast"]);
 
 const CLOSING_FORMATS: Record<ClosingRequest, Record<string, unknown>> = {
   report: {
@@ -104,11 +109,18 @@ export class OpenAiConversation {
   private readonly evidence: ConversationRecord;
   /** The items of a closing request whose reply was not the stated JSON, for its strict retry. */
   private openClosing: readonly unknown[] | undefined;
+  /** Unpriceable service-tier notices already recorded, so each reason emits once. */
+  private readonly unpricedReasons = new Set<string>();
 
   constructor(private readonly settings: OpenAiConversationSettings) {
     this.mode = settings.zeroDataRetention ? "explicit_context" : "threaded";
     this.reasoningSummary = settings.reasoningSummary;
     this.evidence = new ConversationRecord(settings.zeroDataRetention, settings.now);
+  }
+
+  /** Whether any reply carried a service tier the rate table cannot price for this model. */
+  get usageUnpriced(): boolean {
+    return this.unpricedReasons.size > 0;
   }
 
   /**
@@ -243,17 +255,64 @@ export class OpenAiConversation {
   }
 
   /**
-   * A reply, parsed. When the session asked for a tier, the reply's usage records the tier that
-   * served it, which is what the request bills at: Fast mode can fall back to `default`.
+   * A reply, parsed. Preserves explicit provider downgrades (`default`), conservatively bills
+   * missing tier metadata at the requested tier so caps never under-price Fast/Ultrafast turns,
+   * and marks unrecognized or unpriced tiers so capped sessions stop fail-closed.
    */
   private parse(reply: unknown): ParsedOpenAiResponse {
     const parsed = parseOpenAiResponse(reply);
     const { usage } = parsed.turn;
-    if (this.settings.serviceTier === undefined || usage === undefined) return parsed;
-    if (parsed.serviceTier === undefined) return parsed;
+    if (usage === undefined) return parsed;
+    const servedTier = parsed.serviceTier;
+    if (servedTier !== undefined) {
+      const rawTier = servedTier.trim().toLowerCase();
+      if (STANDARD_SERVICE_TIERS.has(rawTier)) {
+        if (this.settings.serviceTier === undefined) return parsed;
+        return {
+          ...parsed,
+          turn: { ...parsed.turn, usage: { ...usage, serviceTier: servedTier } },
+        };
+      }
+      const rate = participantRate(this.settings.model);
+      const isFast = FAST_SERVICE_TIERS.has(rawTier);
+      const isUltrafast = ULTRAFAST_SERVICE_TIERS.has(rawTier);
+      // When the study requested no paid tier, preserve pre-existing default-session behavior for
+      // org-assigned tiers such as `scale` while still pricing explicit Fast/Ultrafast replies.
+      if (!isFast && !isUltrafast && this.settings.serviceTier === undefined) {
+        return parsed;
+      }
+      const unpriced =
+        (!isFast && !isUltrafast) ||
+        (rate !== undefined &&
+          ((isFast && rate.fast === undefined) || (isUltrafast && rate.ultrafast === undefined)));
+      if (!unpriced) {
+        return {
+          ...parsed,
+          turn: { ...parsed.turn, usage: { ...usage, serviceTier: rawTier } },
+        };
+      }
+      const reason = `The reply was served on OpenAI service tier "${servedTier}", which the rate table does not price for ${this.settings.model}.`;
+      const first = !this.unpricedReasons.has(reason);
+      this.unpricedReasons.add(reason);
+      const notices = first
+        ? [
+            ...(parsed.turn.notices ?? []),
+            { title: "participant usage outside the rate table", text: reason },
+          ]
+        : parsed.turn.notices;
+      return {
+        ...parsed,
+        turn: {
+          ...parsed.turn,
+          usage: { ...usage, serviceTier: servedTier },
+          ...(notices === undefined ? {} : { notices }),
+        },
+      };
+    }
+    if (this.settings.serviceTier === undefined) return parsed;
     return {
       ...parsed,
-      turn: { ...parsed.turn, usage: { ...usage, serviceTier: parsed.serviceTier } },
+      turn: { ...parsed.turn, usage: { ...usage, serviceTier: this.settings.serviceTier } },
     };
   }
 

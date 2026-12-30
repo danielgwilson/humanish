@@ -172,9 +172,9 @@ export function parseActorFields(
     actor.reasoningEffort = entry.reasoningEffort;
   }
   if (entry.serviceTier !== undefined) {
-    if (entry.serviceTier !== "fast")
+    if (entry.serviceTier !== "fast" && entry.serviceTier !== "ultrafast")
       return invalid(
-        `${path}.serviceTier must be "fast" (OpenAI Fast mode, OpenAI models only), or left out for the standard tier.`,
+        `${path}.serviceTier must be "fast" or "ultrafast" (OpenAI Fast or Ultrafast mode, OpenAI models only), or left out for the standard tier.`,
       );
     actor.serviceTier = entry.serviceTier;
   }

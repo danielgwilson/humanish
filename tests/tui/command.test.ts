@@ -382,7 +382,7 @@ describe("humanish tui: the one command that refuses instead of degrading", () =
         {
           name: "GEMINI_API_KEY",
           set: false,
-          line: "GEMINI_API_KEY (analysis on Gemini): missing; run `humanish keys set gemini`",
+          line: "GEMINI_API_KEY (participant model and analysis on Gemini): missing; run `humanish keys set gemini`",
         },
         {
           name: "ANTHROPIC_API_KEY",

@@ -67,7 +67,7 @@ describe("humanish keys status", () => {
         "OPENAI_API_KEY (participant model and analysis): missing; run `humanish keys set openai`",
         "GH_TOKEN (private repository subjects): missing; run `gh auth login`, or `humanish keys set github`",
         "AGENTMAIL_API_KEY (email in studies): missing; run `humanish keys set agentmail`",
-        "GEMINI_API_KEY (analysis on Gemini): missing; run `humanish keys set gemini`",
+        "GEMINI_API_KEY (participant model and analysis on Gemini): missing; run `humanish keys set gemini`",
         "ANTHROPIC_API_KEY (participant model on Anthropic): missing; run `humanish keys set anthropic`",
         "",
         "Values are never printed. `humanish keys set` asks for each missing key in turn.",
