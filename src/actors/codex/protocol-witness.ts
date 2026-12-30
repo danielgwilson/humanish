@@ -196,23 +196,27 @@ function evalSchema(
     list(node.oneOf).length > 1
   ) {
     const branches = list(node.oneOf);
-    const finiteLists = branches.map((branch) => {
-      const alts = alternatives(schema, branch as Schema, seen);
-      if (alts.length === 0) return undefined;
-      const values: ProtocolValue[] = [];
-      for (const alt of alts) {
-        if (typeof alt !== "object") return undefined;
-        const fixed = fixedValues(alt);
-        if (fixed === undefined) return undefined;
-        for (const item of fixed)
-          if (typeof item === "string" || typeof item === "boolean" || item === null)
-            values.push(item);
-      }
-      return values;
-    });
-    if (finiteLists.every((values) => values !== undefined)) {
+    const wType = witness.type as ProtocolPrimitive;
+    const finiteLists = branches
+      .map((branch) =>
+        alternatives(schema, branch as Schema, seen).filter((alt) => accepts(typesOf(alt), wType)),
+      )
+      .filter((alts) => alts.length > 0)
+      .map((alts) => {
+        const values: ProtocolValue[] = [];
+        for (const alt of alts) {
+          if (typeof alt !== "object") return undefined;
+          const fixed = fixedValues(alt);
+          if (fixed === undefined) return undefined;
+          for (const item of fixed)
+            if (typeof item === "string" || typeof item === "boolean" || item === null)
+              values.push(item);
+        }
+        return values;
+      });
+    if (finiteLists.length > 0 && finiteLists.every((values) => values !== undefined)) {
       const candidates = [...new Set(finiteLists.flat())].filter((item) =>
-        accepts(new Set([witness.type as ProtocolPrimitive]), kindOf(item) as ProtocolPrimitive),
+        accepts(new Set([wType]), kindOf(item) as ProtocolPrimitive),
       );
       if (
         candidates.length > 0 &&
@@ -244,18 +248,49 @@ function scalarWitnesses(rule: ProtocolSentField): Witness[] {
 
 function cartesian<T>(lists: readonly (readonly T[])[]): T[][] {
   let acc: T[][] = [[]];
+  let truncated = false;
   for (const choices of lists) {
     const next: T[][] = [];
     for (const prefix of acc) {
       for (const choice of choices) {
         next.push([...prefix, choice]);
-        if (next.length >= MAX_WITNESSES) break;
+        if (next.length >= MAX_WITNESSES) {
+          truncated = true;
+          break;
+        }
       }
       if (next.length >= MAX_WITNESSES) break;
     }
     acc = next;
   }
-  return acc;
+  if (!truncated || lists.some((choices) => choices.length === 0)) return acc;
+  // When the full product exceeds MAX_WITNESSES, also keep every single-field and pairwise
+  // variation with defaults on the remaining axes so early fields never lose coverage.
+  const defaults: T[] = lists.map((choices) => choices[0] as T);
+  const extras: T[][] = [];
+  for (let i = 0; i < lists.length; i += 1) {
+    for (let j = 1; j < lists[i]!.length; j += 1) {
+      const row = [...defaults];
+      row[i] = lists[i]![j] as T;
+      extras.push(row);
+    }
+  }
+  const multi = lists.map((choices, idx) => (choices.length > 1 ? idx : -1)).filter((i) => i >= 0);
+  for (let a = 0; a < multi.length && extras.length < MAX_WITNESSES; a += 1) {
+    for (let b = a + 1; b < multi.length && extras.length < MAX_WITNESSES; b += 1) {
+      const ia = multi[a]!,
+        ib = multi[b]!;
+      for (const va of lists[ia]!)
+        for (const vb of lists[ib]!) {
+          const row = [...defaults];
+          row[ia] = va;
+          row[ib] = vb;
+          extras.push(row);
+          if (extras.length >= MAX_WITNESSES) break;
+        }
+    }
+  }
+  return [...acc, ...extras];
 }
 
 /** Construct symbolic witness values for the sent payload at `prefix` from the contract rules. */

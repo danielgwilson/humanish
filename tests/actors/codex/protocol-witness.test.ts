@@ -80,7 +80,7 @@ describe("app-server protocol check: witness edge cases", () => {
     ]);
   });
 
-  it("refuses an impossible finite string oneOf where every value matches twice", async () => {
+  it("refuses an impossible finite string oneOf even alongside an unrelated object branch", async () => {
     const contract = withInitializeParams([
       { path: "", sends: ["object"], fields: ["mode"] },
       { path: "mode", sends: ["string"] },
@@ -91,7 +91,12 @@ describe("app-server protocol check: witness edge cases", () => {
         required: ["mode"],
         properties: {
           mode: {
-            oneOf: [{ enum: ["auto", "manual"] }, { const: "auto" }, { const: "manual" }],
+            oneOf: [
+              { enum: ["auto", "manual"] },
+              { const: "auto" },
+              { const: "manual" },
+              { type: "object" },
+            ],
           },
         },
       };
@@ -101,6 +106,43 @@ describe("app-server protocol check: witness edge cases", () => {
     ]);
   });
 
+  it("preserves pairwise coverage on leading fields even when trailing fields exceed the 64-witness cap", async () => {
+    const arrays = ["a1", "a2", "a3", "a4", "a5", "a6"] as const;
+    const contract = withInitializeParams([
+      { path: "", sends: ["object"], fields: ["a", "b", ...arrays] },
+      { path: "a", sends: ["boolean"] },
+      { path: "b", sends: ["boolean"] },
+      ...arrays.flatMap((name): ProtocolSentField[] => [
+        { path: name, sends: ["array", "null"] },
+        { path: `${name}[]`, sends: ["string"] },
+      ]),
+    ]);
+    const baseProps = {
+      a: { type: "boolean" },
+      b: { type: "boolean" },
+      ...Object.fromEntries(
+        arrays.map((name) => [name, { type: ["array", "null"], items: { type: "string" } }]),
+      ),
+    };
+    const schema = await schemaWith((d) => {
+      d.InitializeParams = {
+        type: "object",
+        required: ["a", "b", ...arrays],
+        properties: baseProps,
+        oneOf: [
+          { properties: { a: { const: true } } },
+          { properties: { b: { const: false } } },
+          { properties: { a: { const: false }, b: { const: true } } },
+        ],
+      };
+    });
+    expect(checkProtocol(schema, contract).incompatibilities).toEqual([
+      "initialize request matches multiple oneOf branches",
+    ]);
+  });
+});
+
+describe("app-server protocol check: witness splits, ordering and recursion", () => {
   it("accepts mixed-type expectations split across disjoint root branches", async () => {
     const contract = withInitializeParams([
       { path: "", sends: ["object"], fields: ["mode"] },
