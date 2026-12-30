@@ -41,14 +41,19 @@ export const SHARED_WORLD_MISSION =
 /**
  * The participant's outcome as one fixed first line of its last message. The
  * free-text computer-use provider has no schema to fill; a fixed line is the next best thing, and
- * the loop reads it into the trace's declaredOutcome. Prompt-only control is weak in general, so
- * adherence is measured (declaredOutcome present or absent on the trace) and the regex over the
- * paragraph stays as the fallback when the line is missing. This is a report format, deliberately
- * not a behavioural instruction: it says how to label the ending, never how to act.
+ * the loop reads it into the trace's declaredOutcome. Each label is defined so a participant that
+ * finished evaluating a broken app or relied on a workaround does not mark it reached. Prompt-only
+ * control is weak in general, so adherence is measured (declaredOutcome present or absent on the
+ * trace) and the regex over the paragraph stays as the fallback when the line is missing. This is
+ * a report format, deliberately not a behavioural instruction: it says how to label the ending,
+ * never how to act.
  */
 export const CLOSING_LINE_DIRECTIVE =
   "When you stop, make the FIRST line of your last message exactly one of these three, on its own line: " +
   "REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. " +
+  "REACHED THE GOAL means you completed what you came to do cleanly without a blocking defect or workaround and would keep using the app for it. " +
+  "DID NOT REACH THE GOAL means a defect, lost work, or repeated friction forced a workaround or made you stop without keeping the app, even if you finished evaluating it. " +
+  "BLOCKED means something prevented you from even trying the core task. " +
   "Then, from the next line, say what you did, what confused you, and where you hesitated.";
 
 /** The persona id a computer-use participant gets when neither it nor its actor names one. */

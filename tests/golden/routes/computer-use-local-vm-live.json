@@ -39,7 +39,7 @@
             960,
             720
           ],
-          "instructionDigest": "185441dedacff435",
+          "instructionDigest": "5313dc9bec6224fc",
           "reasoningEffort": "low"
         }
       ]
@@ -150,7 +150,7 @@
     "persona": {
       "id": "cua-operator",
       "traitsApplied": [],
-      "promptDigest": "185441dedacff435"
+      "promptDigest": "5313dc9bec6224fc"
     },
     "redaction": {
       "status": "passed",
@@ -315,14 +315,14 @@
         "id": "cua-operator",
         "name": "Computer-use operator (cua-operator)",
         "source": "study:local-vm-golden",
-        "sourceDigest": "185441dedacff435"
+        "sourceDigest": "5313dc9bec6224fc"
       },
       "scenario": {
         "id": "cua-local-vm-golden",
         "title": "Computer-use run: local-vm-golden",
-        "goal": "You are a desktop user (custom, 960x720).\n\nSave a synthetic note.\n\nWhen you type into a chat or a search box in the app, type as this person would at their own keyboard when nobody is grading them. People type little there: a few plain words, often without a greeting or a thank-you, one thing at a time, and only as much of a search as it takes for the result to show up. Anything else you write in the app (a task, a note, a post, an answer on a form) is as long as this person would really make it.\n\nWhen you stop, make the FIRST line of your last message exactly one of these three, on its own line: REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. Then, from the next line, say what you did, what confused you, and where you hesitated.",
+        "goal": "You are a desktop user (custom, 960x720).\n\nSave a synthetic note.\n\nWhen you type into a chat or a search box in the app, type as this person would at their own keyboard when nobody is grading them. People type little there: a few plain words, often without a greeting or a thank-you, one thing at a time, and only as much of a search as it takes for the result to show up. Anything else you write in the app (a task, a note, a post, an answer on a form) is as long as this person would really make it.\n\nWhen you stop, make the FIRST line of your last message exactly one of these three, on its own line: REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. REACHED THE GOAL means you completed what you came to do cleanly without a blocking defect or workaround and would keep using the app for it. DID NOT REACH THE GOAL means a defect, lost work, or repeated friction forced a workaround or made you stop without keeping the app, even if you finished evaluating it. BLOCKED means something prevented you from even trying the core task. Then, from the next line, say what you did, what confused you, and where you hesitated.",
         "source": "study:local-vm-golden",
-        "sourceDigest": "185441dedacff435"
+        "sourceDigest": "5313dc9bec6224fc"
       },
       "packageName": "humanish",
       "redaction": {
@@ -479,14 +479,14 @@
       "id": "cua-operator",
       "name": "Computer-use operator (cua-operator)",
       "source": "study:local-vm-golden",
-      "sourceDigest": "185441dedacff435"
+      "sourceDigest": "5313dc9bec6224fc"
     },
     "scenario": {
       "id": "cua-local-vm-golden",
       "title": "Computer-use run: local-vm-golden",
-      "goal": "You are a desktop user (custom, 960x720).\n\nSave a synthetic note.\n\nWhen you type into a chat or a search box in the app, type as this person would at their own keyboard when nobody is grading them. People type little there: a few plain words, often without a greeting or a thank-you, one thing at a time, and only as much of a search as it takes for the result to show up. Anything else you write in the app (a task, a note, a post, an answer on a form) is as long as this person would really make it.\n\nWhen you stop, make the FIRST line of your last message exactly one of these three, on its own line: REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. Then, from the next line, say what you did, what confused you, and where you hesitated.",
+      "goal": "You are a desktop user (custom, 960x720).\n\nSave a synthetic note.\n\nWhen you type into a chat or a search box in the app, type as this person would at their own keyboard when nobody is grading them. People type little there: a few plain words, often without a greeting or a thank-you, one thing at a time, and only as much of a search as it takes for the result to show up. Anything else you write in the app (a task, a note, a post, an answer on a form) is as long as this person would really make it.\n\nWhen you stop, make the FIRST line of your last message exactly one of these three, on its own line: REACHED THE GOAL. / DID NOT REACH THE GOAL. / BLOCKED. REACHED THE GOAL means you completed what you came to do cleanly without a blocking defect or workaround and would keep using the app for it. DID NOT REACH THE GOAL means a defect, lost work, or repeated friction forced a workaround or made you stop without keeping the app, even if you finished evaluating it. BLOCKED means something prevented you from even trying the core task. Then, from the next line, say what you did, what confused you, and where you hesitated.",
       "source": "study:local-vm-golden",
-      "sourceDigest": "185441dedacff435"
+      "sourceDigest": "5313dc9bec6224fc"
     },
     "lifecycle": [
       {
@@ -562,7 +562,7 @@
           "persona": {
             "id": "cua-operator",
             "traitsApplied": [],
-            "promptDigest": "185441dedacff435"
+            "promptDigest": "5313dc9bec6224fc"
           },
           "redaction": {
             "status": "passed",

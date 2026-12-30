@@ -1,8 +1,6 @@
 // The per-launch protocol check: the generated app-server schema against the fields humanish reads
 // and sends (protocol-contract.ts). It checks only those fields. It does not guarantee the rest of
 // the protocol, and it does not attest how the release behaves.
-import { lstat, readFile } from "node:fs/promises";
-import path from "node:path";
 import type {
   ProtocolContract,
   ProtocolFieldRule,
@@ -10,253 +8,31 @@ import type {
   ProtocolSentField,
   ProtocolValue,
 } from "./protocol-contract.js";
+import {
+  accepts,
+  allows,
+  alternatives,
+  fixedValues,
+  kindOf,
+  list,
+  loadProtocolSchema,
+  property,
+  resolveField,
+  typesOf,
+  walk,
+  walkNodes,
+  type Kind,
+  type ProtocolSchema,
+  type Schema,
+} from "./protocol-schema.js";
+import { witnessIncompatibility } from "./protocol-witness.js";
 
-type Schema = boolean | Record<string, unknown>;
-type Kind = ProtocolPrimitive | "any";
-
-/** The definitions of one generated schema, and the params definition of each method. */
-export interface ProtocolSchema {
-  readonly definitions: ReadonlyMap<string, Schema>;
-  readonly requestParams: ReadonlyMap<string, string>;
-  readonly notificationParams: ReadonlyMap<string, string>;
-}
+export { loadProtocolSchema, resolveField, type ProtocolSchema };
 
 /** What the check found: changes that refuse the launch, and additions it only records. */
 export interface ProtocolCheck {
   readonly incompatibilities: string[];
   readonly additions: string[];
-}
-
-const MAX_SCHEMA_FILE_BYTES = 16 * 1024 * 1024;
-const record = (value: unknown): Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-
-/** A regular file of at most 16 MiB, checked before it is opened: no pipe, device or link. */
-async function readJson(file: string): Promise<Record<string, unknown>> {
-  const info = await lstat(file);
-  if (!info.isFile() || info.size > MAX_SCHEMA_FILE_BYTES)
-    throw new Error(`${file} is not a schema file`);
-  return record(JSON.parse(await readFile(file, "utf8")));
-}
-
-/** Each method of a ClientRequest or ServerNotification union, with its params definition. */
-function methodParams(union: Record<string, unknown>): Map<string, string> {
-  const result = new Map<string, string>();
-  for (const branch of list(union.oneOf)) {
-    const properties = record(record(branch).properties);
-    const method = list(record(properties.method).enum)[0];
-    const ref = record(properties.params).$ref;
-    if (typeof method === "string" && typeof ref === "string")
-      result.set(method, ref.split("/").pop()!);
-  }
-  return result;
-}
-
-/**
- * Reads the files `codex app-server generate-json-schema --experimental` writes: the v2 and full
- * bundles for definitions, and the ClientRequest and ServerNotification unions for params.
- */
-export async function loadProtocolSchema(directory: string): Promise<ProtocolSchema> {
-  const definitions = new Map<string, Schema>();
-  for (const name of [
-    "codex_app_server_protocol.v2.schemas.json",
-    "codex_app_server_protocol.schemas.json",
-  ]) {
-    const bundle = await readJson(path.join(directory, name));
-    for (const [key, value] of Object.entries(record(bundle.definitions)))
-      if (!definitions.has(key)) definitions.set(key, value as Schema);
-  }
-  const requests = await readJson(path.join(directory, "ClientRequest.json"));
-  const notifications = await readJson(path.join(directory, "ServerNotification.json"));
-  return {
-    definitions,
-    requestParams: methodParams(requests),
-    notificationParams: methodParams(notifications),
-  };
-}
-
-/** Types both declarations allow; an integer is a number. */
-function sharedTypes(a: unknown, b: unknown): string[] {
-  const left = Array.isArray(a) ? a : [a],
-    right = Array.isArray(b) ? b : [b];
-  const shared = new Set<string>();
-  for (const type of left)
-    if (right.includes(type)) shared.add(String(type));
-    else if (type === "integer" && right.includes("number")) shared.add("integer");
-    else if (type === "number" && right.includes("integer")) shared.add("integer");
-  return [...shared];
-}
-
-/**
- * Two schemas a value must both satisfy, as one: types and fixed values intersect, required fields
- * add up, and a property, items or additionalProperties both constrain becomes their `allOf`.
- * False when nothing satisfies both.
- */
-function intersect(a: Schema, b: Schema): Schema {
-  if (a === false || b === false) return false;
-  if (a === true) return b;
-  if (b === true) return a;
-  const out: Record<string, unknown> = { ...a };
-  for (const [key, value] of Object.entries(b)) {
-    if (!(key in out)) out[key] = value;
-    else if (key === "properties") {
-      const merged = { ...record(out.properties) };
-      for (const [name, schema] of Object.entries(record(value)))
-        merged[name] = name in merged ? { allOf: [merged[name], schema] } : schema;
-      out.properties = merged;
-    } else if (key === "required")
-      out.required = [...new Set([...list(out.required), ...list(value)])];
-    else if (key === "type") out.type = sharedTypes(out.type, value);
-    else if (key === "enum") out.enum = list(out.enum).filter((item) => list(value).includes(item));
-    else if (key === "const") {
-      if (out.const !== value) out.enum = [];
-    } else if (key === "items" || key === "additionalProperties")
-      out[key] = { allOf: [out[key], value] };
-    else out[key] = value;
-  }
-  if ("const" in out && "enum" in out) {
-    out.enum = list(out.enum).filter((item) => item === out.const);
-    delete out.const;
-  }
-  const empty = (key: string) => Array.isArray(out[key]) && list(out[key]).length === 0;
-  return empty("type") || empty("enum") ? false : out;
-}
-
-/**
- * A field's schema as the alternatives it may take: `$ref`s followed, `allOf` intersected, and
- * `anyOf` and `oneOf` expanded, so that each alternative is one plain schema. `false` (no value)
- * is dropped; `true` (any value) stays.
- */
-function alternatives(schema: ProtocolSchema, node: Schema, seen = new Set<string>()): Schema[] {
-  if (typeof node === "boolean") return node ? [true] : [];
-  if (typeof node.$ref === "string") {
-    // The full bundle nests v2 definitions (`#/definitions/v2/Name`); the v2 bundle has each by name.
-    const name = node.$ref.split("/").pop()!;
-    const target = schema.definitions.get(name);
-    if (target === undefined || seen.has(name)) return [];
-    return alternatives(schema, target, new Set([...seen, name]));
-  }
-  const own: Record<string, unknown> = { ...node };
-  delete own.anyOf;
-  delete own.oneOf;
-  delete own.allOf;
-  let result: Schema[] = [own];
-  for (const member of list(node.allOf)) {
-    const parts = alternatives(schema, member as Schema, seen);
-    result = result.flatMap((base) => parts.map((part) => intersect(base, part)));
-  }
-  const union = [...list(node.anyOf), ...list(node.oneOf)];
-  if (union.length > 0)
-    result = result.flatMap((base) =>
-      union.flatMap((branch) =>
-        alternatives(schema, branch as Schema, seen).map((part) => intersect(base, part)),
-      ),
-    );
-  return result.filter((part) => part !== false);
-}
-
-function kindOf(value: unknown): Kind {
-  if (value === null) return "null";
-  if (Array.isArray(value)) return "array";
-  if (typeof value === "number") return Number.isInteger(value) ? "integer" : "number";
-  return typeof value as Kind;
-}
-
-/** The fixed values an alternative allows, or undefined when it does not fix them. */
-const fixedValues = (node: Record<string, unknown>): unknown[] | undefined =>
-  node.const !== undefined ? [node.const] : Array.isArray(node.enum) ? node.enum : undefined;
-
-/** The JSON types an alternative allows; `any` when it constrains none. */
-function typesOf(node: Schema): Set<Kind> {
-  if (typeof node === "boolean") return new Set(node ? ["any"] : []);
-  const declared = node.type;
-  if (typeof declared === "string") return new Set([declared as Kind]);
-  if (Array.isArray(declared)) return new Set(declared as Kind[]);
-  const fixed = fixedValues(node);
-  if (fixed !== undefined) return new Set(fixed.map(kindOf));
-  if (node.properties !== undefined) return new Set(["object"]);
-  if (node.items !== undefined) return new Set(["array"]);
-  return new Set(["any"]);
-}
-
-const accepts = (types: Set<Kind>, type: ProtocolPrimitive): boolean =>
-  types.has(type) || types.has("any") || (type === "integer" && types.has("number"));
-
-/** Whether an alternative allows a value humanish compares against or sends. */
-function allows(node: Schema, value: ProtocolValue): boolean {
-  if (typeof node === "boolean") return node;
-  if (!accepts(typesOf(node), kindOf(value) as ProtocolPrimitive)) return false;
-  const fixed = fixedValues(node);
-  return fixed === undefined || fixed.includes(value);
-}
-
-/** One container a path steps through, and the alternatives found there. */
-interface Container {
-  readonly prefix: string;
-  readonly nodes: Schema[];
-  readonly kind: "object" | "array";
-}
-
-function property(schema: ProtocolSchema, node: Schema, name: string): Schema[] {
-  if (typeof node !== "object") return [];
-  const properties = record(node.properties);
-  if (Object.hasOwn(properties, name)) return alternatives(schema, properties[name] as Schema);
-  const extra = node.additionalProperties;
-  return extra === true || typeof extra === "object" ? alternatives(schema, extra as Schema) : [];
-}
-
-/** Whether a union branch's discriminator `field` is fixed to `value`. */
-function selects(schema: ProtocolSchema, node: Schema, field: string, value: string): boolean {
-  return property(schema, node, field).some(
-    (part) => typeof part === "object" && (fixedValues(part) ?? []).includes(value),
-  );
-}
-
-/**
- * The alternatives at `path` under a definition, and each container on the way. A step is
- * `name`, `name[]` (its array items) or `{field=value}` (the union branches with that value).
- */
-function walk(
-  schema: ProtocolSchema,
-  definition: string,
-  fieldPath: string,
-): { nodes: Schema[]; containers: Container[] } {
-  const root = schema.definitions.get(definition);
-  let nodes = root === undefined ? [] : alternatives(schema, root);
-  const containers: Container[] = [];
-  const done: string[] = [];
-  for (const segment of fieldPath === "" ? [] : fieldPath.split(".")) {
-    if (done.length > 0) containers.push({ prefix: done.join("."), nodes, kind: "object" });
-    const branch = /^\{([A-Za-z_]+)=([A-Za-z0-9_/-]+)\}$/.exec(segment);
-    if (branch) nodes = nodes.filter((node) => selects(schema, node, branch[1]!, branch[2]!));
-    else {
-      const array = segment.endsWith("[]");
-      const name = array ? segment.slice(0, -2) : segment;
-      nodes = nodes.flatMap((node) => property(schema, node, name));
-      if (array) {
-        containers.push({ prefix: [...done, name].join("."), nodes, kind: "array" });
-        nodes = nodes.flatMap((node) =>
-          typeof node === "object" && node.items !== undefined
-            ? alternatives(schema, node.items as Schema)
-            : [],
-        );
-      }
-    }
-    done.push(segment);
-  }
-  return { nodes, containers };
-}
-
-/** A field's alternatives at `path` under a definition, or none when the field is gone. */
-export function resolveField(
-  schema: ProtocolSchema,
-  definition: string,
-  fieldPath: string,
-): Schema[] {
-  return walk(schema, definition, fieldPath).nodes;
 }
 
 const show = (value: ProtocolValue): string => (value === null ? "null" : String(value));
@@ -267,6 +43,11 @@ const typesIn = (nodes: Schema[]): Kind[] => [
 interface Findings {
   readonly incompatibilities: Set<string>;
   readonly additions: Set<string>;
+}
+
+interface DescendantRule {
+  readonly relPath: string;
+  readonly rule: ProtocolSentField;
 }
 
 /** String values offered at a field, or undefined when an alternative allows any string. */
@@ -330,19 +111,184 @@ function checkRead(
     found.additions.add(`${owner} ${rule.path} now also allows ${added.join(", ")}`);
 }
 
+function descendantsOf(parentPath: string, rules: readonly ProtocolSentField[]): DescendantRule[] {
+  const prefix = parentPath === "" ? "" : `${parentPath}.`;
+  return rules
+    .filter((candidate) => candidate.path !== parentPath && candidate.path.startsWith(prefix))
+    .map((candidate) => ({ relPath: candidate.path.slice(prefix.length), rule: candidate }));
+}
+
+function unsentFields(node: Schema, fields: readonly string[]): string[] {
+  return typeof node === "object"
+    ? list(node.required).filter(
+        (field): field is string => typeof field === "string" && !fields.includes(field),
+      )
+    : [];
+}
+
+function acceptsFieldName(schema: ProtocolSchema, node: Schema, field: string): boolean {
+  if (typeof node !== "object") return node;
+  if (node.properties === undefined && node.additionalProperties === undefined) return true;
+  return property(schema, node, field).length > 0;
+}
+
+/**
+ * Expand multi-value `expects` or multi-type `sends` on non-array scalar rules into separate
+ * payload scenarios so a union split across distinct scalar values or types still matches.
+ */
+function sentScenarios(descendants: readonly DescendantRule[]): DescendantRule[][] {
+  let scenarios: DescendantRule[][] = [[]];
+  for (const entry of descendants) {
+    const expects = entry.rule.expects;
+    if (!entry.relPath.includes("[]") && expects !== undefined && expects.length > 1) {
+      scenarios = scenarios.flatMap((prefix) =>
+        expects.map((value) => [
+          ...prefix,
+          {
+            ...entry,
+            rule: {
+              ...entry.rule,
+              sends: [kindOf(value) as ProtocolPrimitive],
+              expects: [value],
+            },
+          },
+        ]),
+      );
+    } else if (
+      !entry.relPath.includes("[]") &&
+      (expects === undefined || expects.length === 0) &&
+      entry.rule.sends.length > 1
+    ) {
+      scenarios = scenarios.flatMap((prefix) =>
+        entry.rule.sends.map((type) => [
+          ...prefix,
+          { ...entry, rule: { ...entry.rule, sends: [type] } },
+        ]),
+      );
+    } else {
+      scenarios = scenarios.map((prefix) => [...prefix, entry]);
+    }
+  }
+  return scenarios;
+}
+
+function nodesAcceptRuleShape(
+  schema: ProtocolSchema,
+  nodes: Schema[],
+  rule: ProtocolSentField,
+): boolean {
+  if (nodes.length === 0) return false;
+  for (const type of rule.sends)
+    if (!nodes.some((node) => accepts(typesOf(node), type))) return false;
+  for (const value of rule.expects ?? [])
+    if (!nodes.some((node) => allows(node, value))) return false;
+  if (rule.fields !== undefined) {
+    const objectNodes = nodes.filter((node) => accepts(typesOf(node), "object"));
+    if (
+      !objectNodes.some((node) =>
+        rule.fields!.every((field) => acceptsFieldName(schema, node, field)),
+      )
+    )
+      return false;
+  }
+  return true;
+}
+
+function branchAcceptsScenario(
+  schema: ProtocolSchema,
+  node: Schema,
+  fields: readonly string[],
+  scenario: readonly DescendantRule[],
+): boolean {
+  if (!fields.every((field) => acceptsFieldName(schema, node, field))) return false;
+  return scenario.every(({ relPath, rule }) =>
+    nodesAcceptRuleShape(schema, walkNodes(schema, [node], relPath).nodes, rule),
+  );
+}
+
+function reportUnsent(where: string, sets: readonly string[][], found: Findings): void {
+  const minLength = Math.min(...sets.map((missing) => missing.length));
+  if (minLength === 0 || !Number.isFinite(minLength)) return;
+  const shortest = sets.filter((missing) => missing.length === minLength);
+  const unique = [...new Map(shortest.map((missing) => [missing.join(", "), missing])).values()];
+  const detail =
+    unique.length === 1
+      ? unique[0]!.join(", ")
+      : `one of (${unique.map((missing) => missing.join(", ")).join(") or (")})`;
+  found.incompatibilities.add(`${where} now requires ${detail}, which humanish does not send`);
+}
+
+function checkSentObject(
+  schema: ProtocolSchema,
+  where: string,
+  objectNodes: Schema[],
+  rule: ProtocolSentField,
+  allRules: readonly ProtocolSentField[],
+  found: Findings,
+): { validBranches: Schema[]; matchingBranches: Schema[] } {
+  const fields = rule.fields!;
+  const descendants = descendantsOf(rule.path, allRules);
+  const scenarios = sentScenarios(descendants);
+  const matchingPerScenario = scenarios.map((scenario) =>
+    objectNodes.filter((node) => branchAcceptsScenario(schema, node, fields, scenario)),
+  );
+  if (matchingPerScenario.some((branches) => branches.length === 0)) {
+    const uncoveredMissing = fields.filter((field) => {
+      const covered = descendants.some(
+        ({ relPath }) =>
+          relPath === field || relPath.startsWith(`${field}.`) || relPath.startsWith(`${field}[`),
+      );
+      return !covered && !objectNodes.some((node) => acceptsFieldName(schema, node, field));
+    });
+    for (const field of uncoveredMissing)
+      found.incompatibilities.add(`${where} ${field} is no longer accepted`);
+    const allFieldsAcceptedSomewhere = fields.every((field) =>
+      objectNodes.some((node) => acceptsFieldName(schema, node, field)),
+    );
+    const descendantsPassGlobally = descendants.every(({ relPath, rule: child }) =>
+      nodesAcceptRuleShape(schema, walkNodes(schema, objectNodes, relPath).nodes, child),
+    );
+    if (allFieldsAcceptedSomewhere && descendantsPassGlobally) {
+      found.incompatibilities.add(
+        `${where} has no single schema branch accepting all fields humanish sends`,
+      );
+      return { validBranches: [], matchingBranches: [] };
+    }
+    const unsentSets = objectNodes.map((node) => unsentFields(node, fields));
+    if (unsentSets.every((missing) => missing.length > 0)) reportUnsent(where, unsentSets, found);
+    return { validBranches: [], matchingBranches: [] };
+  }
+  const validPerScenario = matchingPerScenario.map((branches) =>
+    branches.filter((node) => unsentFields(node, fields).length === 0),
+  );
+  if (validPerScenario.some((branches) => branches.length === 0)) {
+    const failing = matchingPerScenario.find((_, index) => validPerScenario[index]!.length === 0)!;
+    reportUnsent(
+      where,
+      failing.map((node) => unsentFields(node, fields)),
+      found,
+    );
+    return { validBranches: [], matchingBranches: [...new Set(matchingPerScenario.flat())] };
+  }
+  return {
+    validBranches: [...new Set(validPerScenario.flat())],
+    matchingBranches: [...new Set(matchingPerScenario.flat())],
+  };
+}
+
 /** A sent field: some alternative still accepts each type and value humanish sends there. */
-function checkSent(
+function checkSingleSent(
   schema: ProtocolSchema,
   owner: string,
-  definition: string,
+  nodes: Schema[],
   rule: ProtocolSentField,
+  allRules: readonly ProtocolSentField[],
   found: Findings,
-): void {
-  const nodes = resolveField(schema, definition, rule.path);
+): { validBranches: Schema[]; matchingBranches: Schema[] } {
   const where = rule.path === "" ? owner : `${owner} ${rule.path}`;
   if (nodes.length === 0) {
     found.incompatibilities.add(`${where} is no longer accepted`);
-    return;
+    return { validBranches: [], matchingBranches: [] };
   }
   for (const type of rule.sends)
     if (!nodes.some((node) => accepts(typesOf(node), type)))
@@ -350,16 +296,44 @@ function checkSent(
   for (const value of rule.expects ?? [])
     if (!nodes.some((node) => allows(node, value)))
       found.incompatibilities.add(`${where} no longer accepts ${show(value)}`);
-  const fields = rule.fields;
-  if (fields === undefined) return;
-  const required = nodes.flatMap((node) => (typeof node === "object" ? list(node.required) : []));
-  const unsent = [...new Set(required)].filter(
-    (field): field is string => typeof field === "string" && !fields.includes(field),
-  );
-  if (unsent.length > 0)
-    found.incompatibilities.add(
-      `${where} now requires ${unsent.join(", ")}, which humanish does not send`,
-    );
+  if (rule.fields !== undefined) {
+    const objectNodes = nodes.filter((node) => accepts(typesOf(node), "object"));
+    if (objectNodes.length === 0) return { validBranches: [], matchingBranches: [] };
+    return checkSentObject(schema, where, objectNodes, rule, allRules, found);
+  }
+  return { validBranches: [], matchingBranches: [] };
+}
+
+/** Validate a request or reply's sent fields, then verify whole-payload witnesses on the raw schema. */
+function checkSends(
+  schema: ProtocolSchema,
+  owner: string,
+  definition: string,
+  rules: readonly ProtocolSentField[],
+  found: Findings,
+): void {
+  const before = found.incompatibilities.size;
+  const rootSchema = schema.definitions.get(definition);
+  const rootNodes = rootSchema === undefined ? [] : alternatives(schema, rootSchema);
+  const rootRule = rules.find((rule) => rule.path === "");
+  let scopedNodes = rootNodes;
+
+  if (rootRule !== undefined) {
+    const res = checkSingleSent(schema, owner, rootNodes, rootRule, rules, found);
+    if (res.validBranches.length > 0) scopedNodes = res.validBranches;
+    else if (res.matchingBranches.length > 0) scopedNodes = res.matchingBranches;
+  }
+
+  for (const rule of rules) {
+    if (rule.path === "") continue;
+    const nodes = walkNodes(schema, scopedNodes, rule.path).nodes;
+    checkSingleSent(schema, owner, nodes, rule, rules, found);
+  }
+
+  if (found.incompatibilities.size === before) {
+    const witnessIssue = witnessIncompatibility(schema, owner, definition, rules);
+    if (witnessIssue !== undefined) found.incompatibilities.add(witnessIssue);
+  }
 }
 
 function checkReads(
@@ -387,8 +361,7 @@ export function checkProtocol(schema: ProtocolSchema, contract: ProtocolContract
       found.incompatibilities.add(`${request.method} is no longer a client request`);
       continue;
     }
-    for (const rule of request.params)
-      checkSent(schema, `${request.method} request`, params, rule, found);
+    checkSends(schema, `${request.method} request`, params, request.params, found);
     const response = request.response;
     if (response && present(response.definition, `${request.method}'s response`))
       checkReads(schema, `${request.method} response`, response.definition, response.reads, found);
@@ -398,8 +371,7 @@ export function checkProtocol(schema: ProtocolSchema, contract: ProtocolContract
       checkReads(schema, message.method, message.definition, message.reads, found);
     const reply = message.reply;
     if (reply && present(reply.definition, `${message.method}'s reply`))
-      for (const rule of reply.sends)
-        checkSent(schema, `${message.method} reply`, reply.definition, rule, found);
+      checkSends(schema, `${message.method} reply`, reply.definition, reply.sends, found);
   }
   // The carriers in every notification, including the consumed ones outside ServerNotification.
   const notifications = new Map(schema.notificationParams);
