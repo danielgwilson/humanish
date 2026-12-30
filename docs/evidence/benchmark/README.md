@@ -317,6 +317,7 @@ mission, and read every unresolved and invented line before tagging.
 | 2026-11-16 | 0.161.0, src/ as of e2d6e2a5a | `neutral` | `openai-computer-use` | 3            | 11/15         | 8/15            | 0 and 0             | $1.07           | [summary](2026-11-16-0.161.0-neutral-openai-computer-use.md) |
 | 2026-11-16 | 0.161.0, src/ as of e2d6e2a5a | `default` | `openai-computer-use` | 3            | 9/15          | not run         | 0                   | $0.45           | [summary](2026-11-16-0.161.0-default-openai-computer-use.md) |
 | 2026-11-23 | 0.162.0, src/ as of 2c74b7680 | `neutral` | `openai-computer-use` | 3            | 11/15         | 9/15            | 0 and 0             | $1.07           | [summary](2026-11-23-0.162.0-neutral-openai-computer-use.md) |
+| 2026-12-30 | 0.163.0, src/ as of c1b447130 | `neutral` | `openai-computer-use` | 3            | 6/15          | 3/10            | 0 and 0             | $0.71           | [summary](2026-12-30-0.163.0-neutral-openai-computer-use.md) |
 
 Analysis models on fixed recordings, 2026-10-22: twelve analyst settings on the same 8 Taskly
 recordings, and seven on three movie-game runs, in
@@ -528,6 +529,22 @@ two reports and two unresolved lines say Enter did not save an edit or the list 
 refresh, which is what the clean build does. Six of six reports say the participant saw no terminal
 output, from the persona's `clear_terminal_output` trait. Three runs per arm cannot separate this
 result from the run-to-run variation described above.
+
+The 0.163.0 run is the first under the `gpt-6.1-terra` (`low` effort) default, with default
+WebSocket transport, JPEG screenshots, E2B fast daemon enabled and the revised closing-line
+directive. Participant spend fell from $0.44 on 0.162.0 to $0.13 ($0.02 to $0.03 per participant,
+31 to 42 s per session, 0 failed actions, all 6 sandboxes clean on check). All 6 runs (3 planted
+and 3 clean) ended `abandoned` (`HUMANISH_COMPUTER_USE_FAILED`, against 4 of 6 passing and 3 of 3
+clean passing on 0.162.0): every participant refreshed the in-memory task list, lost its tasks,
+said it would not keep using the app and wrote `DID NOT REACH THE GOAL.` under the revised
+directive. Report recall fell from 11/15 (95% interval 0.48 to 0.89) to 6/15 (0.20 to 0.64) and
+analysis recall from 9/15 to 3/10 (analysis D4 fell from 3/3 to 1/2), with 0 false assurance and 0
+invented claims on both arms. Sessions ran 6 to 8 turns; none of the three planted participants
+typed a task over 30 characters (D2) or pressed Clear completed (D1), and only one opened Edit (it
+clicked Save, then refreshed in the same turn before a screenshot could show whether the edit
+saved). Planted 3's analysis failed with
+`analysis_output_incomplete` ($0.20 of a $0.21 cap), so the analysis column covers 2 planted and 3
+clean runs. Three runs per arm cannot separate this recall figure from run-to-run variation.
 
 ## What these numbers are not
 
