@@ -8,6 +8,16 @@ The Unreleased section holds the full notes for the next version until it is tag
 
 ## Unreleased
 
+## 0.165.0: Opt-in everyday-user domain familiarity, knowledge boundaries, and built-in quick-run preset (2026-12-31)
+
+humanish 0.165.0 adds opt-in `traits.domain_familiarity: everyday` and optional `knowledge_boundary`
+fields to persona files (compiler version 4), plus a committed `everyday-user` starter persona and a
+built-in `--persona everyday-user` preset for zero-config quick-runs. Existing personas and default
+participant prompts stay unchanged unless a study or quick-run opts in, and broken or unreadable
+local persona overrides fail fast with `HUMANISH_QUICK_INVALID_PERSONA` instead of falling back.
+
+[Release notes](https://github.com/danielgwilson/humanish/releases/tag/v0.165.0)
+
 ## 0.164.1: Higher Gemini Live pending-usage ceiling, faster turn settle, and 75-125 ms local typing (2026-12-30)
 
 humanish 0.164.1 raises `gemini-live-1`'s consecutive silent chained tool-call ceiling from 3 to 12,
