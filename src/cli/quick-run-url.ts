@@ -339,14 +339,29 @@ async function hasPersonasDirectory(cwd: string): Promise<boolean> {
   return false;
 }
 
-async function hasLocalPersonaFile(cwd: string, personaId: string): Promise<boolean> {
+type LocalPersonaProbe =
+  | { readonly status: "found" | "missing" }
+  | { readonly status: "error"; readonly message: string };
+
+async function inspectLocalPersonaFile(cwd: string, personaId: string): Promise<LocalPersonaProbe> {
   for (const rel of QUICK_PERSONA_DIRS) {
     for (const ext of [".yaml", ".yml"]) {
-      const info = await lstat(path.join(cwd, rel, `${personaId}${ext}`)).catch(() => null);
-      if (info !== null) return true;
+      const candidate = path.join(cwd, rel, `${personaId}${ext}`);
+      try {
+        await lstat(candidate);
+        return { status: "found" };
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        const detail = redactText(error instanceof Error ? error.message : String(error));
+        return {
+          status: "error",
+          message: `Persona ${personaId}: could not access ${path.join(rel, `${personaId}${ext}`)} (${detail}).`,
+        };
+      }
     }
   }
-  return false;
+  return { status: "missing" };
 }
 
 /** Format a resolved persona for quick-run, appending opt-in familiarity and boundary directives. */
@@ -380,18 +395,30 @@ export async function resolveQuickPersona(
   const trimmed = rawPersona?.trim();
   if (!trimmed) return { ok: true };
   if (PERSONA_ID_PATTERN.test(trimmed)) {
-    if (await hasLocalPersonaFile(cwd, trimmed)) {
+    const probe = await inspectLocalPersonaFile(cwd, trimmed);
+    if (probe.status === "error") {
+      return { ok: false, code: "HUMANISH_QUICK_INVALID_PERSONA", message: probe.message };
+    }
+    if (probe.status === "found") {
       try {
         const resolved = await resolveCommittedPersonasForCwd(cwd, [trimmed], { required: true });
         const found = resolved.personas.get(trimmed);
-        if (found !== undefined) {
+        if (found === undefined) {
           return {
-            ok: true,
-            label: found.id,
-            promptContext: formatQuickPersonaPrompt(found),
-            ...(resolved.warnings.length ? { warning: resolved.warnings.join(" ") } : {}),
+            ok: false,
+            code: "HUMANISH_QUICK_INVALID_PERSONA",
+            message: `Persona ${trimmed}: local persona file could not be resolved.`,
           };
         }
+        const quickWarnings = resolved.warnings.filter(
+          (item) => item.includes("domain_familiarity") || item.includes("knowledge_boundary"),
+        );
+        return {
+          ok: true,
+          label: found.id,
+          promptContext: formatQuickPersonaPrompt(found),
+          ...(quickWarnings.length ? { warning: quickWarnings.join(" ") } : {}),
+        };
       } catch (error) {
         const rawMessage = redactText(error instanceof Error ? error.message : String(error));
         const message = rawMessage.includes(trimmed)

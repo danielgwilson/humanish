@@ -158,6 +158,18 @@ describe("domain_familiarity and knowledge_boundary validation", () => {
     expect(personaBrief(encoded).text).not.toContain(encodedKey);
     expect(encodedWarnings.some((w) => w.includes("redacted before sending"))).toBe(true);
 
+    const wrappedSecret = Buffer.from(`Private testing credential. ${key}`).toString("base64");
+    const wrappedMultiline = `${wrappedSecret.slice(0, 64)}\n${wrappedSecret.slice(64)}`;
+    const wrappedWarnings: string[] = [];
+    const wrapped = parseResolvedPersona(
+      { id: "visitor", name: "Visitor", knowledge_boundary: wrappedMultiline },
+      { id: "visitor", name: "Visitor" },
+      wrappedWarnings,
+    );
+    expect(wrapped.knowledgeBoundary).not.toContain(wrappedSecret.slice(0, 64));
+    expect(personaBrief(wrapped).text).not.toContain(wrappedSecret.slice(0, 64));
+    expect(wrappedWarnings.some((w) => w.includes("redacted before sending"))).toBe(true);
+
     const cutWarnings: string[] = [];
     const cut = parseResolvedPersona(
       { id: "visitor", name: "Visitor", knowledge_boundary: spanningCredentialUrl },

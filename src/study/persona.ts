@@ -221,12 +221,14 @@ function parseKnowledgeBoundary(value: unknown, warnings: string[]): string | un
     warnings.push("knowledge_boundary must be text; ignored.");
     return undefined;
   }
-  const cleaned = cleanText(value).replace(/\s+/g, " ");
+  const cleaned = cleanText(value);
   if (!cleaned) return undefined;
-  // Redact before cutting to max length so truncation never strips delimiters (like `@` in a
-  // credential URL) that the redactor needs to recognize a secret.
-  const safe = redactEncodedText(cleaned);
-  if (safe !== cleaned) {
+  // Redact before folding newlines (so wrapped multiline base64 is detected) and again after
+  // folding whitespace (before truncating, so truncation never strips secret delimiters).
+  const redactedRaw = redactEncodedText(cleaned);
+  const folded = redactedRaw.replace(/\s+/g, " ");
+  const safe = redactEncodedText(folded);
+  if (redactedRaw !== cleaned || safe !== folded) {
     warnings.push(
       "knowledge_boundary held text the run's evidence redacts (a key, token, credential URL or local path); it was redacted before sending.",
     );

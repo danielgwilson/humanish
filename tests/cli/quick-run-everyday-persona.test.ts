@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Command } from "commander";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -58,6 +58,58 @@ describe("quick-run everyday-user persona resolution", () => {
     expect(resolved.promptContext).toBe(
       "Persona: Plain Visitor (plain).\nChecks whether the primary button responds.",
     );
+    expect(resolved.warning).toBeUndefined();
+  });
+
+  it("omits unsent full-study warnings when quick-run loads a local persona file", async () => {
+    const cwd = await makeTestTempDir("humanish-quick-warn-filter-");
+    await mkdir(path.join(cwd, "humanish/personas"), { recursive: true });
+    const email = ["sam.rivers", "example.org"].join("@");
+    await writeFile(
+      path.join(cwd, "humanish/personas/everyday-user.yaml"),
+      [
+        "schema: humanish.persona.v1",
+        "id: everyday-user",
+        "name: Local Visitor",
+        "background: Uses ordinary web apps on weekends.",
+        "traits:",
+        "  patience: low",
+        "writing_samples:",
+        `  - send receipt to ${email}`,
+      ].join("\n"),
+      "utf8",
+    );
+    const resolved = await resolveQuickPersona(cwd, "everyday-user");
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) return;
+    expect(resolved.warning).toBeUndefined();
+    expect(resolved.promptContext).toBe(
+      "Persona: Local Visitor (everyday-user).\nUses ordinary web apps on weekends.",
+    );
+  });
+});
+
+describe("quick-run everyday-user overrides and failures", () => {
+  it("refuses an inaccessible personas directory instead of silently using built-in everyday-user", async () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const cwd = await makeTestTempDir("humanish-quick-everyday-eacces-");
+    const dir = path.join(cwd, "humanish/personas");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      path.join(dir, "everyday-user.yaml"),
+      "schema: humanish.persona.v1\nid: everyday-user\nname: Hidden\nbackground: Hidden override.\n",
+      "utf8",
+    );
+    await chmod(dir, 0o000);
+    try {
+      const resolved = await resolveQuickPersona(cwd, "everyday-user");
+      expect(resolved.ok).toBe(false);
+      if (resolved.ok) return;
+      expect(resolved.code).toBe("HUMANISH_QUICK_INVALID_PERSONA");
+      expect(resolved.message).toContain("could not access");
+    } finally {
+      await chmod(dir, 0o755);
+    }
   });
 
   it("lets humanish/personas/ and .humanish/local/personas/ overrides beat built-in everyday-user", async () => {
