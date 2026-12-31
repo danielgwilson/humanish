@@ -5,6 +5,7 @@ import path from "node:path";
 import { isReasoningEffort, type ReasoningEffort } from "../actors/reasoning-effort.js";
 import { redactText } from "../evidence/redaction.js";
 import { isLoopbackUrl } from "../study/parse/subject.js";
+import { BUILT_IN_EVERYDAY_USER_PERSONA, renderPersonaPromptSection } from "../study/persona.js";
 import { PERSONA_ID_PATTERN, resolveCommittedPersonasForCwd } from "../study/persona-resolve.js";
 import { STUDY_SCHEMA, type StudyConfig } from "../study/types.js";
 import type { SelectedQuickBrain } from "./quick-brain.js";
@@ -344,16 +345,30 @@ export async function resolveQuickPersona(
   const trimmed = rawPersona?.trim();
   if (!trimmed) return {};
   if (PERSONA_ID_PATTERN.test(trimmed)) {
+    let resolvedWarnings: string[] = [];
     try {
       const resolved = await resolveCommittedPersonasForCwd(cwd, [trimmed], { required: false });
+      resolvedWarnings = resolved.warnings;
       const found = resolved.personas.get(trimmed);
       if (found !== undefined) {
-        const parts = [`Persona: ${found.name} (${found.id}).`];
-        if (found.background) parts.push(found.background);
-        return { label: found.id, promptContext: parts.join("\n") };
+        return {
+          label: found.id,
+          promptContext: renderPersonaPromptSection(found),
+          ...(resolvedWarnings.length ? { warning: resolvedWarnings.join(" ") } : {}),
+        };
       }
     } catch {
-      // Fall back to inline persona framing when cwd has no readable persona directory.
+      // Fall back to built-in presets or inline persona framing when cwd has no readable persona directory.
+    }
+    if (trimmed === BUILT_IN_EVERYDAY_USER_PERSONA.id) {
+      const parseWarning = resolvedWarnings.find((item) => item.includes("could not be parsed"));
+      return {
+        label: BUILT_IN_EVERYDAY_USER_PERSONA.id,
+        promptContext: renderPersonaPromptSection(BUILT_IN_EVERYDAY_USER_PERSONA),
+        ...(parseWarning
+          ? { warning: `${parseWarning} Falling back to built-in everyday-user.` }
+          : {}),
+      };
     }
     if (await hasPersonasDirectory(cwd)) {
       return {

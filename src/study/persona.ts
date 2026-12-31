@@ -5,10 +5,12 @@ import type { ActorPersonaRef } from "../actors/contract.js";
 import { isRecord } from "../run/type-guards.js";
 
 type PersonaLevel = "low" | "medium" | "high";
+type DomainFamiliarity = "everyday";
 export const PERSONA_BACKGROUND_MAX_BYTES = 32 * 1024;
-const PERSONA_COMPILER_VERSION = 3;
+const PERSONA_COMPILER_VERSION = 4;
 const MAX_WRITING_SAMPLES = 8;
 const WRITING_SAMPLE_MAX_CHARS = 280;
+const KNOWLEDGE_BOUNDARY_MAX_CHARS = 280;
 
 export class PersonaConfigError extends Error {
   constructor(message: string) {
@@ -28,7 +30,9 @@ export interface ResolvedPersona {
     patience?: PersonaLevel;
     skill?: PersonaLevel;
     accessibilityNeeds?: string;
+    domainFamiliarity?: DomainFamiliarity;
   };
+  knowledgeBoundary?: string;
   constraints: string[];
   /** Messages the person typed before, about other things; absent when the file sets none. */
   writingSamples?: string[];
@@ -38,12 +42,15 @@ export interface PersonaDirectives {
   frictionTolerance: string;
   skillBias: string;
   accessibilityBehavior?: string;
+  domainFamiliarity?: string;
+  knowledgeBoundary?: string;
   constraints: string[];
   /** Directives included in the prompt, not proof of behavioral adherence. */
   traitsApplied: string[];
 }
 
 const LEVELS: PersonaLevel[] = ["low", "medium", "high"];
+const DOMAIN_FAMILIARITY_LEVELS: readonly DomainFamiliarity[] = ["everyday"];
 /** The fields a persona file can set; any other warns and is not sent. The study file reference lists each. */
 export const PERSONA_FIELDS = new Set([
   "schema",
@@ -52,11 +59,17 @@ export const PERSONA_FIELDS = new Set([
   "summary",
   "background",
   "traits",
+  "knowledge_boundary",
   "constraints",
   "writing_samples",
 ]);
 /** The traits under `traits:` that become directives; any other warns and is not sent. */
-export const TRAIT_FIELDS = new Set(["patience", "technical_confidence", "accessibility_needs"]);
+export const TRAIT_FIELDS = new Set([
+  "patience",
+  "technical_confidence",
+  "accessibility_needs",
+  "domain_familiarity",
+]);
 
 function cleanText(value: string): string {
   return value
@@ -167,6 +180,12 @@ export function parseResolvedPersona(
       "a sample is one short message, so pick a shorter one",
     ),
   );
+  const domainFamiliarity = parseDomainFamiliarity(traits.domain_familiarity, warnings);
+  const knowledgeBoundary = short(
+    record.knowledge_boundary,
+    KNOWLEDGE_BOUNDARY_MAX_CHARS,
+    "knowledge_boundary",
+  );
   const patience = level("patience"),
     skill = level("technical_confidence");
   const summary = short(record.summary, 280, "summary");
@@ -179,10 +198,25 @@ export function parseResolvedPersona(
       ...(patience === undefined ? {} : { patience }),
       ...(skill === undefined ? {} : { skill }),
       ...(accessibilityNeeds === undefined ? {} : { accessibilityNeeds }),
+      ...(domainFamiliarity === undefined ? {} : { domainFamiliarity }),
     },
+    ...(knowledgeBoundary === undefined ? {} : { knowledgeBoundary }),
     constraints,
     ...(writingSamples.length ? { writingSamples } : {}),
   };
+}
+
+function parseDomainFamiliarity(value: unknown, warnings: string[]): DomainFamiliarity | undefined {
+  if (value === undefined) return undefined;
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : undefined;
+  if (
+    normalized !== undefined &&
+    DOMAIN_FAMILIARITY_LEVELS.includes(normalized as DomainFamiliarity)
+  ) {
+    return normalized as DomainFamiliarity;
+  }
+  warnings.push("traits.domain_familiarity must be everyday; ignored.");
+  return undefined;
 }
 
 function parseWritingSamples(
@@ -239,6 +273,24 @@ const SKILL_BIAS: Record<PersonaLevel, string> = {
     "You have moderate technical confidence and generally use straightforward paths through the product.",
   high: "You are technically confident and comfortable with keyboard shortcuts and advanced options on the surfaces this product gives you.",
 };
+// Opt-in everyday-user familiarity directive: steers participants away from encyclopedic recall
+// and toward plausible first-try guesses, hints, and exploration without naming any product domain.
+const DOMAIN_FAMILIARITY_DIRECTIVE: Record<DomainFamiliarity, string> = {
+  everyday:
+    "You are acting as an ordinary everyday person trying this site for the first time, not an AI trying to get 100% right. You know household mainstream culture, everyday words, and common patterns. You do not know obscure trivia, niche references, specialist terms, or hidden shortcuts. Never jump straight to an expert answer from tiny ambiguous clues or encyclopedic memory. Wait until something is genuinely unmistakable to an ordinary person. When something looks vaguely familiar, take a plausible imperfect first try like a real person would; if you are wrong or unsure, explore more, open help or hints, or move on.",
+};
+
+/** Built-in everyday-user persona used by quick-run when no local file overrides `everyday-user`. */
+export const BUILT_IN_EVERYDAY_USER_PERSONA: ResolvedPersona = {
+  id: "everyday-user",
+  name: "Everyday User",
+  summary:
+    "An ordinary first-time visitor who knows household references and common patterns, not obscure trivia or specialist shortcuts.",
+  background:
+    "Jordan uses everyday web apps on a laptop and is visiting this site for the first time with no specialist training in the subject. They follow what is visible on screen, take plausible first tries when something looks familiar, and use help or hints when unsure.",
+  traits: { domainFamiliarity: "everyday" },
+  constraints: ["Do not use real personal data.", "Do not use production accounts."],
+};
 function accessibilityBehavior(needs: string): string {
   if (/keyboard[ _-]first/i.test(needs))
     return "You prefer keyboard navigation, but can use a pointer when needed. Describe any difficulty you encounter switching between them.";
@@ -249,7 +301,7 @@ function accessibilityBehavior(needs: string): string {
   return `Your accessibility requirement is: ${needs}. Use the available interface within this requirement and describe any difficulty you encounter.`;
 }
 export function personaToDirectives(persona: ResolvedPersona): PersonaDirectives {
-  const { patience, skill, accessibilityNeeds } = persona.traits;
+  const { patience, skill, accessibilityNeeds, domainFamiliarity } = persona.traits;
   const traitsApplied = [
     ...(patience ? [`patience:${patience}`] : []),
     ...(skill ? [`skill:${skill}`] : []),
@@ -257,6 +309,8 @@ export function personaToDirectives(persona: ResolvedPersona): PersonaDirectives
   // A live participant's trace records traitsApplied as it is, and the need is free text.
   if (accessibilityNeeds)
     traitsApplied.push(`accessibility:${redactEncodedText(accessibilityNeeds)}`);
+  if (domainFamiliarity) traitsApplied.push(`domain_familiarity:${domainFamiliarity}`);
+  if (persona.knowledgeBoundary) traitsApplied.push("knowledge_boundary:1");
   if (persona.constraints.length) traitsApplied.push(`constraints:${persona.constraints.length}`);
   if (persona.writingSamples?.length)
     traitsApplied.push(`writing_samples:${persona.writingSamples.length}`);
@@ -265,6 +319,12 @@ export function personaToDirectives(persona: ResolvedPersona): PersonaDirectives
     skillBias: skill ? SKILL_BIAS[skill] : "",
     ...(accessibilityNeeds
       ? { accessibilityBehavior: accessibilityBehavior(accessibilityNeeds) }
+      : {}),
+    ...(domainFamiliarity
+      ? { domainFamiliarity: DOMAIN_FAMILIARITY_DIRECTIVE[domainFamiliarity] }
+      : {}),
+    ...(persona.knowledgeBoundary
+      ? { knowledgeBoundary: `Knowledge boundary: ${persona.knowledgeBoundary}` }
       : {}),
     constraints: persona.constraints,
     traitsApplied,
@@ -291,6 +351,8 @@ export function renderPersonaPromptSection(persona: ResolvedPersona): string {
     directives.frictionTolerance,
     directives.skillBias,
     directives.accessibilityBehavior,
+    directives.domainFamiliarity,
+    directives.knowledgeBoundary,
     persona.constraints.length
       ? `Honor these constraints: ${persona.constraints.join("; ")}.`
       : undefined,

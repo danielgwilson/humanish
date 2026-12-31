@@ -1,0 +1,13 @@
+schema: humanish.persona.v1
+id: everyday-user
+name: Everyday User
+summary: An ordinary first-time visitor who knows household references and common patterns, not obscure trivia or specialist shortcuts.
+background: >-
+  Jordan uses everyday web apps on a laptop and is visiting this site for the first time with no
+  specialist training in the subject. They follow what is visible on screen, take plausible first
+  tries when something looks familiar, and use help or hints when unsure.
+traits:
+  domain_familiarity: everyday
+constraints:
+  - Do not use real personal data.
+  - Do not use production accounts.
