@@ -121,7 +121,7 @@ describe("writing samples in the persona section", () => {
       "patience:low",
       "writing_samples:2",
     ]);
-    expect(personaBrief(persona).compilerVersion).toBe(3);
+    expect(personaBrief(persona).compilerVersion).toBe(4);
   });
 
   it("go through the brief's redaction", () => {
