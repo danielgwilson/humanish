@@ -539,6 +539,7 @@ async function preflightQuickRun(
   }
 
   const persona = await resolveQuickPersona(process.cwd(), options.persona);
+  if (!persona.ok) return { ok: false, code: persona.code, message: persona.message };
   const participantTimeoutMs = Math.floor(wallStartMs + input.timeoutSec * 1000 - Date.now());
   if (participantTimeoutMs < 1_000) {
     return {
@@ -703,7 +704,7 @@ export function registerQuickCommand(parent: Command, io: CliIo): Command {
     )
     .option(
       "--persona <persona>",
-      "Optional persona id (from humanish/personas/ or built-in everyday-user) or description.",
+      "Optional persona id (from humanish/personas/, .humanish/local/personas/, or built-in everyday-user) or description.",
     )
     .option("--turns <n>", `Maximum model turns before stopping (1-${MAX_TURNS_CEILING}).`)
     .option("--analyze", "Run post-run analysis on the quick-run bundle using the active key.")

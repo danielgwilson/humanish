@@ -513,9 +513,9 @@ constraints:
 | `constraints`                 | list of strings             | none                            | Rules the participant is told to honor. The first 8 are used, each up to 160 characters.                                                  |
 | `writing_samples`             | list of strings             | none                            | Messages the person typed before, to show how they write. The first 8 are used, each up to 280 characters.                                |
 
-With a `background`, a trait you leave out sends no directive, and a file that sets both a background and `patience` or `technical_confidence` gets a warning to check them for conflicts. Any other field or trait warns and is not sent. An invalid level warns and falls back to `medium`, or to no directive when there is a background.
+With a `background`, a trait you leave out sends no directive, and a file that sets both a background and `patience` or `technical_confidence` gets a warning to check them for conflicts. Any other field or trait warns and is not sent. An invalid `patience` or `technical_confidence` level warns and falls back to `medium`, or to no directive when there is a background; an unsupported `domain_familiarity` value warns and is ignored.
 
-Each trait becomes one sentence of the participant's instructions:
+Each trait adds directive text to the participant's instructions:
 
 | Trait                  | Value                       | Sentence the participant receives                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | ---------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -545,7 +545,7 @@ traits:
 knowledge_boundary: "Knows major national landmarks and everyday place names, not obscure local history or archival map codes."
 ```
 
-For zero-config quick-runs, pass `--persona everyday-user` to use the built-in everyday-user persona even in a directory without `humanish/personas/`. A committed `humanish/personas/everyday-user.yaml` file in your repository takes precedence over the built-in preset.
+For zero-config quick-runs, pass `--persona everyday-user` to use the built-in everyday-user persona even in a directory without `humanish/personas/`. A local persona file at `humanish/personas/everyday-user.yaml` or `.humanish/local/personas/everyday-user.yaml` takes precedence over the built-in preset.
 
 ### Show how the person writes
 

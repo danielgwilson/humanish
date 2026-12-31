@@ -181,11 +181,7 @@ export function parseResolvedPersona(
     ),
   );
   const domainFamiliarity = parseDomainFamiliarity(traits.domain_familiarity, warnings);
-  const knowledgeBoundary = short(
-    record.knowledge_boundary,
-    KNOWLEDGE_BOUNDARY_MAX_CHARS,
-    "knowledge_boundary",
-  );
+  const knowledgeBoundary = parseKnowledgeBoundary(record.knowledge_boundary, warnings);
   const patience = level("patience"),
     skill = level("technical_confidence");
   const summary = short(record.summary, 280, "summary");
@@ -217,6 +213,30 @@ function parseDomainFamiliarity(value: unknown, warnings: string[]): DomainFamil
   }
   warnings.push("traits.domain_familiarity must be everyday; ignored.");
   return undefined;
+}
+
+function parseKnowledgeBoundary(value: unknown, warnings: string[]): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    warnings.push("knowledge_boundary must be text; ignored.");
+    return undefined;
+  }
+  const cleaned = cleanText(value).replace(/\s+/g, " ");
+  if (!cleaned) return undefined;
+  // Redact before cutting to max length so truncation never strips delimiters (like `@` in a
+  // credential URL) that the redactor needs to recognize a secret.
+  const safe = redactEncodedText(cleaned);
+  if (safe !== cleaned) {
+    warnings.push(
+      "knowledge_boundary held text the run's evidence redacts (a key, token, credential URL or local path); it was redacted before sending.",
+    );
+  }
+  const points = [...safe];
+  if (points.length <= KNOWLEDGE_BOUNDARY_MAX_CHARS) return safe;
+  warnings.push(
+    `knowledge_boundary exceeds ${KNOWLEDGE_BOUNDARY_MAX_CHARS} characters and was shortened; move detailed context to background.`,
+  );
+  return `${points.slice(0, KNOWLEDGE_BOUNDARY_MAX_CHARS - 1).join("")}…`;
 }
 
 function parseWritingSamples(

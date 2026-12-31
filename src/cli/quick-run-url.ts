@@ -1,11 +1,15 @@
 // URL parsing, display scrubbing, and CLI option validation for zero-config quick-runs.
 
-import { stat } from "node:fs/promises";
+import { lstat, stat } from "node:fs/promises";
 import path from "node:path";
 import { isReasoningEffort, type ReasoningEffort } from "../actors/reasoning-effort.js";
 import { redactText } from "../evidence/redaction.js";
 import { isLoopbackUrl } from "../study/parse/subject.js";
-import { BUILT_IN_EVERYDAY_USER_PERSONA, renderPersonaPromptSection } from "../study/persona.js";
+import {
+  BUILT_IN_EVERYDAY_USER_PERSONA,
+  personaToDirectives,
+  type ResolvedPersona,
+} from "../study/persona.js";
 import { PERSONA_ID_PATTERN, resolveCommittedPersonasForCwd } from "../study/persona-resolve.js";
 import { STUDY_SCHEMA, type StudyConfig } from "../study/types.js";
 import type { SelectedQuickBrain } from "./quick-brain.js";
@@ -322,63 +326,102 @@ export function scrubAnalysisSummary(
   };
 }
 
+const QUICK_PERSONA_DIRS = [
+  path.join("humanish", "personas"),
+  path.join(".humanish", "local", "personas"),
+] as const;
+
 async function hasPersonasDirectory(cwd: string): Promise<boolean> {
-  for (const rel of [
-    path.join("humanish", "personas"),
-    path.join(".humanish", "local", "personas"),
-  ]) {
+  for (const rel of QUICK_PERSONA_DIRS) {
     const info = await stat(path.join(cwd, rel)).catch(() => null);
     if (info?.isDirectory()) return true;
   }
   return false;
 }
 
-/** Resolve an optional `--persona` flag from committed persona files or inline text. */
+async function hasLocalPersonaFile(cwd: string, personaId: string): Promise<boolean> {
+  for (const rel of QUICK_PERSONA_DIRS) {
+    for (const ext of [".yaml", ".yml"]) {
+      const info = await lstat(path.join(cwd, rel, `${personaId}${ext}`)).catch(() => null);
+      if (info !== null) return true;
+    }
+  }
+  return false;
+}
+
+/** Format a resolved persona for quick-run, appending opt-in familiarity and boundary directives. */
+function formatQuickPersonaPrompt(persona: ResolvedPersona): string {
+  const directives = personaToDirectives(persona);
+  const parts = [`Persona: ${persona.name} (${persona.id}).`];
+  if (persona.background) parts.push(persona.background);
+  if (directives.domainFamiliarity) parts.push(directives.domainFamiliarity);
+  if (directives.knowledgeBoundary) parts.push(directives.knowledgeBoundary);
+  return parts.join("\n");
+}
+
+export type QuickPersonaResolution =
+  | {
+      readonly ok: true;
+      readonly label?: string;
+      readonly promptContext?: string;
+      readonly warning?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "HUMANISH_QUICK_INVALID_PERSONA";
+      readonly message: string;
+    };
+
+/** Resolve an optional `--persona` flag from local persona files, built-in presets, or inline text. */
 export async function resolveQuickPersona(
   cwd: string,
   rawPersona: string | undefined,
-): Promise<{
-  readonly label?: string;
-  readonly promptContext?: string;
-  readonly warning?: string;
-}> {
+): Promise<QuickPersonaResolution> {
   const trimmed = rawPersona?.trim();
-  if (!trimmed) return {};
+  if (!trimmed) return { ok: true };
   if (PERSONA_ID_PATTERN.test(trimmed)) {
-    let resolvedWarnings: string[] = [];
-    try {
-      const resolved = await resolveCommittedPersonasForCwd(cwd, [trimmed], { required: false });
-      resolvedWarnings = resolved.warnings;
-      const found = resolved.personas.get(trimmed);
-      if (found !== undefined) {
+    if (await hasLocalPersonaFile(cwd, trimmed)) {
+      try {
+        const resolved = await resolveCommittedPersonasForCwd(cwd, [trimmed], { required: true });
+        const found = resolved.personas.get(trimmed);
+        if (found !== undefined) {
+          return {
+            ok: true,
+            label: found.id,
+            promptContext: formatQuickPersonaPrompt(found),
+            ...(resolved.warnings.length ? { warning: resolved.warnings.join(" ") } : {}),
+          };
+        }
+      } catch (error) {
+        const rawMessage = redactText(error instanceof Error ? error.message : String(error));
+        const message = rawMessage.includes(trimmed)
+          ? rawMessage
+          : `Persona ${trimmed}: ${rawMessage}`;
         return {
-          label: found.id,
-          promptContext: renderPersonaPromptSection(found),
-          ...(resolvedWarnings.length ? { warning: resolvedWarnings.join(" ") } : {}),
+          ok: false,
+          code: "HUMANISH_QUICK_INVALID_PERSONA",
+          message,
         };
       }
-    } catch {
-      // Fall back to built-in presets or inline persona framing when cwd has no readable persona directory.
     }
     if (trimmed === BUILT_IN_EVERYDAY_USER_PERSONA.id) {
-      const parseWarning = resolvedWarnings.find((item) => item.includes("could not be parsed"));
       return {
+        ok: true,
         label: BUILT_IN_EVERYDAY_USER_PERSONA.id,
-        promptContext: renderPersonaPromptSection(BUILT_IN_EVERYDAY_USER_PERSONA),
-        ...(parseWarning
-          ? { warning: `${parseWarning} Falling back to built-in everyday-user.` }
-          : {}),
+        promptContext: formatQuickPersonaPrompt(BUILT_IN_EVERYDAY_USER_PERSONA),
       };
     }
     if (await hasPersonasDirectory(cwd)) {
       return {
+        ok: true,
         label: trimmed,
         promptContext: `Persona: ${trimmed}. Approach the app with this perspective and expectations.`,
-        warning: `Persona id "${trimmed}" was not found under humanish/personas/; using it as an inline persona description.`,
+        warning: `Persona id "${trimmed}" was not found under humanish/personas/ or .humanish/local/personas/; using it as an inline persona description.`,
       };
     }
   }
   return {
+    ok: true,
     label: trimmed,
     promptContext: `Persona: ${trimmed}. Approach the app with this perspective and expectations.`,
   };
