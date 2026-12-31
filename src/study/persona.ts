@@ -223,22 +223,18 @@ function parseKnowledgeBoundary(value: unknown, warnings: string[]): string | un
   }
   const cleaned = cleanText(value);
   if (!cleaned) return undefined;
-  // Redact before folding newlines (so wrapped multiline base64 is detected) and again after
-  // folding whitespace (before truncating, so truncation never strips secret delimiters).
+  const folded = cleaned.replace(/\s+/g, " ");
+  if ([...folded].length <= KNOWLEDGE_BOUNDARY_MAX_CHARS) return folded;
+  // Redact before cutting to max length so truncation never strips secret delimiters (such as `@`
+  // in a credential URL) that downstream bundle redaction needs to recognize a secret.
   const redactedRaw = redactEncodedText(cleaned);
-  const folded = redactedRaw.replace(/\s+/g, " ");
-  const safe = redactEncodedText(folded);
-  if (redactedRaw !== cleaned || safe !== folded) {
-    warnings.push(
-      "knowledge_boundary held text the run's evidence redacts (a key, token, credential URL or local path); it was redacted before sending.",
-    );
-  }
-  const points = [...safe];
-  if (points.length <= KNOWLEDGE_BOUNDARY_MAX_CHARS) return safe;
+  const safeFolded = redactEncodedText(redactedRaw.replace(/\s+/g, " "));
+  const safePoints = [...safeFolded];
   warnings.push(
     `knowledge_boundary exceeds ${KNOWLEDGE_BOUNDARY_MAX_CHARS} characters and was shortened; move detailed context to background.`,
   );
-  return `${points.slice(0, KNOWLEDGE_BOUNDARY_MAX_CHARS - 1).join("")}…`;
+  if (safePoints.length <= KNOWLEDGE_BOUNDARY_MAX_CHARS) return safeFolded;
+  return `${safePoints.slice(0, KNOWLEDGE_BOUNDARY_MAX_CHARS - 1).join("")}…`;
 }
 
 function parseWritingSamples(

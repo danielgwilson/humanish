@@ -1023,13 +1023,13 @@ Optional `traits.domain_familiarity: everyday` adds an opt-in everyday-user
 directive that steers participants away from encyclopedic recall and hidden
 shortcuts toward plausible first-try attempts, exploration, and help or hints.
 Unsupported values warn and are ignored; omitting the trait sends nothing, even
-when no `background` is set. Optional `knowledge_boundary` (redacted with
-`redactEncodedText` before shortening to at most 280 code points, warning when
-redacted or shortened) renders as `Knowledge boundary: <text>` after the
-familiarity directive so a study can state what the participant knows and does
-not know in its own domain. `traitsApplied` adds `domain_familiarity:everyday`
-and `knowledge_boundary:1`. Persona compiler version 4 adds these two fields; a
-persona without them renders the same text as version 3.
+when no `background` is set. Optional `knowledge_boundary` (up to 280 code
+points; redacted before shortening with a warning when longer) renders as
+`Knowledge boundary: <text>` after the familiarity directive so a study can
+state what the participant knows and does not know in its own domain.
+`traitsApplied` adds `domain_familiarity:everyday` and `knowledge_boundary:1`.
+Persona compiler version 4 adds these two fields; a persona without them renders
+the same text as version 3.
 
 Profiles with background do not acquire implicit patience or skill directives.
 Explicit traits still apply, with a reminder to review possible prose conflicts.

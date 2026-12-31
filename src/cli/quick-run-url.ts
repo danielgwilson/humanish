@@ -3,6 +3,7 @@
 import { lstat, stat } from "node:fs/promises";
 import path from "node:path";
 import { isReasoningEffort, type ReasoningEffort } from "../actors/reasoning-effort.js";
+import { redactEncodedText } from "../evidence/encoded-text.js";
 import { redactText } from "../evidence/redaction.js";
 import { isLoopbackUrl } from "../study/parse/subject.js";
 import {
@@ -370,7 +371,7 @@ function formatQuickPersonaPrompt(persona: ResolvedPersona): string {
   const parts = [`Persona: ${persona.name} (${persona.id}).`];
   if (persona.background) parts.push(persona.background);
   if (directives.domainFamiliarity) parts.push(directives.domainFamiliarity);
-  if (directives.knowledgeBoundary) parts.push(directives.knowledgeBoundary);
+  if (directives.knowledgeBoundary) parts.push(redactEncodedText(directives.knowledgeBoundary));
   return parts.join("\n");
 }
 
@@ -410,9 +411,12 @@ export async function resolveQuickPersona(
             message: `Persona ${trimmed}: local persona file could not be resolved.`,
           };
         }
-        const quickWarnings = resolved.warnings.filter(
-          (item) => item.includes("domain_familiarity") || item.includes("knowledge_boundary"),
-        );
+        const quickWarnings = resolved.warnings.filter((item) => {
+          const body = item.includes(": ") ? item.slice(item.indexOf(": ") + 2) : item;
+          return (
+            body.startsWith("traits.domain_familiarity") || body.startsWith("knowledge_boundary")
+          );
+        });
         return {
           ok: true,
           label: found.id,
