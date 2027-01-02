@@ -20,7 +20,9 @@ const ROW_COLORS = ["#e02020", "#20a020", "#2020e0", "#e0a020"] as const;
 /**
  * A page whose button opens a bottom sheet of four 72 px rows. `?motion=css` slides it with a CSS
  * transition and `?motion=script` moves it from requestAnimationFrame, as spring libraries do.
- * `?endless=css` adds a spinner and `?endless=script` a ticker that scripts never stop moving.
+ * `?render=120` blocks the page for 120 ms first and opens the sheet two frames later, as UI
+ * frameworks do. `?endless=` adds motion that never stops: a `css` spinner, one in a `shadow` root, a
+ * `backdrop` that pulses behind the whole page, or a `script` ticker.
  */
 const SHEET_HTML = `<!doctype html>
 <html><head><meta charset="utf-8">
@@ -36,6 +38,8 @@ const SHEET_HTML = `<!doctype html>
   .row { height: 72px; }
   #spinner { position: absolute; left: 100px; top: 200px; width: 200px; height: 200px;
     background: #ccc; animation: spin 1s linear infinite; }
+  #backdrop { position: fixed; inset: 0; background: #eee; animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { transform: scale(1.1); } }
   #ticker { position: absolute; left: 0; top: 200px; width: 2000px; height: 200px;
     background: #ccc; }
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -47,7 +51,7 @@ const SHEET_HTML = `<!doctype html>
   const sheet = document.getElementById("sheet");
   document.documentElement.className = params.get("motion") || "";
   sheet.addEventListener("click", (event) => { window.__row = event.target.dataset.row; });
-  document.getElementById("open").addEventListener("click", () => {
+  const open = () => {
     document.documentElement.classList.add("opened");
     if (params.get("motion") !== "script") return;
     const start = performance.now();
@@ -57,16 +61,30 @@ const SHEET_HTML = `<!doctype html>
       if (progress < 1) requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
+  };
+  const render = Number(params.get("render"));
+  document.getElementById("open").addEventListener("click", () => {
+    if (!render) return open();
+    setTimeout(() => {
+      const end = performance.now() + render;
+      while (performance.now() < end);
+      requestAnimationFrame(() => requestAnimationFrame(open));
+    }, 20);
   });
-  if (params.get("endless")) {
+  const endless = params.get("endless");
+  if (endless) {
     const moving = document.createElement("div");
-    moving.id = params.get("endless") === "css" ? "spinner" : "ticker";
+    moving.id = { css: "spinner", script: "ticker" }[endless] || endless;
     document.body.append(moving);
+    if (endless === "shadow") {
+      moving.attachShadow({ mode: "open" }).innerHTML = document.querySelector("style").outerHTML +
+        '<div id="spinner"></div>';
+    }
     const drift = (now) => {
       moving.style.transform = "translateX(" + -(now % 1000) + "px)";
       requestAnimationFrame(drift);
     };
-    if (moving.id === "ticker") requestAnimationFrame(drift);
+    if (endless === "script") requestAnimationFrame(drift);
   }
 </script></body></html>`;
 
@@ -147,12 +165,29 @@ describeBrowser("local CDP wait for a settled page", () => {
     },
   );
 
-  it("does not wait for a spinner, and still shows the sheet where it stops", async () => {
-    await withPhone("?motion=css&endless=css", true, async ({ executor }) => {
-      const start = performance.now();
-      await executor.execute({ kind: "click", x: 300, y: 700 });
-      expect(performance.now() - start).toBeLessThan(SETTLE_LIMIT_MS);
+  it.each(["css", "script"])(
+    "does not count a page busy rendering as still, before a sheet moved by %s",
+    async (motion) => {
+      await withPhone(`?motion=${motion}&render=120`, true, async ({ executor }) => {
+        await executor.execute({ kind: "click", ...OPEN_BUTTON });
+        expect(rowTop((await executor.observe()).screenshot!, 1)).toBe(896 - 400 + 72);
+      });
+    },
+  );
 
+  it.each(["css", "shadow", "backdrop"])(
+    "does not wait for endless CSS motion: %s",
+    async (endless) => {
+      await withPhone(`?endless=${endless}`, true, async ({ executor }) => {
+        const start = performance.now();
+        await executor.execute({ kind: "click", x: 300, y: 700 });
+        expect(performance.now() - start).toBeLessThan(SETTLE_LIMIT_MS);
+      });
+    },
+  );
+
+  it("shows a sheet where it stops while a spinner keeps turning", async () => {
+    await withPhone("?motion=css&endless=css", true, async ({ executor }) => {
       await executor.execute({ kind: "click", ...OPEN_BUTTON });
       expect(rowTop((await executor.observe()).screenshot!, 1)).toBe(896 - 400 + 72);
     });

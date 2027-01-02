@@ -14,24 +14,25 @@ import { abortableSleep } from "./pacing.js";
 
 /**
  * The longest a moving page holds up a run after one action. Sheets, menus and page transitions
- * take 200 to 500 ms; motion that lasts longer than this, such as a carousel, does not end soon.
+ * take 200 to 500 ms; motion that lasts longer, such as a carousel a script moves, may never end.
  */
 export const SETTLE_LIMIT_MS = 1_000;
-
-interface PageElement {
-  readonly shadowRoot: { elementFromPoint(x: number, y: number): PageElement | null } | null;
-  contains(other: PageElement): boolean;
-  getBoundingClientRect(): { x: number; y: number; width: number; height: number };
-}
 
 interface PageAnimation {
   readonly playState: string;
   readonly effect: {
-    readonly target: PageElement | null;
-    readonly pseudoElement: string | null;
     getComputedTiming(): { readonly endTime: number };
     getKeyframes(): readonly object[];
   } | null;
+}
+
+interface PageElement {
+  readonly shadowRoot: { elementFromPoint(x: number, y: number): PageElement | null } | null;
+  readonly assignedSlot: PageElement | null;
+  readonly parentElement: PageElement | null;
+  getRootNode(): { readonly host?: PageElement };
+  getAnimations(): readonly PageAnimation[];
+  getBoundingClientRect(): { x: number; y: number; width: number; height: number };
 }
 
 interface PageGlobals {
@@ -55,54 +56,65 @@ async function untilPageHoldsStill(args: {
 }): Promise<void> {
   const page = globalThis as unknown as PageGlobals;
   const start = performance.now();
-  let movedAt = start;
-  // Every element seen so far, so one that a spinner covers and uncovers does not count as new.
   const boxes = new Map<PageElement, string>();
-  while (performance.now() - start < args.limitMs) {
+  let lookedAt = start;
+  let quietMs = 0;
+  for (let look = 0; performance.now() - start < args.limitMs; look += 1) {
     // A hidden tab gets no animation frames, so a timer stands in for them.
     await new Promise<void>((resolve) => {
       page.requestAnimationFrame(() => resolve());
       setTimeout(resolve, 100);
     });
-    let finishing = false;
-    const endless: PageElement[] = [];
-    for (const { playState, effect } of page.document.getAnimations()) {
-      if (playState !== "running" || effect === null) continue;
-      const { endTime } = effect.getComputedTiming();
-      if (endTime <= args.limitMs) finishing = true;
-      // A spinner or marquee always moves, so its boxes say nothing about the rest of the page.
-      if (
-        endTime === Infinity &&
-        effect.target !== null &&
-        effect.pseudoElement === null &&
-        /"(transform|translate|rotate|scale|left|right|top|bottom|width|height|margin)/.test(
-          JSON.stringify(effect.getKeyframes()),
-        )
-      ) {
-        endless.push(effect.target);
-      }
-    }
-    const firstLook = boxes.size === 0;
-    let moved = false;
-    // Points 48 px apart, the size of a touch target, so a menu of any use has some on it.
-    for (let y = 24; y < page.innerHeight; y += 48) {
-      for (let x = 24; x < page.innerWidth; x += 48) {
+    let moving = page.document
+      .getAnimations()
+      .some(
+        ({ playState, effect }) =>
+          playState === "running" &&
+          effect !== null &&
+          effect.getComputedTiming().endTime <= args.limitMs,
+      );
+    // Points 48 px apart, the size of a touch target, or about 200 of them on a larger screen, where
+    // each look at a long page would otherwise take time from the page itself.
+    const step = Math.max(48, Math.sqrt((page.innerWidth * page.innerHeight) / 200));
+    for (let y = step / 2; y < page.innerHeight; y += step) {
+      for (let x = step / 2; x < page.innerWidth; x += step) {
         let hit = page.document.elementFromPoint(x, y);
         let inner = hit?.shadowRoot?.elementFromPoint(x, y);
         while (inner && inner !== hit) {
           hit = inner;
           inner = hit.shadowRoot?.elementFromPoint(x, y);
         }
-        if (hit === null || endless.some((target) => target.contains(hit))) continue;
+        if (hit === null) continue;
         const { x: left, y: top, width, height } = hit.getBoundingClientRect();
         const box = `${left},${top},${width},${height}`;
-        if (boxes.get(hit) !== box) moved = true;
+        const changed = boxes.get(hit) !== box;
         boxes.set(hit, box);
+        if (!changed || moving || look === 0) continue;
+        // A spinner or marquee always moves, so its boxes say nothing about the rest of the page.
+        let endless = false;
+        let node: PageElement | null = hit;
+        while (node !== null && !endless) {
+          endless = node
+            .getAnimations()
+            .some(
+              ({ playState, effect }) =>
+                playState === "running" &&
+                effect?.getComputedTiming().endTime === Infinity &&
+                /"(transform|translate|rotate|scale|left|right|top|bottom|width|height|margin)/.test(
+                  JSON.stringify(effect.getKeyframes()),
+                ),
+            );
+          node = node.assignedSlot ?? node.parentElement ?? node.getRootNode().host ?? null;
+        }
+        moving = !endless;
       }
     }
+    // One look counts for little more than a frame: a page busy rendering what it is about to slide
+    // in shows nothing moving for as long as that takes.
     const now = performance.now();
-    if (moved && !firstLook) movedAt = now;
-    if (!firstLook && !finishing && now - movedAt >= args.stillMs) return;
+    quietMs = moving ? 0 : quietMs + Math.min(now - lookedAt, 20);
+    lookedAt = now;
+    if (look > 0 && quietMs >= args.stillMs) return;
   }
 }
 
