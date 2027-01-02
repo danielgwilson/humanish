@@ -37,6 +37,7 @@ import {
   runWithRelease,
   type PointerPosition,
 } from "./pacing.js";
+import { waitForSettledPage } from "./settle.js";
 import type { HostAddressResolver } from "./trust.js";
 
 export type { LocalCdpGeometryRead } from "./observe.js";
@@ -585,7 +586,8 @@ export async function createLocalCdpExecutor(
   const pointer = options.pointer ?? "glide";
   const glideEnabled = paced && pointer === "glide";
   const touchEnabled = options.mobileEmulation?.touch === true;
-  const settleMs = paced ? 80 : 15;
+  // Instant mode still needs about three frames to notice that something has started to move.
+  const stillMs = paced ? 80 : 50;
   const dpr =
     options.mobileEmulation?.deviceScaleFactor && options.mobileEmulation.deviceScaleFactor > 0
       ? options.mobileEmulation.deviceScaleFactor
@@ -678,8 +680,8 @@ export async function createLocalCdpExecutor(
       state.totalActions += 1;
       const result = await runCdpAction(runtime, action, combined);
       if (result !== undefined) return result;
-      if (settleMs > 0 && action.kind !== "wait" && action.kind !== "speak") {
-        await abortableSleep(settleMs, combined);
+      if (action.kind !== "wait" && action.kind !== "speak") {
+        await waitForSettledPage(() => launched.activeTarget().page, stillMs, combined);
       }
     },
 

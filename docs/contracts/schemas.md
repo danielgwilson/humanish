@@ -347,7 +347,9 @@ The rest of this section names keys by their v3 spelling:
   computer-use and scripted-browser routes refuse it when a library caller skips
   the parser. `local-cdp` drives local Chrome or Chromium over CDP through bundled
   `playwright-core` with isolated ephemeral profiles, non-webdriver launch flags, paced human input
-  by default, native DOM `stopWhen` probes, and mobile viewport emulation;
+  by default, native DOM `stopWhen` probes, and mobile viewport emulation. After each action it
+  waits for the page to stop moving, for at most 1 second, so a screenshot shows a sheet or menu
+  where it comes to rest. It does not see motion inside an iframe;
 - `execution.desktop.template` (e2b-desktop computer-use and clone scripted-browser routes): a custom E2B
   desktop template (image) name or ID the run launches on, for a subject that
   needs runtimes the stock `desktop` image lacks (e.g. node/bun/a local Postgres
